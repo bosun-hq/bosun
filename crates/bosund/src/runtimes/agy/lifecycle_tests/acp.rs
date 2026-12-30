@@ -12,14 +12,14 @@ const OPTIONS: &str = r#"options() { echo "[{\"id\":\"model\",\"name\":\"Model\"
 "#;
 
 impl Fixture {
-    fn edit_stub(&self, from: &str, to: &str) {
+    pub(super) fn edit_stub(&self, from: &str, to: &str) {
         let stub = self.config.binary_override.clone().unwrap();
         let script = std::fs::read_to_string(&stub).unwrap();
         assert!(script.contains(from), "{from}");
         std::fs::write(&stub, script.replace(from, to)).unwrap();
     }
 
-    fn lines(&self) -> Vec<Value> {
+    pub(super) fn lines(&self) -> Vec<Value> {
         self.log().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 }
@@ -269,5 +269,52 @@ fn a_version_is_three_plain_numbers() {
     }
     for version in ["", "1.5", "1.5.25.1", "v1.5.25", "1.5.25-beta", "01.5.25", "1.5.25\n", "123456789.0.0", "1..2"] {
         assert!(!is_canonical_version(version), "{version:?}");
+    }
+}
+
+fn picture(events: &[TurnEvent]) -> Vec<&'static str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::TextDelta { .. } => Some("text"),
+            TurnEvent::Item { kind, images, .. } if kind == "assistant_message" && images.len() == 1 => Some("picture"),
+            TurnEvent::Notice { code, .. } if code == "agy_picture_unreadable" => Some("unreadable"),
+            TurnEvent::ToolCallCompleted { output, .. } => {
+                Some(if crate::tool_images::extract_tool_images(output, None).0.len() == 1 { "tool with picture" } else { "tool" })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `picture <data>` sends one in a message, `drawn <rawOutput>` as the result of a tool.
+fn pictures(turn: &str) -> String {
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD.encode(PNG);
+    format!(
+        r#"png='{png}'
+picture() {{ update "{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$1\"}}}}"; }}
+drawn() {{ update "{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"name\":\"generate_image\",\"status\":\"completed\",\"content\":[{{\"type\":\"content\",\"content\":{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$png\"}}}}]$1}}"; }}
+{turn}; reply '{{"stopReason":"end_turn"}}'"#
+    )
+}
+
+#[tokio::test]
+async fn a_picture_arrives_from_a_tool_and_in_a_message() {
+    for (turn, shown) in [
+        // What the tool says of itself does not push its picture out.
+        ("drawn ''", vec!["tool with picture"]),
+        (r#"drawn ',"rawOutput":{"status":"ok"}'"#, vec!["tool with picture"]),
+        (r#"drawn ',"rawOutput":"done"'"#, vec!["tool with picture"]),
+        (r#"text Here; picture "$png"; text there"#, vec!["text", "picture", "text"]),
+        // The same picture is shown once.
+        (r#"drawn ''; picture "$png""#, vec!["tool with picture"]),
+        (r#"picture "$png"; picture "$png""#, vec!["picture"]),
+        ("text Here; picture aGVsbG8gd29ybGQgaGVsbG8=", vec!["text", "unreadable"]),
+    ] {
+        let f = Fixture::open(&pictures(turn)).await;
+        let (result, events) = f.run().await;
+        result.unwrap();
+        assert_eq!(picture(&events), shown, "{turn}");
     }
 }

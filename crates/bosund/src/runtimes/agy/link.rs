@@ -31,6 +31,7 @@ pub(super) struct AgyHooks {
     pub mode_override: Option<PermissionMode>,
     pub attachments: Vec<PathBuf>,
     pub children: Option<Arc<NativeChildren>>,
+    pub level_notes: Option<crate::runtimes::LevelNotes>,
 }
 
 /// What the CLI last said about its own settings.
@@ -142,6 +143,8 @@ pub(super) struct Link {
     events: StdMutex<Option<mpsc::UnboundedSender<TurnEvent>>>,
     /// The message the last chunk belonged to, by its kind and ID.
     speaking: StdMutex<Option<(String, String)>>,
+    /// Hashes of the pictures this turn has shown.
+    pictures: StdMutex<HashSet<Vec<u8>>>,
     tools: StdMutex<HashMap<String, Value>>,
     started: StdMutex<HashSet<String>>,
     /// Calls that were still running when their turn ended, as last reported.
@@ -259,10 +262,20 @@ impl Link {
         let reply = reply.map_err(|e| outcome::configuration(Some(e), what))?;
         let options = &reply["configOptions"];
         guard(&self.native).observe(options);
+        self.note_levels(options);
         if let Some(mode) = option_value(options, "mode") {
             self.mode_reported(mode).await;
         }
         if is_set(options, id, value) { Ok(()) } else { Err(outcome::configuration(None, what)) }
+    }
+
+    fn note_levels(&self, options: &Value) {
+        let Some((model, levels)) = crate::runtimes::catalog::levels_of_current_model(options) else { return };
+        let notes = guard(&self.hooks).level_notes.clone();
+        let version = guard(&self.version).clone();
+        if let (Some(notes), Some(version)) = (notes, version) {
+            notes(&version, &model, &levels);
+        }
     }
 
     /// Puts the CLI into the mode that fits the thread's: its own review in automatic mode, where the session
@@ -377,6 +390,7 @@ impl Link {
     pub(super) fn turn_begins(&self, events: mpsc::UnboundedSender<TurnEvent>) {
         *guard(&self.events) = Some(events);
         *guard(&self.speaking) = None;
+        guard(&self.pictures).clear();
         guard(&self.halt).take_if(|halt| *halt == Halt::Rules);
         guard(&self.integrity).window_started();
         self.told_unasked.store(false, Ordering::SeqCst);
@@ -583,6 +597,7 @@ impl Link {
         let mode = result.pointer("/modes/currentModeId").and_then(Value::as_str);
         let mut native = guard(&self.native);
         native.observe(options);
+        self.note_levels(options);
         let offered = result.pointer("/modes/availableModes").and_then(Value::as_array);
         self.offers_review.store(
             offered.is_some_and(|modes| modes.iter().any(|mode| mode["id"] == REVIEWED_MODE)),
@@ -613,6 +628,7 @@ impl Link {
             "config_option_update" => {
                 let before = guard(&self.native).clone();
                 guard(&self.native).observe(&update["configOptions"]);
+                self.note_levels(&update["configOptions"]);
                 let now = guard(&self.native).clone();
                 if let Some(mode) = option_value(&update["configOptions"], "mode") {
                     self.mode_reported(mode).await;
@@ -633,7 +649,12 @@ impl Link {
 
     /// A chunk with another message ID than the one before it starts a new message.
     fn chunk(&self, kind: &str, update: &Value) {
-        let Some(event) = parse_acp_session_updates(update).into_iter().next() else { return };
+        let mut parts = parse_acp_session_updates(update).into_iter();
+        let Some(event) = parts.next() else { return };
+        if let TurnEvent::Item { .. } | TurnEvent::Notice { .. } = event {
+            self.unanswered_decline.store(false, Ordering::SeqCst);
+            return self.picture(event);
+        }
         if matches!(event, TurnEvent::TextDelta { .. }) {
             self.unanswered_decline.store(false, Ordering::SeqCst);
         }
@@ -649,6 +670,21 @@ impl Link {
                 event
             }
         });
+        parts.for_each(|part| self.picture(part));
+    }
+
+    /// A picture in a message is a message of its own, unless a tool showed it before in this turn.
+    fn picture(&self, mut event: TurnEvent) {
+        if let TurnEvent::Item { images, .. } = &mut event {
+            let mut shown = guard(&self.pictures);
+            images.retain(|image| shown.insert(crate::crypto::sha256_parts(&[&image.bytes]).to_vec()));
+            if images.is_empty() {
+                return;
+            }
+        }
+        *guard(&self.speaking) = None;
+        self.emit(TurnEvent::AssistantMessageCompleted { item_id: None, text: String::new(), phase: None });
+        self.emit(event);
     }
 
     /// Before the session is open, a report is only noted: `pin_mode` still has to set the mode.
@@ -783,10 +819,13 @@ impl Link {
             }
         }
         if let Some(ok) = done {
+            let output = extract_acp_tool_output(merged);
+            let images = crate::tool_images::extract_tool_images(&output, None).0;
+            guard(&self.pictures).extend(images.iter().map(|image| crate::crypto::sha256_parts(&[&image.bytes]).to_vec()));
             self.emit(TurnEvent::ToolCallCompleted {
                 call_id: call_id.clone(),
                 name,
-                output: extract_acp_tool_output(merged),
+                output,
                 is_error: !ok,
                 diff: extract_acp_tool_diff(merged.get("content"), &self.cwd),
             });
@@ -1331,6 +1370,7 @@ impl AcpProcess {
             configuring: AtomicBool::new(false),
             events: Default::default(),
             speaking: Default::default(),
+            pictures: Default::default(),
             tools: Default::default(),
             started: Default::default(),
             closed: Default::default(),

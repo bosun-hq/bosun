@@ -5,6 +5,7 @@ use crate::thread_ops::RunFailure;
 
 mod acp;
 mod auto;
+mod levels;
 mod limits;
 
 /// A scripted `agy acp`. The test's part runs once per prompt, with its request ID in `$id`.

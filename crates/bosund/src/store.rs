@@ -2137,6 +2137,46 @@ impl UsageStore {
         Ok(())
     }
 
+    /// Saves a new list of models. Levels that it does not tell are kept from the list of the same version.
+    pub(crate) fn save_models_keeping_levels(
+        &self,
+        runtime: RuntimeId,
+        version: &str,
+        models: &[RuntimeModel],
+    ) -> Result<(), StoreError> {
+        let mut models = models.to_vec();
+        let known = self.load_models(runtime, Some(version)).ok().flatten().unwrap_or_default();
+        for model in models.iter_mut().filter(|model| model.efforts.is_none() && model.no_efforts != Some(true)) {
+            if let Some(known) = known.iter().find(|known| known.id == model.id) {
+                model.efforts = known.efforts.clone();
+                model.no_efforts = known.no_efforts;
+            }
+        }
+        self.save_models(runtime, version, &models)
+    }
+
+    /// Notes the levels a running session reported for its model. Returns whether the list changed.
+    pub(crate) fn note_model_levels(
+        &self,
+        runtime: RuntimeId,
+        version: &str,
+        model: &str,
+        levels: &[crate::protocol::ModelEffort],
+    ) -> bool {
+        let Some(mut models) = self.load_models(runtime, Some(version)).ok().flatten() else { return false };
+        let Some(entry) = models.iter_mut().find(|entry| entry.id == model) else { return false };
+        crate::runtimes::catalog::set_levels(entry, levels) && self.save_models(runtime, version, &models).is_ok()
+    }
+
+    /// Another account can offer other levels, so they are read again after a sign-in.
+    pub(crate) fn forget_model_levels(&self, runtime: RuntimeId, version: &str) {
+        let Some(mut models) = self.load_models(runtime, Some(version)).ok().flatten() else { return };
+        for model in &mut models {
+            (model.efforts, model.default_effort, model.no_efforts) = (None, None, None);
+        }
+        let _ = self.save_models(runtime, version, &models);
+    }
+
     pub fn load_models(
         &self,
         runtime: RuntimeId,

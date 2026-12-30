@@ -16,6 +16,8 @@ export interface RuntimeModel {
   default?: boolean;
   efforts?: ModelEffort[];
   defaultEffort?: ModelEffort;
+  /** The agent said that this model has no levels. Without it and without `efforts`, Antigravity has not told yet. */
+  noEfforts?: boolean;
   fast?: boolean;
 }
 
@@ -131,7 +133,7 @@ export function readRuntimeModels(raw: unknown): RuntimeModel[] | undefined {
   for (const entry of raw) {
     const row = object(entry);
     if (!row) return undefined;
-    const { id, label, description, default: isDefault, efforts, defaultEffort, fast } = row;
+    const { id, label, description, default: isDefault, efforts, defaultEffort, noEfforts, fast } = row;
     if (typeof id !== "string" || !id || seen.has(id) ||
         typeof label !== "string" || label.length < 1 || label.length > 40 ||
         (description !== undefined && (typeof description !== "string" || description.length > 80)) ||
@@ -145,7 +147,8 @@ export function readRuntimeModels(raw: unknown): RuntimeModel[] | undefined {
     seen.add(id);
     models.push({ id, label, ...(description !== undefined && { description }),
       ...(isDefault !== undefined && { default: isDefault }), ...(ordered.length && { efforts: ordered }),
-      ...(defaultValue && { defaultEffort: defaultValue }), ...(fast !== undefined && { fast }) });
+      ...(defaultValue && { defaultEffort: defaultValue }), ...(noEfforts === true && !ordered.length && { noEfforts }),
+      ...(fast !== undefined && { fast }) });
   }
   return models.filter(model => model.default === true).length === 1 ? models : undefined;
 }

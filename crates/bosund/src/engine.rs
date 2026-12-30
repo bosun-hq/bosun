@@ -1403,7 +1403,11 @@ pub(crate) struct AgyProbeState {
     pub(crate) last_verified_login_at: Option<i64>,
     pub(crate) last_probe_failed: bool,
     pub(crate) last_probe_failed_at: Option<i64>,
+    /// When the levels of its models were last asked for.
+    pub(crate) levels_asked_at: Option<i64>,
 }
+
+const AGY_LEVELS_RETRY_MS: i64 = 30 * 60_000;
 
 impl AgyProbeState {
     fn resolve_version(&mut self, probed: Option<String>, now_ms: i64) -> Option<String> {
@@ -1756,6 +1760,12 @@ impl EngineShared {
             let mut state = self.runtime_sign_in.lock().unwrap();
             (state.agy_told(signed_in, by), state.agy_signed_out())
         };
+        if changed && signed_out {
+            let version = self.agy_probe_state.lock().unwrap().last_good_version.clone();
+            if let Some(version) = version {
+                self.usage_store.forget_model_levels(RuntimeId::Agy, &version);
+            }
+        }
         if !signed_out {
             self.agy_probe_state.lock().unwrap().record_verified_login(Utc::now().timestamp_millis());
         }
@@ -1763,6 +1773,17 @@ impl EngineShared {
             info!(runtime = "agy", signed_in, "the sign-in changed");
             self.discovery_notify.notify_one();
         }
+    }
+
+    /// Takes what a running session reports about the levels of its model.
+    fn level_notes(self: &Arc<Self>) -> crate::runtimes::LevelNotes {
+        let shared = Arc::downgrade(self);
+        Arc::new(move |version, model, levels| {
+            let Some(shared) = shared.upgrade() else { return };
+            if shared.usage_store.note_model_levels(RuntimeId::Agy, version, model, levels) {
+                shared.discovery_notify.notify_one();
+            }
+        })
     }
 
     /// Whether a session opens, or none if the CLI did not tell.
@@ -5369,6 +5390,9 @@ impl EngineTurnDispatcher {
             });
             adapter.update_mode(mode);
             adapter.set_native_children(Arc::new(crate::native_children::NativeChildren::new(&self.shared, thread_id)));
+            if runtime == RuntimeId::Agy {
+                adapter.set_level_notes(self.shared.level_notes());
+            }
             adapter.set_billing_gate(Arc::new(crate::runtimes::billing::BillingGate {
                 prefs: Arc::clone(&self.shared.machine_prefs),
                 events: Arc::clone(&self.shared.events),
@@ -10697,9 +10721,21 @@ async fn ask_agy(shared: Arc<EngineShared>, manual: bool) -> Answer {
     };
 
     let signed_out = shared.runtime_sign_in.lock().unwrap().agy_signed_out();
+    let known = shared.usage_store.load_models(RuntimeId::Agy, Some(&ver)).ok().flatten();
+    let now = Utc::now().timestamp_millis();
     let ask_catalog = manual
         || signed_out
-        || shared.usage_store.load_models(RuntimeId::Agy, Some(&ver)).ok().flatten().is_none();
+        || match &known {
+            None => true,
+            // Levels that could not be read are asked for again, but not each time.
+            Some(models) => {
+                crate::runtimes::catalog::has_unread_levels(models)
+                    && shared.agy_probe_state.lock().unwrap().levels_asked_at.is_none_or(|at| now - at >= AGY_LEVELS_RETRY_MS)
+            }
+        };
+    if ask_catalog {
+        shared.agy_probe_state.lock().unwrap().levels_asked_at = Some(now);
+    }
     let mut signed_in = None;
     if ask_catalog {
         signed_in = ask_agy_catalog(&shared, &bin, Some(&ver)).await;
@@ -10766,7 +10802,7 @@ async fn ask_agy_catalog(shared: &EngineShared, bin: &Path, ver: Option<&str>) -
     }
     let effective_ver = res.version.as_deref().or(ver);
     if let (Some(ver), Some(models)) = (effective_ver, res.models.as_ref().filter(|models| !models.is_empty())) {
-        if shared.usage_store.save_models(RuntimeId::Agy, ver, models).is_ok() {
+        if shared.usage_store.save_models_keeping_levels(RuntimeId::Agy, ver, models).is_ok() {
             info!(runtime = "agy", version = %ver, count = models.len(), "cached agy model catalog");
         }
     }
@@ -22687,6 +22723,7 @@ done
             last_verified_login_at: Some(now_ms - 60_000),
             last_probe_failed: false,
             last_probe_failed_at: None,
+            levels_asked_at: None,
         };
         let fresh_quota = mk_quota(now_ms - 60_000, now_ms + 86_400_000, 0.91);
         reconcile_agy_discovery_summary(
@@ -22726,6 +22763,7 @@ done
             last_verified_login_at: None,
             last_probe_failed: true,
             last_probe_failed_at: Some(now_ms - 1_000),
+            levels_asked_at: None,
         };
         reconcile_agy_discovery_summary(
             &mut rt_failed,
@@ -22746,6 +22784,7 @@ done
             last_verified_login_at: Some(now_ms),
             last_probe_failed: false,
             last_probe_failed_at: Some(now_ms - 10_000),
+            levels_asked_at: None,
         };
         let recovered_quota = mk_quota(now_ms, now_ms + 6 * 86_400_000, 0.91);
         reconcile_agy_discovery_summary(

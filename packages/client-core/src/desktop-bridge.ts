@@ -290,6 +290,7 @@ interface RustRuntimeModel {
   supportsEffort?: boolean;
   efforts?: string[];
   defaultEffort?: string | null;
+  noEfforts?: boolean;
   fastOutput?: boolean;
   isDefault?: boolean;
 }
@@ -1591,9 +1592,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
               const defaultEffort: EffortId | undefined =
                 mod.defaultEffort && isEffort(mod.defaultEffort) && efforts?.includes(mod.defaultEffort)
                   ? mod.defaultEffort
-                  : efforts?.includes("medium")
-                    ? "medium"
-                    : efforts?.[0];
+                  : undefined;
               return {
                 id: mod.id,
                 label: mod.label,
@@ -1601,6 +1600,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
                 ...(mod.isDefault ? { default: true } : {}),
                 ...(efforts ? { efforts } : {}),
                 ...(defaultEffort ? { defaultEffort } : {}),
+                ...(mod.noEfforts && !efforts ? { noEfforts: true } : {}),
                 ...(mod.fastOutput ? { fast: true } : {}),
               };
             }),

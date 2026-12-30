@@ -199,6 +199,7 @@ pub fn normalize_codex_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
                 Some(efforts)
             },
             default_effort,
+            no_efforts: None,
             fast: if fast { Some(true) } else { None },
         });
     }
@@ -222,6 +223,7 @@ fn prefer_configured_model(models: &mut Option<Vec<RuntimeModel>>, config: &Valu
             default: None,
             efforts: None,
             default_effort: None,
+            no_efforts: None,
             fast: None,
         },
     };
@@ -756,6 +758,7 @@ fn normalize_claude_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
                 Some(efforts)
             },
             default_effort,
+            no_efforts: None,
             fast: if fast { Some(true) } else { None },
         });
     }
@@ -921,6 +924,45 @@ fn flatten_select_options(option: &serde_json::Map<String, Value>) -> Vec<(Strin
     flat
 }
 
+/// The levels that ACP configuration options list, and the one that is set.
+fn thought_levels(options: &[Value]) -> (Vec<ModelEffort>, Option<ModelEffort>) {
+    let option = options.iter().filter_map(Value::as_object).find(|o| {
+        matches!(
+            o.get("id").and_then(Value::as_str),
+            Some("thought_level") | Some("effort") | Some("reasoning_effort")
+        ) || o.get("category").and_then(Value::as_str) == Some("thought_level")
+    });
+    let Some(option) = option else { return (Vec::new(), None) };
+    let flat = flatten_select_options(option);
+    let levels = ordered_efforts(&flat.iter().map(|(value, _)| value.as_str()).collect::<Vec<_>>());
+    let set = option.get("currentValue").and_then(Value::as_str).and_then(parse_effort).filter(|e| levels.contains(e));
+    (levels, set)
+}
+
+/// The current model of ACP configuration options and its levels, none of them if it has none. A report
+/// without the model says nothing about any.
+pub(crate) fn levels_of_current_model(options: &Value) -> Option<(String, Vec<ModelEffort>)> {
+    let options = options.as_array()?;
+    let model = options.iter().find(|o| o["id"] == "model").or_else(|| options.iter().find(|o| o["category"] == "model"))?;
+    let id = model["currentValue"].as_str().filter(|id| is_valid_model_id(id))?;
+    Some((id.to_owned(), thought_levels(options).0))
+}
+
+/// Notes what was reported for `model`, and returns whether that is new.
+pub(crate) fn set_levels(model: &mut RuntimeModel, levels: &[ModelEffort]) -> bool {
+    let efforts = (!levels.is_empty()).then(|| levels.to_vec());
+    let no_efforts = levels.is_empty().then_some(true);
+    let changed = model.efforts != efforts || model.no_efforts != no_efforts;
+    model.default_effort = model.default_effort.filter(|effort| levels.contains(effort));
+    model.efforts = efforts;
+    model.no_efforts = no_efforts;
+    changed
+}
+
+pub(crate) fn has_unread_levels(models: &[RuntimeModel]) -> bool {
+    models.iter().any(|model| model.efforts.is_none() && model.no_efforts != Some(true))
+}
+
 /// Normalizes an ACP `session/new` response (`configOptions` or legacy `models.availableModels`)
 /// into `@bosun/identity`-compatible `RuntimeModel`s.
 pub fn normalize_agy_acp_models(session_new_result: &Value) -> Option<Vec<RuntimeModel>> {
@@ -970,27 +1012,7 @@ pub fn normalize_agy_acp_models(session_new_result: &Value) -> Option<Vec<Runtim
         return None;
     }
 
-    // 2. Check optional effort config option for the current model.
-    let mut current_efforts: Vec<ModelEffort> = Vec::new();
-    let mut current_default_effort: Option<ModelEffort> = None;
-    if let Some(opts) = config_options {
-        let effort_opt = opts.iter().filter_map(Value::as_object).find(|o| {
-            matches!(
-                o.get("id").and_then(Value::as_str),
-                Some("thought_level") | Some("effort") | Some("reasoning_effort")
-            ) || o.get("category").and_then(Value::as_str) == Some("thought_level")
-        });
-        if let Some(eo) = effort_opt {
-            let flat = flatten_select_options(eo);
-            let strs: Vec<&str> = flat.iter().map(|(v, _)| v.as_str()).collect();
-            current_efforts = ordered_efforts(&strs);
-            current_default_effort = eo
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .and_then(parse_effort)
-                .filter(|e| current_efforts.contains(e));
-        }
-    }
+    let levels = config_options.map(|options| thought_levels(options)).unwrap_or_default();
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1001,20 +1023,22 @@ pub fn normalize_agy_acp_models(session_new_result: &Value) -> Option<Vec<Runtim
         let label = clean_text(Some(&raw_name), MAX_LABEL_CHARS)
             .or_else(|| clean_text(Some(&id), MAX_LABEL_CHARS))?;
         let is_current = current_model.as_deref() == Some(id.as_str());
-        let (efforts, default_effort) = if is_current && !current_efforts.is_empty() {
-            (Some(current_efforts.clone()), current_default_effort)
-        } else {
-            (None, None)
-        };
-        out.push(RuntimeModel {
+        let mut model = RuntimeModel {
             id,
             label,
             description: None,
             default: if is_current { Some(true) } else { None },
-            efforts,
-            default_effort,
+            efforts: None,
+            default_effort: None,
+            no_efforts: None,
             fast: None,
-        });
+        };
+        // The answer lists the levels of the current model only.
+        if is_current && config_options.is_some() {
+            set_levels(&mut model, &levels.0);
+            model.default_effort = levels.1.filter(|_| model.efforts.is_some());
+        }
+        out.push(model);
     }
 
     finalize_catalog(out, false)
@@ -1052,154 +1076,160 @@ async fn read_acp_response(
     Err("eof waiting for rpc response".to_owned())
 }
 
-/// Spawns a short-lived `agy acp` process with `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
-/// runs `initialize` + `session/new` in an empty temp dir (zero turns), reads models,
-/// closes/deletes the temp session, and exits.
-pub async fn probe_agy_catalog(binary: &Path, timeout_secs: u64) -> AgyCatalogProbe {
-    match tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        probe_agy_catalog_inner(binary),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(_) => {
-            debug!("agy acp catalog probe timed out");
-            AgyCatalogProbe::default()
-        }
-    }
+/// Time for one change of the model, and for all of them, when the levels are read.
+const LEVELS_STEP: Duration = Duration::from_secs(5);
+const LEVELS_LIMIT: Duration = Duration::from_secs(20);
+
+/// A short-lived `agy acp` process in an empty folder. It never gets a prompt.
+struct AgyProbe {
+    child: tokio::process::Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+    _dir: TempDirGuard,
 }
 
-async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
-    let temp_dir = std::env::temp_dir().join(format!("bosun-agy-cat-{}", &uuid_v4()[..8]));
-    if fs::create_dir_all(&temp_dir).is_err() {
-        return AgyCatalogProbe::default();
+struct AgyProbeSession {
+    id: String,
+    close: Option<&'static str>,
+    options: Value,
+}
+
+impl AgyProbe {
+    fn spawn(binary: &Path) -> Option<Self> {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!("bosun-agy-cat-{}", &uuid_v4()[..8])));
+        fs::create_dir_all(&dir.0).ok()?;
+        let mut child = Command::new(binary)
+            .arg("acp")
+            .current_dir(&dir.0)
+            .env_clear()
+            .envs(agy_launch_env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let lines = BufReader::new(child.stdout.take()?).lines();
+        Some(Self { child, stdin, lines, next_id: 0, _dir: dir })
     }
-    let _guard = TempDirGuard(temp_dir.clone());
 
-    let mut cmd = Command::new(binary);
-    cmd.arg("acp")
-        .current_dir(&temp_dir)
-        .env_clear()
-        .envs(agy_launch_env())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        write_json_line(&mut self.stdin, &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await?;
+        read_acp_response(&mut self.stdin, &mut self.lines, id).await
+    }
 
-    let Ok(mut child) = cmd.spawn() else {
-        return AgyCatalogProbe::default();
-    };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill().await;
-        return AgyCatalogProbe::default();
-    };
-    let mut lines = BufReader::new(stdout).lines();
-
-    let result = (async {
-        let mut probe = AgyCatalogProbe::default();
-
-        // 1. initialize
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
+    /// Opens a session and reads the models from it.
+    async fn open(&mut self, probe: &mut AgyCatalogProbe) -> Result<Option<AgyProbeSession>, String> {
+        let init = self
+            .request(
+                "initialize",
+                json!({
                     "protocolVersion": 1,
                     "clientCapabilities": {},
                     "clientInfo": { "name": "bosun", "version": crate::VERSION }
-                }
-            }),
-        )
-        .await?;
-        let init_res = read_acp_response(&mut stdin, &mut lines, 1).await?;
-        if init_res.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
-            return Ok::<_, String>(probe);
+                }),
+            )
+            .await?;
+        if init["protocolVersion"].as_u64() != Some(1) {
+            return Ok(None);
         }
-        let reported_ver = init_res
-            .get("agentInfo")
-            .and_then(|a| a.get("version"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if !reported_ver.as_deref().is_some_and(agy_version_is_supported) {
-            return Ok(probe);
+        let version = init["agentInfo"]["version"].as_str();
+        if !version.is_some_and(agy_version_is_supported) {
+            return Ok(None);
         }
-        probe.version = reported_ver;
+        probe.version = version.map(str::to_owned);
 
-        // 2. session/new (zero prompt, zero turn)
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {
-                    "cwd": temp_dir.to_string_lossy(),
-                    "mcpServers": []
-                }
-            }),
-        )
-        .await?;
-        let new_res = match read_acp_response(&mut stdin, &mut lines, 2).await {
+        let cwd = self._dir.0.to_string_lossy().into_owned();
+        let new = match self.request("session/new", json!({ "cwd": cwd, "mcpServers": [] })).await {
             Err(error) if error.contains("\"code\":-32000") => {
                 probe.signed_out = true;
-                return Ok(probe);
+                return Ok(None);
             }
             other => other?,
         };
-        let session_id = new_res
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        probe.models = normalize_agy_acp_models(&new);
+        let id = new["sessionId"].as_str().map(str::to_owned);
+        probe.logged_in = probe.models.is_some() || id.is_some();
+        let capabilities = &init["agentCapabilities"]["sessionCapabilities"];
+        let offers = |name: &str| !matches!(capabilities[name], Value::Null | Value::Bool(false));
+        let close = if offers("delete") {
+            Some("session/delete")
+        } else if offers("close") {
+            Some("session/close")
+        } else {
+            None
+        };
+        Ok(id.map(|id| AgyProbeSession { id, close, options: new["configOptions"].clone() }))
+    }
 
-        if let Some(models) = normalize_agy_acp_models(&new_res) {
-            probe.models = Some(models);
-            probe.logged_in = true;
-        } else if session_id.is_some() {
-            probe.logged_in = true;
+    async fn set(&mut self, session: &str, option: &str, value: &str) -> Result<Value, String> {
+        let params = json!({ "sessionId": session, "configId": option, "value": value });
+        match tokio::time::timeout(LEVELS_STEP, self.request("session/set_config_option", params)).await {
+            Ok(answer) => Ok(answer?["configOptions"].clone()),
+            Err(_) => Err("agy did not answer in time".to_owned()),
         }
+    }
 
-        // 3. Cleanly delete or close temporary discovery session if supported.
-        if let Some(sid) = session_id {
-            let caps = init_res
-                .get("agentCapabilities")
-                .and_then(|c| c.get("sessionCapabilities"));
-            let close_method = if caps.and_then(|c| c.get("delete")).is_some_and(|v| !v.is_null() && *v != Value::Bool(false)) {
-                Some("session/delete")
-            } else if caps.and_then(|c| c.get("close")).is_some_and(|v| !v.is_null() && *v != Value::Bool(false)) {
-                Some("session/close")
-            } else {
-                None
-            };
-            if let Some(method) = close_method {
-                let _ = write_json_line(
-                    &mut stdin,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": method,
-                        "params": { "sessionId": sid }
-                    }),
-                )
-                .await;
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    read_acp_response(&mut stdin, &mut lines, 3),
-                )
-                .await;
+    /// The CLI lists the levels of the current model only, so each model is made current once. What it then has
+    /// set is no default of that model: it can come from the one before. A model it did not switch to stays unread.
+    async fn read_levels(&mut self, session: &AgyProbeSession, models: &mut [RuntimeModel]) {
+        let Some((first, _)) = levels_of_current_model(&session.options) else { return };
+        let until = tokio::time::Instant::now() + LEVELS_LIMIT;
+        for model in models.iter_mut().filter(|model| model.id != first) {
+            if tokio::time::Instant::now() >= until {
+                debug!("agy took too long to tell the levels of its models");
+                break;
+            }
+            match self.set(&session.id, "model", &model.id).await {
+                Ok(options) => {
+                    if let Some((_, levels)) = levels_of_current_model(&options).filter(|(id, _)| *id == model.id) {
+                        set_levels(model, &levels);
+                    }
+                }
+                Err(error) => debug!(model = %model.id, %error, "agy did not tell the levels of a model"),
             }
         }
+        // In case the CLI keeps the last choice for its next session.
+        let _ = self.set(&session.id, "model", &first).await;
+        let effort = thought_levels(session.options.as_array().map_or(&[], Vec::as_slice)).1;
+        if let Some(effort) = effort {
+            let _ = self.set(&session.id, "thought_level", crate::thread_ops::model_effort_wire_str(effort)).await;
+        }
+    }
 
-        Ok(probe)
-    })
-    .await;
+    async fn close(mut self, session: Option<AgyProbeSession>) {
+        if let Some((id, method)) = session.and_then(|session| Some((session.id, session.close?))) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.request(method, json!({ "sessionId": id }))).await;
+        }
+        let Self { mut child, stdin, .. } = self;
+        drop(stdin);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
 
-    drop(stdin);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    result.unwrap_or_default()
+/// Opens a session of `agy acp` in an empty folder, reads its models and their levels, and closes it. No turn runs.
+/// `timeout_secs` counts until the models are read; the levels have a limit of their own.
+pub async fn probe_agy_catalog(binary: &Path, timeout_secs: u64) -> AgyCatalogProbe {
+    let mut found = AgyCatalogProbe::default();
+    let Some(mut agy) = AgyProbe::spawn(binary) else { return found };
+    let session = match tokio::time::timeout(Duration::from_secs(timeout_secs), agy.open(&mut found)).await {
+        Ok(Ok(session)) => session,
+        Ok(Err(_)) => None,
+        Err(_) => {
+            debug!("agy acp catalog probe timed out");
+            None
+        }
+    };
+    if let (Some(session), Some(models)) = (&session, found.models.as_mut()) {
+        agy.read_levels(session, models).await;
+    }
+    agy.close(session).await;
+    found
 }
 
 /// Utility used by tests and `bosun probe`: map runtime -> normalized models from raw JSON.

@@ -326,6 +326,9 @@ pub struct TurnResult {
     pub interrupted: bool,
 }
 
+/// Called with the version of the agent, a model and the levels it has.
+pub type LevelNotes = Arc<dyn Fn(&str, &str, &[ModelEffort]) + Send + Sync>;
+
 /// Unified async interface implemented by `ClaudeAdapter`, `CodexAdapter`, and `AgyAcpAdapter`.
 pub trait RuntimeAdapter: Send + Sync {
     fn runtime_id(&self) -> RuntimeId;
@@ -339,6 +342,9 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// Where the adapter shows what native subagents do in threads of their own.
     fn set_native_children(&self, _children: Arc<crate::native_children::NativeChildren>) {}
+
+    /// Takes the levels that a session reports for its model.
+    fn set_level_notes(&self, _notes: LevelNotes) {}
 
     /// Decides before each message whether the account that would pay for it is the right one.
     fn set_billing_gate(&self, _gate: Arc<billing::BillingGate>) {}

@@ -283,6 +283,8 @@ pub struct RuntimeModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<ModelEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_efforts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
 }
 

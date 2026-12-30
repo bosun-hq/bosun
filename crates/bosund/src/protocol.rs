@@ -167,6 +167,9 @@ pub struct RuntimeModel {
     pub efforts: Option<Vec<ModelEffort>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<ModelEffort>,
+    /// The agent said that this model has no levels. Without it and without `efforts`, Antigravity has not told yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_efforts: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
 }
