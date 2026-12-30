@@ -15059,8 +15059,16 @@ done
             .unwrap().expect("selection alone cannot confirm context delivery");
         assert_eq!(source, "codex");
         let head = events.head(&thread_id).unwrap().unwrap();
-        let log = events.read_records(&thread_id, head.epoch, head.seq - 1, 1).unwrap();
-        assert_eq!(serde_json::from_str::<RecordBody>(&log[0].payload_json).unwrap().kind, "thread");
+        let log = events.read_records(&thread_id, head.epoch, head.seq - 2, 2).unwrap();
+        let log: Vec<RecordBody> = log.iter().map(|r| serde_json::from_str(&r.payload_json).unwrap()).collect();
+        assert_eq!(log[0].kind, "thread");
+        // The place of the switch is on record at once, before the new runtime has had a turn.
+        assert_eq!((log[1].kind.as_str(), &log[1].data["code"]), ("notice", &json!("runtime_switched")));
+        assert_eq!(log[1].data["runtimeEpoch"], 1);
+        assert_eq!(log[1].data["from"]["runtime"], "codex");
+        assert_eq!(log[1].data["from"]["mode"], "full_access");
+        assert_eq!(log[1].data["to"]["runtime"], "agy");
+        assert_eq!(log[1].data["to"]["mode"], "auto_edit");
 
         // Verify fail-closed: `read_only` -> `agy` MUST still reject with `unsupported_target`!
         let ro_desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();

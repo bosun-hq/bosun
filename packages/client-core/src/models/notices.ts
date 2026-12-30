@@ -1,5 +1,6 @@
 import { daemonText, isBareCode, isLocalText, programErrorText, saysSignedOut, taskEndText, unstartedText, type MachineNameOf } from "./daemon-text.ts";
 import { FORK_COPY, readForkNotice } from "./thread-fork.ts";
+import { changeTitle, readThreadChange } from "./thread-changes.ts";
 import type { NoticeItem } from "../types.ts";
 
 /**
@@ -25,7 +26,7 @@ const RESTARTED: Record<string, string> = {
 
 const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => Shown)> = {
   interrupt_requested: line("已停止"),
-  server_restarted: card("neutral", "Bosun 在那台机器上重启了", "进行中的运行已停止。"),
+  server_restarted: card("warning", "Bosun 在那台机器上重启了", "进行中的运行已中断，不是你停止的。"),
   session_restarted: data => (data.reason === "model_changed" ? null : line(RESTARTED[text(data.reason)] ?? "已开启新的原生会话继续此线程")),
   context_recovered: line("已恢复上下文"),
   runtime_updated: line("运行时已更新"),
@@ -76,8 +77,7 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
     data.changesNotCopied === true ? `${FORK_COPY.intact}${FORK_COPY.uncommitted}` : FORK_COPY.intact),
   fork_seed_uncertain: card("warning", FORK_COPY.uncertain),
   fork_seed_settled: data => line(data.resolution === "without" ? "已选择不带摘录继续" : "已选择重新发送摘录"),
-  // The settings themselves, the task's own card or the project's pages show these.
-  settings_changed: null,
+  // The task's own card or the project's pages show these.
   task_result_delivered: null,
   // The run that it stopped says it, with the reason.
   usage_limited: null,
@@ -111,6 +111,8 @@ function agentNotice(code: string): Shown | undefined {
     case "quarantined":
       return card("danger", `这个版本的 ${name} CLI 已停用`,
         `${name} 在另一个线程中报告了未经批准的操作。这台机器上的 Bosun 已停用这个版本的 ${name} CLI。`);
+    case "picture_unreadable":
+      return card("warning", `${name} 发来的图片无法读取`, "图片的格式不支持，或者内容不完整。可以让它重新生成，或者把图片存成文件。");
     case "config_changed":
       return line(`${name} 自行改了模型或思考强度，下一条消息前会改回线程的设置`);
     default:
@@ -175,8 +177,13 @@ export function noticeItem(kind: "notice" | "error", id: string, data: Data, ts:
   const words = plain(daemonText(text(data.body) || text(data.message) || text(data.text), nameOf));
   const own = plain(daemonText(text(data.title), nameOf));
   const fork = readForkNotice(data);
-  const item = (shown: Shown): NoticeItem | null => shown && { kind: "notice", id, ts, ...(code && { code }), ...(fork && { fork }), ...shown };
+  const item = (shown: Shown): NoticeItem | null => shown && { kind: "notice", id, ts, ...(code && { code }), ...(fork && { fork }),
+    ...(code === "runtime_handoff" && Number.isSafeInteger(data.runtimeEpoch) && { epoch: data.runtimeEpoch as number }), ...shown };
 
+  if (code === "settings_changed" || code === "runtime_switched") {
+    const change = readThreadChange(data);
+    return change && { kind: "notice", id, ts, code, change, tone: "neutral", title: changeTitle(change), body: "", quiet: true };
+  }
   // The run went on, so it is not a failure.
   if (data.willRetry === true) return item({ tone: "neutral", title: "运行时遇到临时错误，已自动重试", ...(isLocalText(words) || !words ? { body: words } : { body: "", detail: words }) });
   // Its class is a permission error, and what helps is in the notice of its code.

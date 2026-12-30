@@ -39,6 +39,10 @@ function talk(h: Harness, start = 1_700_000_000_000) {
   add("a1", "assistant_message", "completed", { text: "work done" }, "run1");
   add("u3", "user_message", "cancelled", { text: "withdrawn", queue: { position: 2 } });
   add("run1", "run", "completed");
+  add("ntc_switch", "notice", "completed", {
+    code: "runtime_switched", runtimeEpoch: 1, from: { runtime: "codex", model: "gpt", effort: "max", mode: "auto_edit" },
+    to: { runtime: "agy", model: "gemini", effort: null, mode: "auto_edit" },
+  });
   add("u2", "user_message", "completed", { text: "sent later" }, "run2");
   add("run2", "run", "running");
   add("art_0123456789abcdef", "artifact", "completed", {
@@ -94,7 +98,7 @@ describe("a new device starts at the snapshot", () => {
       tail(h);
       const full = await fullRead(h);
       expect(full.items.map(item => item.id)).toEqual([
-        "u1", "a1", "think", "ok", "change", "task_1", "u2", "art_0123456789abcdef", "plan", "ask", "secret", "a2", "result", "a3", "tail",
+        "u1", "a1", "think", "ok", "change", "task_1", "ntc_switch", "u2", "art_0123456789abcdef", "plan", "ask", "secret", "a2", "result", "a3", "tail",
       ]);
       expect(full.queued.map(message => message.id)).toEqual(["u4"]);
       expect(full.summary).toMatchObject({ title: "Named by a person", pinned: true, homeThreadId: "thr_home", projectContext: { goal: "new" } });
@@ -237,7 +241,7 @@ test("reading everything again after a snapshot start keeps the messages at thei
     await settle();
     // Only the first record of a queued message is known then.
     expect(h.items(session).slice(0, 7), restart ? "after a restart" : "").toEqual(["u1", "a1", "u2", "think", "ok", "change", "task_1"]);
-    expect(h.items(session)).toHaveLength(15);
+    expect(h.items(session)).toHaveLength(16);
     session.close();
   }
 });
@@ -252,7 +256,7 @@ test("the thread of a removed machine starts at the snapshot before its cutoff",
     h.append(h.text("forged", "written after the removal"));
     const session = await h.connect(h.phone);
     await until(() => h.items(session).includes("tail"));
-    expect(h.items(session)).toHaveLength(15);
+    expect(h.items(session)).toHaveLength(16);
     expect(h.items(session)).not.toContain("forged");
     expect(subs(h)).toEqual(usable ? [1] : [1, 0]);
     expect(session.thread(h.thread)!.summary).toMatchObject({ waiting: [], running: false, location: { machineRemoved: true } });
@@ -268,7 +272,7 @@ test("a snapshot under a key that arrives later is read once the key is here", a
   h.forgetFirstKey();
   const session = await h.connect(h.phone);
   await until(() => h.items(session).includes("tail"));
-  expect(h.items(session)).toHaveLength(15);
+  expect(h.items(session)).toHaveLength(16);
   expect(subs(h)).toEqual([undefined]);
 });
 

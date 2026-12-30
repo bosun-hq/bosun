@@ -105,16 +105,19 @@ export function RuntimeTile({
   runtime,
   status = null,
   size = 18,
+  mark,
   label,
 }: {
   runtime: string;
   status?: TileStatus;
   size?: number;
+  /** The size of the logo in it. */
+  mark?: number;
   label?: string;
 }) {
   const spec = resolveLogo(runtime);
-  const radius = size <= 14 ? 4 : 6;
-  const iconSize = Math.round(size * 0.72);
+  const radius = mark ? 9 : size <= 14 ? 4 : 6;
+  const iconSize = mark ?? Math.round(size * 0.72);
   return (
     <span
       className="runtime-tile"

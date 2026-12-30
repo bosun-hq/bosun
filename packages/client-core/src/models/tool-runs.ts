@@ -4,7 +4,7 @@ import type { ToolCallKind, ToolRunItem, ToolStep, ToolStepKind } from "../types
 import { formatCommandValue } from "./diff-parser.ts";
 import { clipText, plainValue } from "./plain-text.ts";
 import { messageAttachments } from "./thread-messages.ts";
-import { BUILTIN_SERVER, builtinTool, isImageGeneration, toolLabel } from "./tool-labels.ts";
+import { BUILTIN_SERVER, builtinTool, handsImageOn, innerTool, isImageGeneration, toolLabel } from "./tool-labels.ts";
 import { mcpText, redact, stepApp, stepAppOf, stepArgs, stepFailure, stepResult, stepTitle } from "./tool-steps.ts";
 
 function stepStatus(status: unknown): ToolStep["status"] {
@@ -96,6 +96,21 @@ function foundNothing(data: Record<string, unknown>): boolean {
 const resultText = (value: unknown): string =>
   typeof value === "string" ? value : value == null ? "" : mcpText(value) ?? JSON.stringify(value, null, 2);
 
+const TASK_KEYS = ["subagentId", "agentId", "taskId", "conversationId"];
+
+/** The subtask that a call of Antigravity names: what it wrote to, or what its result says it started. */
+function agentTaskOf(server: string, name: string, input: Record<string, unknown>, output: unknown): string | undefined {
+  if (server !== "agy") return undefined;
+  if (name === "send_message") return text(input.Recipient) || undefined;
+  let result = output;
+  if (typeof output === "string" && output.trimStart().startsWith("{")) {
+    try { result = JSON.parse(output); } catch { /* Only text. */ }
+  }
+  const said = Object.entries(record(result)).find(([key, value]) =>
+    typeof value === "string" && value && TASK_KEYS.some(known => known.toLowerCase() === key.replace(/_/g, "").toLowerCase()));
+  return said && text(said[1]);
+}
+
 /** The record that a step of `toolRunOf` comes from. Its files are kept under that name. */
 export const itemOfStep = (step: string): string => step.replace(/:0$/, "");
 
@@ -145,14 +160,15 @@ export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "d
   // What Bosun's own tools do has cards of its own, such as a subtask or an artifact.
   if (!name || server === "bosun") return null;
   const input = record(data.input);
-  const kind = toolKind(server, name);
+  const inner = innerTool(server, name, data.input);
+  const kind = inner?.kind ?? toolKind(server, name);
   const app = stepApp(server, name);
   const built = builtinTool(server, name, data.input);
   const path = built ? text(input.file_path) || text(input.path) || text(input.notebook_path) : "";
   const summary = (app && stepTitle(server, name, data.input)) || toolLabel(server, name, data.input);
   const progress = status === "running" ? clipText(plainValue(text(data.progress)), LINE) : "";
   const after = [
-    ...(built || app
+    ...(built || app || inner
       ? []
       : Object.entries(input).flatMap(([key, value]) => {
           const shown = scalar(value).replace(/\s+/g, " ").trim();
@@ -163,11 +179,17 @@ export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "d
   const args = app ? stepArgs(data.input) : [];
   const output = app
     ? status === "failed" || status === "declined" ? stepFailure(data.error ?? data.output) : stepResult(name, data.output) ?? ""
-    : resultText(data.error ?? data.output);
-  const generated = isImageGeneration(server, name);
-  const prompt = generated ? clipText(plainValue(text(input.prompt)), 2_000) : "";
+    : inner
+      // Why it failed can help. What it returned is for the agent.
+      ? status === "failed" ? redact(resultText(data.error ?? data.output), 300) : ""
+      : resultText(data.error ?? data.output);
+  const handedOn = handsImageOn(server, name, data.input);
+  const generated = handedOn || isImageGeneration(server, name);
+  // What Antigravity writes to its subagent is an instruction of its own, not what the person asked for.
+  const prompt = generated && !handedOn ? clipText(plainValue(text(input.prompt) || text(input.Prompt)), 2_000) : "";
+  const agentTask = agentTaskOf(server, name, input, data.output);
   // The line shows a built-in tool's own argument, and a step hides what was typed.
-  const code = built?.target || app || data.input == null ? "" : JSON.stringify(data.input);
+  const code = built?.target || app || inner || data.input == null ? "" : JSON.stringify(data.input);
   return {
     kind: "tool_run",
     id: body.item,
@@ -180,7 +202,8 @@ export function toolRunOf(body: Pick<RecordBody, "kind" | "item" | "status" | "d
       ...(code ? { code } : {}),
       ...(output ? { output, ...cut } : {}),
       ...messageAttachments(data.attachments),
-      ...(generated ? { generatedImage: prompt ? { prompt } : {} } : {}),
+      ...(generated ? { generatedImage: { ...(prompt && { prompt }), ...(handedOn && { handedOn }) } } : {}),
+      ...(agentTask ? { agentTask } : {}),
       call: {
         kind,
         summary,

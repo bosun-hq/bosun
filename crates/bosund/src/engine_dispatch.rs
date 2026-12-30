@@ -1665,7 +1665,7 @@ async fn handle_thread_settings(
     };
 
     let mut updated_mode: Option<PermissionMode> = None;
-    let (settings, changed, active_run) = {
+    let (before, settings, changed, mode_before, active_run) = {
         let mut threads = shared.threads.lock().unwrap();
         let Some(st) = threads.get_mut(thread) else {
             return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
@@ -1689,6 +1689,7 @@ async fn handle_thread_settings(
             Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
         };
         let changed = settings != before;
+        let mode_before = st.mode;
         if changed {
             st.model = settings.model.clone();
             st.effort = settings.effort_str();
@@ -1702,7 +1703,7 @@ async fn handle_thread_settings(
             st.mode = effective;
             updated_mode = Some(effective);
         }
-        (settings, changed, st.active_run.clone())
+        (before, settings, changed, mode_before, st.active_run.clone())
     };
 
     if let Some(mode) = updated_mode {
@@ -1720,8 +1721,19 @@ async fn handle_thread_settings(
         emit_thread_header_update(shared, thread);
     }
 
-    if changed {
-        let after = active_run.or_else(|| shared.events.latest_run(thread).ok().flatten());
+    let new_mode = updated_mode.filter(|mode| *mode != mode_before);
+    if changed || new_mode.is_some() {
+        let running = active_run.is_some();
+        let mut data = json!({
+            "code": "settings_changed", "model": settings.model, "effort": settings.effort_str(), "fast": settings.fast,
+            "from": { "model": before.model, "effort": before.effort_str(), "fast": before.fast },
+            "running": running,
+        });
+        if let Some(mode) = new_mode {
+            data["mode"] = json!(permission_mode_wire_str(mode));
+            data["from"]["mode"] = json!(permission_mode_wire_str(mode_before));
+        }
+        data["after"] = json!(active_run.or_else(|| shared.events.latest_run(thread).ok().flatten()));
         let _ = shared.emit_thread_record(
             thread,
             &RecordBody {
@@ -1730,10 +1742,7 @@ async fn handle_thread_settings(
                 run: None,
                 ts: Utc::now().timestamp_millis(),
                 status: "completed".to_owned(),
-                data: json!({
-                    "code": "settings_changed", "model": settings.model, "effort": settings.effort_str(),
-                    "fast": settings.fast, "after": after,
-                }),
+                data,
                 native: None,
             },
         );
@@ -1862,6 +1871,8 @@ async fn handle_thread_runtime_switch(
         // Commit the new header and invalidate the previous runtime's native
         // session ID together. A failed append leaves the old chat usable.
         let mut next = st.clone();
+        let before = RunSettings::of(st);
+        let old_runtime = st.runtime;
         next.runtime = parsed.runtime;
         next.runtime_epoch = new_epoch;
         next.profile = parsed.profile;
@@ -1873,6 +1884,31 @@ async fn handle_thread_runtime_switch(
         }
         next.last_header = Some(switch_rec);
         next.mode = shared.permissions.set_thread_mode(&parsed.thread, narrowed_mode);
+        // The header is one record that is written over, so the place of the switch needs one of its own. That the new
+        // runtime has the conversation is told by the receipt of its first turn.
+        let after = RunSettings::of(&next);
+        let side = |runtime: RuntimeId, settings: &RunSettings, mode| {
+            json!({
+                "runtime": runtime.as_str(), "model": settings.model, "effort": settings.effort_str(),
+                "mode": permission_mode_wire_str(mode),
+            })
+        };
+        let data = json!({
+            "code": "runtime_switched", "runtimeEpoch": new_epoch,
+            "from": side(old_runtime, &before, current_mode), "to": side(next.runtime, &after, next.mode),
+        });
+        let switched = RecordBody {
+            item: gen_id("ntc"),
+            kind: "notice".to_owned(),
+            run: None,
+            ts: now_ms,
+            status: "completed".to_owned(),
+            data,
+            native: None,
+        };
+        if let Err(error) = shared.emit_thread_record_locked(&parsed.thread, &mut next, &switched) {
+            warn!(%error, "the place of a runtime switch was not recorded");
+        }
         *st = next;
     }
 

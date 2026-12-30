@@ -72,14 +72,38 @@ export function builtinTool(server: string, name: string, input: unknown): { ver
   return entry && { verb: entry.verb, target: clip(entry.arg?.(object(input)) ?? "", 60) };
 }
 
-/** Codex's image generation: drawn as an image block in the thread, never under its raw `codex.imageGeneration` name. */
+/** The agent's own image generation: drawn as an image block in the thread, never under its raw `codex.imageGeneration` name. */
 export function isImageGeneration(server: string, name: string): boolean {
-  return server === "codex" && name === "imageGeneration";
+  return (server === "codex" && name === "imageGeneration") || (server === "agy" && name === "generate_image");
+}
+
+/** Antigravity hands an image on to a subagent of this type. Its role and prompt are free text and prove nothing. */
+export const handsImageOn = (server: string, name: string, input: unknown): boolean =>
+  server === "agy" && name === "invoke_subagent" && object(input).TypeName === "image-generator";
+
+type InnerTool = { kind: "agent" | "todo" | "other"; label: (input: Record<string, unknown>) => string };
+
+/** How Antigravity runs itself. The arguments are its own instructions and IDs, which say nothing to the person. */
+const INNER_TOOLS: Readonly<Record<string, InnerTool>> = {
+  invoke_subagent: { kind: "agent", label: () => "派发子任务" },
+  send_message: { kind: "other", label: () => "给子任务发消息" },
+  schedule: {
+    kind: "other",
+    label: ({ DurationSeconds: seconds }) => (typeof seconds === "number" && seconds > 0 ? `等待 ${Math.round(seconds)} 秒后继续` : "安排稍后继续"),
+  },
+  update_steps: { kind: "todo", label: () => "更新步骤" },
+};
+
+export function innerTool(server: string, name: string, input: unknown): { kind: InnerTool["kind"]; label: string } | undefined {
+  const tool = server === "agy" && Object.hasOwn(INNER_TOOLS, name) ? INNER_TOOLS[name]! : undefined;
+  return tool && { kind: tool.kind, label: tool.label(object(input)) };
 }
 
 /** One readable line: "读取 README.md", or "berth.deploy" for an MCP tool. */
 export function toolLabel(server: string, name: string, input?: unknown): string {
-  if (isImageGeneration(server, name)) return "生成图片";
+  if (isImageGeneration(server, name) || handsImageOn(server, name, input)) return "生成图片";
+  const inner = innerTool(server, name, input);
+  if (inner) return inner.label;
   const built = builtinTool(server, name, input);
   if (built) return `${built.verb} ${built.target}`.trim();
   return [server === BUILTIN_SERVER ? "" : server, name].filter(Boolean).join(".");

@@ -174,6 +174,7 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .notice-line { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 24px; padding: 0; font-size: 14px; line-height: 20px; color: var(--description); text-align: left; }
 .notice-line > span { min-width: 0; }
 .notice-line:not([data-tone="warning"]):not(button) { padding-left: 18px; }
+.notice-line:not([data-tone="warning"]):has(> svg) { padding-left: 0; }
 .notice-line > svg, .notice-line > .icon { flex-shrink: 0; }
 .notice-card { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; border-radius: 12px; background: var(--fill-weak); font-size: 13px; line-height: 20px; color: var(--subtitle); }
 .notice-card[data-tone="danger"] { background: var(--danger-bg); color: var(--danger); }
@@ -186,6 +187,29 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .notice-warnings ul { display: flex; flex-direction: column; gap: 10px; margin: 6px 0 0; padding: 10px 14px; border: 1px solid var(--hairline); border-radius: 12px; list-style: none; font-size: 13px; line-height: 20px; color: var(--subtitle); }
 .notice-warnings li { overflow-wrap: anywhere; user-select: text; }
 .notice-warnings small { margin-left: 8px; padding: 1px 6px; border-radius: 6px; background: var(--fill-weak); font-size: 11.5px; color: var(--description); }
+/* What changed between two messages */
+.change-card { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--card); }
+.change-card__marks { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.change-card__text { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.change-card__text b { display: block; font-size: 14px; line-height: 20px; font-weight: 600; color: var(--title); }
+.change-card__text p { margin: 2px 0 0; font-size: 13px; line-height: 20px; color: var(--description); }
+.change-card__text .change-card__target { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.change-card time, .change-line time { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--description); }
+.change-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 26px; font-size: 13px; line-height: 20px; color: var(--description); }
+.change-line__part { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.change-line__part b { font-weight: 600; color: var(--subtitle); }
+.change-line__icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 8px; background: var(--fill); color: var(--subtitle); }
+.change-value { display: inline-flex; align-items: center; gap: 5px; min-width: 0; padding: 1px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); font-size: 12px; line-height: 18px; color: var(--title); overflow-wrap: anywhere; }
+.change-value[data-old] { border-color: var(--hairline); background: var(--fill-weak); color: var(--description); }
+.change-level { display: inline-flex; align-items: flex-end; gap: 1px; }
+.change-level i { width: 3px; border-radius: 1px; background: var(--fill-medium); }
+.change-level i[data-on] { background: currentColor; }
+.change-level i:nth-child(1) { height: 4px; }
+.change-level i:nth-child(2) { height: 6px; }
+.change-level i:nth-child(3) { height: 8px; }
+.change-level i:nth-child(4) { height: 10px; }
+.change-level i:nth-child(5) { height: 12px; }
+.timeline--phone .change-card { padding: 12px 14px; }
 .timeline--phone .notice-line { min-height: 32px; font-size: 15px; color: var(--subtitle); }
 
 /* Pictures of messages and tools */

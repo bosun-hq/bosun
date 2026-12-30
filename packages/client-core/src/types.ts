@@ -1,3 +1,4 @@
+import type { ThreadChange } from "./models/thread-changes.ts";
 import type { MachineReplacementMap, ReplacementChanges } from "./models/machine-roster.ts";
 import type { RetryOffer } from "./models/task-offers.ts";
 import type { ArtifactReply, ArtifactReplyReceipt } from "./models/artifact-actions.ts";
@@ -519,7 +520,13 @@ export interface ToolStep {
   /** Images and other files that a tool returned. */
   attachments?: AttachmentMeta[];
   /** The agent drew an image. The timeline shows it as one. */
-  generatedImage?: { prompt?: string };
+  generatedImage?: {
+    prompt?: string;
+    /** The call only handed the work on. It ends at once, and the image comes later or not at all. */
+    handedOn?: true;
+  };
+  /** The subtask that the call started, wrote to or came from, by the ID the agent gave it. */
+  agentTask?: string;
   diff?: UnifiedFileDiff;
   /** How the row of a command or tool reads. Without it the row shows `title`. */
   call?: ToolCallText;
@@ -877,6 +884,10 @@ export interface NoticeItem {
   signedOut?: boolean;
   /** What the daemon calls it. */
   code?: string;
+  /** A change of the thread's runtime, model or settings, which has a row of its own. */
+  change?: ThreadChange;
+  /** The turn of the runtime that a receipt is for. */
+  epoch?: number;
   fork?: ForkNotice;
   /** The usage limit that stopped a run. */
   limit?: { run: string; account: string; window: UsageLimitWindow; resetAt: number | null; message?: string };
