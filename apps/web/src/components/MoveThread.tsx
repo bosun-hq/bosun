@@ -26,6 +26,8 @@ import {
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canCloneOn } from "./AddRepositoryDialog.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
+import { ChangeArrow, ChangeDivider } from "./ChangeDivider.tsx";
+import { Icon } from "./Icon.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import { ActionButton } from "./kit.tsx";
@@ -604,13 +606,22 @@ export function EarlierPartLink({
     : source.threads().find(t => t.id === thread.id)?.earlier?.at(-1);
   if (!previous) return null;
   return (
-    <div className="bosun-earlier" data-testid="thread-earlier">
-      <span>从 {previous.location.machineName} 搬到了 {thread.location.machineName}</span>
-      {onOpenThread && (
-        <button type="button" className="bosun-inline-action" data-testid="thread-earlier-open" onClick={() => onOpenThread(previous.id)}>
-          查看之前的对话
-        </button>
-      )}
+    <div className="bosun-earlier">
+      <ChangeDivider
+        testId="thread-earlier"
+        summary={`从 ${previous.location.machineName} 搬到了 ${thread.location.machineName}`}
+        action={onOpenThread && (
+          <button type="button" className="bosun-inline-action" data-testid="thread-earlier-open" onClick={() => onOpenThread(previous.id)}>
+            查看之前的对话
+          </button>
+        )}
+      >
+        <span className="change-divider__part">
+          <span className="change-divider__old"><Icon name="monitor" size={15} />{previous.location.machineName}</span>
+          <ChangeArrow />
+          <b><Icon name="monitor" size={15} />{thread.location.machineName}</b>
+        </span>
+      </ChangeDivider>
       {empty && !isThreadHandedOver(thread) && <p>之前的对话已经交给新机器，发一条消息就能接着做。</p>}
     </div>
   );

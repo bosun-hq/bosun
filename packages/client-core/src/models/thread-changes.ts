@@ -97,7 +97,7 @@ export function changeNote(change: ThreadChange): string {
   if (change.kind === "runtime") {
     const { from, to } = change;
     return [
-      change.delivered ? "已接手，前面的对话和工作区状态以摘要带入" : "从下一条消息接手，前面的对话和工作区状态以摘要带入",
+      change.delivered ? "已接手，对话以摘要带入" : "从下一条消息接手，对话以摘要带入",
       from.mode && to.mode && from.mode !== to.mode ? `权限改为${PERMISSION_MODE_META[to.mode].label}` : "",
     ].filter(Boolean).join("。");
   }
