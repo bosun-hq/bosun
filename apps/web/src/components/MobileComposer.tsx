@@ -259,6 +259,8 @@ export interface MobileComposerProps {
   onInterrupt?: () => Promise<void>;
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
+  /** The thread has no project: `/terminal` only shows what the agent ran. */
+  terminalHistoryOnly?: boolean;
   onOpenMachineSettings?: () => void;
   /** Lets the machine look again whether its agents are signed in. */
   onRecheckRuntimes?: (() => Promise<void>) | undefined;
@@ -328,6 +330,7 @@ export function MobileComposer({
   onInterrupt,
   onNewThread,
   onToggleTerminal,
+  terminalHistoryOnly = false,
   onOpenMachineSettings,
   onRecheckRuntimes,
   dispatchTo,
@@ -462,9 +465,10 @@ export function MobileComposer({
         canNew: Boolean(onNewThread),
         stopState: inThread ? (running ? "running" : "idle") : "omit",
         canTerminal: desktop && Boolean(onToggleTerminal),
+        terminalHistoryOnly,
         canDispatch: dispatchTo !== undefined,
       }),
-    [hasVisibleRuntimes, onNewThread, inThread, running, desktop, onToggleTerminal, dispatchTo !== undefined],
+    [hasVisibleRuntimes, onNewThread, inThread, running, desktop, onToggleTerminal, terminalHistoryOnly, dispatchTo !== undefined],
   );
 
   const canMentionFiles = files !== undefined;

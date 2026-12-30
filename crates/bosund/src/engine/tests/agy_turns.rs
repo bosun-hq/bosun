@@ -109,6 +109,20 @@ async fn several_images_go_to_their_calls_and_a_doubtful_one_to_none() {
     assert_eq!(drawn_by("hand t1; draw s1/shot.png a; draw s1/b.png b").await, rows(&[&[]]));
 }
 
+#[tokio::test]
+async fn a_name_in_the_answer_is_matched_whole_and_only_in_the_folder_of_the_conversation() {
+    let rows = |rows: &[&[&str]]| rows.iter().map(|row| row.iter().map(|&name| name.to_owned()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    // Another name that ends in the same words, or a file of another folder, names none of the images.
+    assert_eq!(drawn_by(r#"hand t1; draw s1/first.png a; draw s1/final.png b; tell '[poster](file://[scratch]/output/notfinal.png)'"#).await, rows(&[&[]]));
+    assert_eq!(drawn_by(r#"hand t1; draw s1/first.png a; draw s1/final.png b; tell '[poster](file://[scratch]/output/final.png)'"#).await, rows(&[&[]]));
+    assert_eq!(drawn_by("hand t1; draw s1/a.png a; sleep 0.05; draw s1/ba.png b; tell 'only ba.png'").await, rows(&[&["ba.png"]]));
+    // A link to the folder of the conversation, also with an encoded name, still counts.
+    assert_eq!(drawn_by(r#"hand t1; draw s1/first.png a; draw s1/final.png b; tell "[poster](file://$brain/s1/final.png)""#).await, rows(&[&["final.png"]]));
+    assert_eq!(drawn_by(r#"hand t1; draw s1/a.png a; draw "s1/red apple.png" b; tell "[apple](file://$brain/s1/red%20apple.png)""#).await, rows(&[&["red apple.png"]]));
+    // Two images of one call, one of them chosen and copied under another name: nothing says which, so none is taken.
+    assert_eq!(drawn_by(r#"hand t1; draw s1/poster_1.jpg a; sleep 0.05; draw s1/poster_2.jpg b; tell '[海报](file://[scratch]/output/final.png) [提示词](file://[scratch]/output/prompt.txt)'"#).await, rows(&[&[]]));
+}
+
 /// What the thread changed to and from, in the order of the conversation.
 fn changes(f: &Fixture) -> Vec<Value> {
     f.of_kind("notice").into_iter().filter(|r| r.data["code"] == "settings_changed").map(|r| r.data).collect()
