@@ -378,22 +378,29 @@ fn codex_file_changes(item: &Value) -> Value {
     changes
 }
 
-/// The patches that the model is still writing, with the size that was shown last. Codex sends each one again
-/// twice a second, whole, so it is only passed on when it has grown by a quarter.
+struct WrittenPatch {
+    /// The size that was shown last.
+    shown: usize,
+    /// The model's response with this patch has ended.
+    complete: bool,
+}
+
+/// The patches that the model writes and Codex has not started to apply. Codex sends each one again twice a second,
+/// whole, so it is only passed on when it has grown by a quarter.
 #[derive(Default)]
-struct Written(HashMap<String, usize>);
+struct Written(HashMap<String, WrittenPatch>);
 
 impl Written {
     fn update(&mut self, call_id: &str, changes: Value, started: bool) -> Option<TurnEvent> {
         let call_id = call_id.to_owned();
         let size = changes.to_string().len();
         match self.0.get_mut(&call_id) {
-            Some(shown) if size < *shown + *shown / 4 => return None,
-            Some(shown) => *shown = size,
+            Some(patch) if size < patch.shown + patch.shown / 4 => return None,
+            Some(patch) => patch.shown = size,
             None if started => {}
             None if changes.as_array().is_none_or(Vec::is_empty) => return None,
             None => {
-                self.0.insert(call_id.clone(), size);
+                self.0.insert(call_id.clone(), WrittenPatch { shown: size, complete: false });
                 return Some(TurnEvent::ToolCallStarted {
                     call_id,
                     name: "fileChange".to_owned(),
@@ -411,6 +418,25 @@ impl Written {
         if self.0.remove(call_id).is_some() {
             *event = TurnEvent::FileChangeUpdated { call_id: std::mem::take(call_id), changes: input["changes"].take() };
         }
+    }
+
+    fn response_ended(&mut self) {
+        self.0.values_mut().for_each(|patch| patch.complete = true);
+    }
+
+    /// Codex says nothing about a patch that does not fit its file. It is over when the turn goes on with something
+    /// else, because Codex applies the patches of a response before it asks the model again.
+    fn refused(&mut self, next: Option<&str>) -> Vec<TurnEvent> {
+        let over: Vec<String> =
+            self.0.iter().filter(|(id, patch)| patch.complete && next != Some(id.as_str())).map(|(id, _)| id.clone()).collect();
+        over.into_iter()
+            .map(|call_id| {
+                self.0.remove(&call_id);
+                TurnEvent::ToolCallCompleted {
+                    call_id, name: "fileChange".to_owned(), output: json!({ "status": "failed" }), is_error: true, diff: None,
+                }
+            })
+            .collect()
     }
 }
 
@@ -2155,6 +2181,7 @@ impl CodexProcess {
                     if method == "thread/tokenUsage/updated"
                         && own_thread.as_deref().is_none_or(|own| params["threadId"] == own)
                     {
+                        written.response_ended();
                         // Also the total that a resumed thread repeats before its first turn.
                         if !usage.observe(&params["tokenUsage"]) {
                             continue;
@@ -2456,6 +2483,19 @@ impl CodexProcess {
                 // Track reasoning start timestamps and started tool calls so `item/completed`
                 // can backfill `duration_ms` and synthesize missing `ToolCallStarted` when a
                 // read-only sandboxed command fails immediately without an `item/started`.
+                let next = match method.as_str() {
+                    "item/started" => Some(&params["item"]["id"]),
+                    "item/fileChange/patchUpdated" => Some(&params["itemId"]),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    for refused in written.refused(next.as_str()) {
+                        if let TurnEvent::ToolCallCompleted { call_id, .. } = &refused {
+                            started_tool_items.remove(call_id);
+                        }
+                        events.insert(0, refused);
+                    }
+                }
                 for ev in &mut events {
                     if method == "item/started" {
                         written.finish(ev);
@@ -3519,6 +3559,20 @@ mod tests {
         written.finish(&mut other);
         assert!(matches!(same, TurnEvent::FileChangeUpdated { call_id, changes: last } if call_id == "c1" && last == changes(2000)));
         assert!(matches!(other, TurnEvent::ToolCallStarted { .. }));
+    }
+
+    #[test]
+    fn a_patch_that_codex_refuses_ends_when_the_turn_goes_on() {
+        let changes = json!([{ "path": "/w/doc.md", "kind": "update", "diff": "-gone" }]);
+        let mut written = Written::default();
+        written.update("c1", changes.clone(), false);
+        // Another item of the same response says nothing about it.
+        assert!(written.refused(Some("c0")).is_empty());
+        written.response_ended();
+        assert!(written.refused(Some("c1")).is_empty());
+        let refused = written.refused(Some("msg"));
+        assert!(matches!(&refused[..], [TurnEvent::ToolCallCompleted { call_id, is_error: true, .. }] if call_id == "c1"));
+        assert!(written.refused(Some("msg_2")).is_empty());
     }
 
     #[cfg(unix)]

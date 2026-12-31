@@ -3,7 +3,7 @@
 ## Unreleased
 
 - One API accepts 10,000 WebSocket connections and 30,000 messages per second by default, instead of 128 and 1000. `BOSUN_API_MAX_CONNECTIONS` and the new `BOSUN_API_MESSAGES_PER_SECOND` change that.
-- A file that Codex writes is shown while Codex writes it, with its name and the lines so far. It used to say 继续思考中 until the whole file was written.
+- A file that Codex or Claude writes is shown while it is written, with its name and the lines so far. It used to say 继续思考中 until the whole file was written. Behind a gateway of your own Claude may send the text in one go, and then only the name shows early. Antigravity reports a file only once its text is complete.
 - The four conversations used last on a machine keep Codex or Claude running for 30 minutes after a turn instead of 5, so their next message does not wait for a start. What a turn asks other machines for is asked while the agent starts.
 - From the moment a message is stored, 思考中 stands under it until the agent shows something. A start that takes longer than 3 seconds says what it waits for.
 - A message on the web and in the desktop app says 已发送 as soon as the service keeps it. It used to say 正在发送… until the machine had answered, which takes several times as long. On every device, 正在发送… appears only when sending takes longer than a second.

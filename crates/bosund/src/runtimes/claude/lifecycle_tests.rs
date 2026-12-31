@@ -528,6 +528,40 @@ result u1 whole
     assert_eq!(shown, ["half", "|", "whole"]);
 }
 
+#[tokio::test]
+async fn a_file_is_shown_while_claude_writes_it() {
+    let f = Fixture::new(r#"begin
+ev() { say "{\"type\":\"stream_event\",\"parent_tool_use_id\":null,\"event\":$1}"; }
+start() { ev "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$1\",\"name\":\"Write\",\"input\":{}}}"; }
+piece() { ev "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"$1\"}}"; }
+ev '{"type":"message_start","message":{"id":"m1"}}'
+start t0
+piece '{\"file_path\":\"/none/a.md\",\"content\":\"li'
+ev '{"type":"message_start","message":{"id":"m2"}}'
+start t1
+piece '{\"file_path\":\"/none'
+piece '/a.md\",\"content\":\"one'
+piece 'x'
+piece ' and two and three and four and five'
+say '{"type":"assistant","message":{"id":"m2","model":"m","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"/none/a.md","content":"all of it"}}]}}'
+ev '{"type":"content_block_stop","index":1}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}'
+text Done
+result u1 Done
+"#, None).await;
+    let (result, events) = f.run().await;
+    assert_eq!(result.unwrap().text, "Done");
+    let last = |changes: &Value| changes[0]["diff"].as_str().unwrap().lines().filter(|l| l.starts_with('+')).last().unwrap().to_owned();
+    let shown: Vec<String> = events.iter().filter_map(|e| match e {
+        TurnEvent::ToolCallStarted { call_id, input, .. } => Some(format!("{call_id} starts {}", last(&input["changes"]))),
+        TurnEvent::FileChangeUpdated { call_id, changes } => Some(format!("{call_id} {}", last(changes))),
+        TurnEvent::ToolCallCompleted { call_id, is_error, .. } => Some(format!("{call_id} failed {is_error}")),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, ["t0 starts +li", "t0 failed true", "t1 starts +one", "t1 +onex and two and three and four and five",
+        "t1 +all of it", "t1 failed false"]);
+}
+
 #[test]
 fn plan_mode_asks_bosun_instead_of_a_classifier() {
     let config = RuntimeSessionConfig {

@@ -419,6 +419,9 @@ test.skipIf(!testPostgresUrl)("a connection that was cut without a word does not
     for (const [near, far] of pairs.splice(0)) { near.unpipe(far); far.unpipe(near); near.pause(); far.pause(); }
     // Hangs on a dead connection until the API replaces it.
     await until(() => storeOf(api).setLastSeen("one", "dev", 1).then(() => true, () => false), 30_000);
+    // The prepared reads go to the new connections, too.
+    expect(await storeOf(api).relayAccount("nobody")).toBeNull();
+    expect(await storeOf(api).pending("dev", 0, "one", 0, 5)).toEqual([]);
     await until(async () => await world.health(api) === 200);
     await world.admin`UPDATE relay_serving SET owner = 'another API'`;
     await until(() => world.events.includes("a stopped"), 15_000);
