@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Columns2, Layers } from "lucide-react";
+import { Columns2, Eye, EyeOff, Layers } from "lucide-react";
 import {
   isReachable,
   preferredMachine,
@@ -51,6 +51,7 @@ import {
   GROUP_MODE_LABEL,
   isArchivedSection,
   isSidebarGroupMode,
+  isStringArray,
   groupSummaryBadges,
   shortBranchLabel,
   shownArchivedThreads,
@@ -273,6 +274,8 @@ export function DesktopSidebar({
   const [machineFilter, setMachineFilter] = useState<string | null>(null);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [archivedSection, setArchivedSection] = useStoredState<ArchivedSection>("bosun.sidebar.archived", { open: false }, isArchivedSection);
+  const [hiddenProjects, setHiddenProjects] = useStoredState<string[]>("bosun.sidebar.hiddenProjects.v1", [], isStringArray);
+  const [hiddenSectionOpen, setHiddenSectionOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
@@ -382,6 +385,27 @@ export function DesktopSidebar({
     [homes, activeThreads, machines, subtasksByParent, filterText, machineFilter, statusFilter, groupBy, expandedGroups, activeRoute, activeThreadId],
   );
 
+  const hiddenProjectSet = useMemo(() => new Set(hiddenProjects), [hiddenProjects]);
+  const hideProject = (key: string) =>
+    setHiddenProjects(prev => (prev.includes(key) ? prev : [...prev, key]));
+  const unhideProject = (key: string) =>
+    setHiddenProjects(prev => prev.filter(item => item !== key));
+  const isProjectHiddenInSidebar = (key: string, groupThreads: readonly ThreadSummary[] = []) => {
+    if (!hiddenProjectSet.has(key)) return false;
+    // Search always finds hidden projects, and an active project or selected thread stays visible.
+    if (filterText.trim() || activeProjectKey === key) return false;
+    if (activeRoute === "threads" && activeThreadId && groupThreads.some(t => t.id === activeThreadId)) return false;
+    return true;
+  };
+  const visibleGroups = useMemo(
+    () => groups.filter(g => !(g.kind === "project" && g.home && isProjectHiddenInSidebar(g.key, g.threads))),
+    [groups, hiddenProjectSet, filterText, activeProjectKey, activeRoute, activeThreadId],
+  );
+  const hiddenProjectGroups = useMemo(
+    () => groups.filter(g => g.kind === "project" && g.home && isProjectHiddenInSidebar(g.key, g.threads)),
+    [groups, hiddenProjectSet, filterText, activeProjectKey, activeRoute, activeThreadId],
+  );
+
   const selectedMachineName = machineFilter
     ? machineMap.get(machineFilter)?.name ?? machineFilter
     : null;
@@ -394,7 +418,11 @@ export function DesktopSidebar({
   const shownProjects =
     machineFilter !== null || statusFilter !== "all"
       ? []
-      : homes.list.filter(h => h.name.toLowerCase().includes(projectQuery));
+      : homes.list.filter(h => h.name.toLowerCase().includes(projectQuery) && !isProjectHiddenInSidebar(h.key));
+  const hiddenProjectHomes =
+    machineFilter !== null || statusFilter !== "all" || filterText.trim()
+      ? []
+      : homes.list.filter(h => isProjectHiddenInSidebar(h.key));
   const renderProjectRow = (home: ProjectHome) => (
     <ProjectRow
       key={home.key}
@@ -434,38 +462,71 @@ export function DesktopSidebar({
           const groupExpanded = expandedGroups.has(group.key);
           return (
             <div key={group.key} className="bosun-sidebar-group" data-testid={`thread-group:${group.key}`}>
-              <button
-                type="button"
-                aria-expanded={!collapsed}
-                data-testid={`group:${group.key}`}
-                className="bosun-sidebar-group__head"
-                onClick={() => toggleGroup(group.key)}
-              >
-                <span className="bosun-sidebar-group__chev">
-                  {collapsed ? <Icon name="chevron-right" size={14} /> : <Icon name="chevron-down" size={14} />}
-                </span>
-                <span className="bosun-sidebar-group__meta">
-                  <span className="truncate bosun-sidebar-group__title">{group.name}</span>
-                  <span className="bosun-sidebar-group__subrow">
-                    {group.presence !== "none" && (
-                      <span
-                        className="status-dot"
-                        style={{ background: group.presence === "online" ? "var(--success)" : "var(--fill-strong)" }}
-                      />
-                    )}
-                    <span className="truncate" style={{ flex: 1 }}>{group.secondLine}</span>
-                    {badges.length > 0 && (
-                      <span className="bosun-sidebar-group__badges tabular" data-testid={`group-counts:${group.key}`}>
-                        {badges.map(b => (
-                          <span key={b.key} style={{ color: BADGE_TONE_COLOR[b.tone] }}>
-                            {b.text}
-                          </span>
-                        ))}
-                      </span>
-                    )}
+              <div className="bosun-sidebar-group__head-row">
+                <button
+                  type="button"
+                  aria-expanded={!collapsed}
+                  data-testid={`group:${group.key}`}
+                  className="bosun-sidebar-group__head"
+                  onClick={() => toggleGroup(group.key)}
+                >
+                  <span className="bosun-sidebar-group__chev">
+                    {collapsed ? <Icon name="chevron-right" size={14} /> : <Icon name="chevron-down" size={14} />}
                   </span>
-                </span>
-              </button>
+                  <span className="bosun-sidebar-group__meta">
+                    <span className="truncate bosun-sidebar-group__title">{group.name}</span>
+                    <span className="bosun-sidebar-group__subrow">
+                      {group.presence !== "none" && (
+                        <span
+                          className="status-dot"
+                          style={{ background: group.presence === "online" ? "var(--success)" : "var(--fill-strong)" }}
+                        />
+                      )}
+                      <span className="truncate" style={{ flex: 1 }}>{group.secondLine}</span>
+                      {badges.length > 0 && (
+                        <span className="bosun-sidebar-group__badges tabular" data-testid={`group-counts:${group.key}`}>
+                          {badges.map(b => (
+                            <span key={b.key} style={{ color: BADGE_TONE_COLOR[b.tone] }}>
+                              {b.text}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                </button>
+                {group.kind === "project" && group.home && (
+                  hiddenProjectSet.has(group.key) ? (
+                    <button
+                      type="button"
+                      data-testid={`unhide-project:${group.key}`}
+                      className="bosun-sidebar-group__hide"
+                      aria-label={`在侧栏恢复显示项目 ${group.name}`}
+                      title="在侧栏恢复显示"
+                      onClick={e => {
+                        e.stopPropagation();
+                        unhideProject(group.key);
+                      }}
+                    >
+                      <Eye size={13} strokeWidth={1.8} />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid={`hide-project:${group.key}`}
+                      className="bosun-sidebar-group__hide"
+                      aria-label={`在侧栏隐藏项目 ${group.name}`}
+                      title="在侧栏隐藏（不删除目录或任务）"
+                      onClick={e => {
+                        e.stopPropagation();
+                        hideProject(group.key);
+                      }}
+                    >
+                      <EyeOff size={13} strokeWidth={1.8} />
+                    </button>
+                  )
+                )}
+              </div>
 
               {!collapsed && (
                 <>
@@ -893,25 +954,44 @@ export function DesktopSidebar({
                       </button>
                     );
                   })}
-                  {archivedTotal > 0 && (
+                  {(archivedTotal > 0 || hiddenProjectHomes.length > 0) && (
                     <>
                       <div style={{ height: 1, background: "var(--hairline)", margin: "8px 0" }} />
-                      <button
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={archivedOpen}
-                        data-testid="sidebar-show-archived"
-                        className={`bosun-popover-item${archivedOpen ? " bosun-popover-item--active" : ""}`}
-                        onClick={() => {
-                          toggleArchived();
-                          setStatusFilter("all");
-                          setFilterPopoverOpen(false);
-                        }}
-                      >
-                        <span style={{ flex: 1 }}>显示已归档</span>
-                        <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{archivedTotal}</span>
-                        {archivedOpen && <Icon name="check" size={12} />}
-                      </button>
+                      {archivedTotal > 0 && (
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={archivedOpen}
+                          data-testid="sidebar-show-archived"
+                          className={`bosun-popover-item${archivedOpen ? " bosun-popover-item--active" : ""}`}
+                          onClick={() => {
+                            toggleArchived();
+                            setStatusFilter("all");
+                            setFilterPopoverOpen(false);
+                          }}
+                        >
+                          <span style={{ flex: 1 }}>显示已归档</span>
+                          <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{archivedTotal}</span>
+                          {archivedOpen && <Icon name="check" size={12} />}
+                        </button>
+                      )}
+                      {hiddenProjectHomes.length > 0 && (
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={hiddenSectionOpen}
+                          data-testid="sidebar-show-hidden-projects"
+                          className={`bosun-popover-item${hiddenSectionOpen ? " bosun-popover-item--active" : ""}`}
+                          onClick={() => {
+                            setHiddenSectionOpen(open => !open);
+                            setFilterPopoverOpen(false);
+                          }}
+                        >
+                          <span style={{ flex: 1 }}>显示已隐藏项目</span>
+                          <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{hiddenProjectHomes.length}</span>
+                          {hiddenSectionOpen && <Icon name="check" size={12} />}
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
@@ -1042,10 +1122,10 @@ export function DesktopSidebar({
         {threads.length === 0 && <ThreadListState source={source} />}
 
         {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
-        {groups.map(renderGroup)}
+        {visibleGroups.map(renderGroup)}
         {threads.length > 0 && <MoreThreadsLoading source={source} />}
 
-        {hasActiveFilter && groups.length === 0 && (statusFilter !== "all" || archivedThreads.length === 0) && (groupBy === "project" || shownProjects.length === 0) && (
+        {hasActiveFilter && visibleGroups.length === 0 && (statusFilter !== "all" || archivedThreads.length === 0) && (groupBy === "project" || shownProjects.length === 0) && (
           <div className="bosun-sidebar-empty" data-testid="sidebar-filter-empty">
             <div style={{ fontSize: 12, color: "var(--description)" }}>没有符合当前筛选条件的任务</div>
             <button
@@ -1060,6 +1140,46 @@ export function DesktopSidebar({
             >
               清除筛选
             </button>
+          </div>
+        )}
+
+        {/* Hidden projects collapsible section (safe, local UI hide; never removes or unregisters projects) */}
+        {!filterText.trim() && statusFilter === "all" && (groupBy === "project" ? hiddenProjectGroups.length > 0 : hiddenProjectHomes.length > 0) && (
+          <div className="bosun-sidebar-group" style={{ marginTop: 8 }} data-testid="hidden-projects-section">
+            <button
+              type="button"
+              data-testid="toggle-hidden-projects"
+              aria-expanded={hiddenSectionOpen}
+              className="bosun-sidebar-archived-head"
+              onClick={() => setHiddenSectionOpen(open => !open)}
+            >
+              <span>已隐藏项目 · {groupBy === "project" ? hiddenProjectGroups.length : hiddenProjectHomes.length}</span>
+              {hiddenSectionOpen ? <Icon name="chevron-down" size={12} /> : <Icon name="chevron-right" size={12} />}
+            </button>
+            {hiddenSectionOpen &&
+              (groupBy === "project" ? hiddenProjectGroups.map(g => g.home!) : hiddenProjectHomes).map(home => (
+                <div key={home.key} className="bosun-sidebar-hidden-project" data-testid={`hidden-project-row:${home.key}`}>
+                  <button
+                    type="button"
+                    className="bosun-sidebar-hidden-project__open"
+                    onClick={() => onOpenProject(home.key)}
+                  >
+                    <Icon name="folder" size={14} />
+                    <span className="truncate">{home.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`unhide-project:${home.key}`}
+                    className="bosun-sidebar-hidden-project__restore"
+                    aria-label={`在侧栏恢复显示项目 ${home.name}`}
+                    title="在侧栏恢复显示"
+                    onClick={() => unhideProject(home.key)}
+                  >
+                    <Eye size={13} strokeWidth={1.8} />
+                    <span>显示</span>
+                  </button>
+                </div>
+              ))}
           </div>
         )}
 

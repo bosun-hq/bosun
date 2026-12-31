@@ -39,6 +39,10 @@ export function isSidebarGroupMode(value: unknown): value is SidebarGroupMode {
   return value === "project" || value === "machine" || value === "status";
 }
 
+export function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === "string");
+}
+
 /** Whether the archived threads show in the sidebar, and which one was open when the person closed them. */
 export interface ArchivedSection {
   open: boolean;
@@ -548,6 +552,11 @@ export function buildSidebarGroups(input: {
           : onlineCount === 0
             ? `${machineIds.length} 台机器 · 离线`
             : `${machineIds.length} 台机器 · ${onlineCount} 在线`;
+    }
+    const extraRepoCheckout =
+      bucket.key.startsWith("remote:") && bucket.key.includes("#") && list.length === 0 && !bucket.home?.chat && !bucket.history;
+    if (extraRepoCheckout) {
+      secondLine = secondLine ? `${secondLine} · 同仓库工作目录` : "同仓库工作目录";
     }
     return {
       key: bucket.key,

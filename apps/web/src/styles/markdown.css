@@ -9,16 +9,18 @@
 
 .md-body {
   --md-surface: var(--conversation-bg, var(--bg));
+  --md-line-height: 22px;
   display: flex;
   flex-direction: column;
-  gap: 11.7px;
+  gap: 12px;
   min-width: 0;
   font-size: 14px;
   line-height: 22px;
   overflow-wrap: anywhere;
+  user-select: text;
 }
 
-.md-body--card { font-size: 13px; line-height: 20px; }
+.md-body--card { --md-line-height: 20px; font-size: 13px; line-height: 20px; }
 
 .md-body > *,
 .md-body li > * { min-width: 0; }
@@ -35,20 +37,42 @@
 .md-body > h3:not(:first-child) { margin-top: 12px; }
 .md-body > :is(h4, h5, h6):not(:first-child) { margin-top: 10px; }
 
-.md-body :is(ul, ol) { display: flex; flex-direction: column; gap: 3.7px; padding-left: 21px; }
+.md-body :is(ul, ol) { display: flex; flex-direction: column; gap: 4px; padding-left: 20px; }
 .md-body li { position: relative; list-style: none; }
-.md-body li::before {
+.md-body ul > li::before {
+  content: "";
   position: absolute;
+  left: -13px;
+  top: calc(var(--md-line-height, 22px) / 2 - 2.5px);
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--description);
+}
+.md-body ul ul > li::before {
+  background: transparent;
+  border: 1.25px solid var(--description);
+}
+.md-body ul ul ul > li::before {
+  width: 4px;
+  height: 4px;
+  top: calc(var(--md-line-height, 22px) / 2 - 2px);
+  border: 0;
+  border-radius: 1px;
+  background: var(--description);
+}
+.md-body ol > li::before {
+  position: absolute;
+  top: 0;
   right: calc(100% + 6px);
   color: var(--description);
-  content: "•";
+  content: counter(list-item) ".";
+  line-height: inherit;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.md-body ul ul > li::before { content: "◦"; }
-.md-body ul ul ul > li::before { content: "▪"; }
-.md-body ol > li::before { content: counter(list-item) "."; }
 .md-body li > :is(ul, ol),
-.md-body li > :is(p, blockquote):not(:first-child) { margin-top: 3.7px; }
+.md-body li > :is(p, blockquote):not(:first-child) { margin-top: 4px; }
 .md-body li > :is(.code-block, .md-table, .md-card, .md-math--block, .md-image) { margin-top: 11px; }
 
 .md-body ul.contains-task-list { padding-left: 0; }
@@ -92,8 +116,13 @@
 
 /* A link goes to the next line whole. Only one that is wider than the text breaks. */
 .md-link { display: inline-block; max-width: 100%; vertical-align: bottom; color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
-button.md-link { padding: 0; border: 0; background: none; font: inherit; color: var(--primary); cursor: pointer; }
-.md-link--inert { color: inherit; text-decoration-style: dotted; cursor: default; }
+a.md-link,
+button.md-link { cursor: pointer; }
+button.md-link { padding: 0; border: 0; background: none; font: inherit; color: var(--primary); }
+a.md-link *,
+button.md-link * { cursor: inherit; }
+.md-link--inert { color: inherit; text-decoration-style: dotted; cursor: text; }
+.md-link--inert * { cursor: inherit; }
 
 .md-image {
   display: inline-flex;

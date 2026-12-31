@@ -162,7 +162,6 @@ export function AssistantMessage({ item, live, follow, footer, open, last, phone
   return (
     <div ref={text} className="msg msg--assistant" data-testid={`${live ? "assistant-streaming" : "msg-body"}:${item.id}`} {...on}>
       {menu}
-      {live && !empty && <span className="msg-live" aria-hidden="true" />}
       {empty && live ? <ThinkingLine /> : live ? <LiveMarkdown markdown={item.md} follow={follow} /> : <MarkdownBody markdown={item.md} />}
       {onQuote && !live && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
       {footer ? (

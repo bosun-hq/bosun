@@ -144,6 +144,9 @@
   --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.02);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.06), 0 0 1px rgba(0, 0, 0, 0.1);
   --shadow-modal: 0 12px 32px -4px rgba(0, 0, 0, 0.08), 0 0 1px rgba(0, 0, 0, 0.1);
+  --scrollbar-thumb: rgba(73, 21, 0, 0.16);
+  --scrollbar-thumb-hover: rgba(73, 21, 0, 0.34);
+  --scrollbar-thumb-active: rgba(73, 21, 0, 0.48);
 }
 
 :root[data-theme="dark"] {
@@ -265,6 +268,9 @@
   --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.18);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.32), 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-modal: 0 12px 32px -4px rgba(0, 0, 0, 0.4), 0 0 1px rgba(255, 255, 255, 0.08);
+  --scrollbar-thumb: rgba(255, 232, 220, 0.18);
+  --scrollbar-thumb-hover: rgba(255, 232, 220, 0.34);
+  --scrollbar-thumb-active: rgba(255, 232, 220, 0.48);
 }
 
 :root {

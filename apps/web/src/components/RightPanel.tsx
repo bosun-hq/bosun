@@ -164,9 +164,40 @@ const isWidth = (value: unknown): value is number => typeof value === "number" &
 
 /** The edge between the thread and the panel. Dragging it or its arrow keys change the panel's width. */
 function ResizeEdge({ panel, width, onWidth }: { panel: React.RefObject<HTMLElement | null>; width: number; onWidth: (width: number) => void }) {
-  const drag = useRef<{ x: number; width: number } | null>(null);
+  const drag = useRef<{ x: number; width: number; initial: number } | null>(null);
+  const onWidthRef = useRef(onWidth);
+  onWidthRef.current = onWidth;
   const [dragging, setDragging] = useState(false);
-  const stop = () => { drag.current = null; setDragging(false); };
+  const stop = () => {
+    drag.current = null;
+    setDragging(false);
+  };
+  useEffect(() => {
+    if (!dragging) return;
+    document.documentElement.dataset.bosunResizing = "col";
+    const cancel = () => {
+      const origin = drag.current;
+      drag.current = null;
+      setDragging(false);
+      if (origin) onWidthRef.current(clampPanelWidth(origin.initial));
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      cancel();
+    };
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    window.addEventListener("blur", stop);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      delete document.documentElement.dataset.bosunResizing;
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("blur", stop);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [dragging]);
   return (
     <div
       className="panel-edge"
@@ -184,11 +215,13 @@ function ResizeEdge({ panel, width, onWidth }: { panel: React.RefObject<HTMLElem
         event.preventDefault();
         event.currentTarget.setPointerCapture?.(event.pointerId);
         // The panel may be narrower than its saved width when the window is small.
-        drag.current = { x: event.clientX, width: panel.current?.offsetWidth || width };
+        const currentWidth = panel.current?.offsetWidth || width;
+        drag.current = { x: event.clientX, width: currentWidth, initial: width };
         setDragging(true);
       }}
       onPointerMove={event => { if (drag.current) onWidth(clampPanelWidth(drag.current.width + drag.current.x - event.clientX)); }}
       onPointerUp={stop}
+      onPointerCancel={stop}
       onLostPointerCapture={stop}
       onDoubleClick={() => onWidth(DEFAULT_PANEL_WIDTH)}
       onKeyDown={event => {
