@@ -6258,8 +6258,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     const inFlight = this.artifactPreviewLoads.get(artKey);
     if (inFlight) return inFlight;
 
-    const loadTask = (async () => {
-      let plaintext: Uint8Array;
+    const fromStorage = async (): Promise<Uint8Array> => {
       if (data.storageId) {
         const s3Client = this.userS3Client(data.storageId);
         if (!s3Client) {
@@ -6269,7 +6268,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
           );
         }
         try {
-          plaintext = await s3Client.downloadBlob({
+          return await s3Client.downloadBlob({
             size: data.bytes,
             blob: data.blob,
             fileKey: data.fileKey,
@@ -6299,7 +6298,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         }
       } else {
         try {
-          plaintext = await this.blobs.download(threadId, {
+          return await this.blobs.download(threadId, {
             size: data.bytes,
             blob: data.blob,
             fileKey: data.fileKey,
@@ -6320,6 +6319,18 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
           }
           throw new ProtocolError("unavailable", err instanceof Error ? err.message : "产物下载失败");
         }
+      }
+    };
+    const loadTask = (async () => {
+      let plaintext: Uint8Array;
+      try {
+        plaintext = await fromStorage();
+      } catch (missing) {
+        // The machine that made it may still have it.
+        const machine = this.machinesMap.get(this.writerOf(threadId));
+        if (!this.online || !machine?.online || !machine.supportsAttachmentRead) throw missing;
+        plaintext = await this.readProjectFile(threadId, "fs.readAttachment", `${artifactId}/${artifactId}`)
+          .then(file => file.bytes, () => { throw missing; });
       }
 
       if (plaintext.byteLength !== data.bytes || b64u(sha256(plaintext)) !== data.sha256) {

@@ -8595,7 +8595,14 @@ impl ClientEngine {
             size,
             storage_id: meta.storage_id.clone(),
         };
-        let plaintext = self.download_blob(thread_id, &reference).await?;
+        let plaintext = match self.download_blob(thread_id, &reference).await {
+            Ok(plaintext) => plaintext,
+            // The machine that made it may still have it.
+            Err(error @ EngineError::ArtifactLoad { .. }) => {
+                self.read_kept_artifact(thread_id, &meta.artifact, size).await.ok_or(error)?
+            }
+            Err(error) => return Err(error),
+        };
         if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
             return Err(artifact_error(
                 "integrity",
@@ -8603,6 +8610,23 @@ impl ClientEngine {
             ));
         }
         Ok(plaintext)
+    }
+
+    async fn read_kept_artifact(&self, thread_id: &str, artifact: &str, size: usize) -> Option<Vec<u8>> {
+        {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = &guard.thread_details.get(thread_id)?.summary.machine_id;
+            guard.state.machines.iter().find(|machine| {
+                &machine.id == writer
+                    && machine.online
+                    && machine.reported.as_ref().is_some_and(|row| row["attachmentRead"] == true)
+            })?;
+        }
+        let path = format!("{artifact}/{artifact}");
+        match self.read_file_of_thread(thread_id, "fs.readAttachment", FILE_BLOB_LIMIT, path).await {
+            Ok(ActionOutcome::ProjectFile { bytes, .. }) if bytes.len() == size => Some(bytes),
+            _ => None,
+        }
     }
 
     /// Fetches one object from the account relay's object storage and opens it.

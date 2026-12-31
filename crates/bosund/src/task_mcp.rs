@@ -73,7 +73,11 @@ To get a credential, call request_secret. Never ask for one in a message.\n\
 A failed check is a result. Report it with the outcome.\n\
 If you are the parent, fix small findings yourself.\n\
 For work in stages, set integrate on each task that changes code, add a second task with reviews for a check by another agent, and let later stages depend on the first. \
-Bosun merges the commits into your branch after the reviews pass and the user agrees, and tells you. Do not merge them yourself.\n";
+Bosun merges the commits into your branch after the reviews pass and the user agrees, and tells you. Do not merge them yourself.\n\
+When you make an HTML page, a report or a static site for the user to look at, call publish_artifact without being asked. \
+It opens beside the conversation on every device of the user. After a change, publish it again under the same id. \
+Do not start a local server for it or answer with a localhost address or a file path instead. A development server is for an app that needs one.\n\
+An artifact is private to the user's account. For a public link, tell the user to press 发布网站 beside the artifact, which puts it on here.now.\n";
 
 /// Added for the main chat of a project.
 pub const PROJECT_CHAT_GUIDANCE: &str = "\

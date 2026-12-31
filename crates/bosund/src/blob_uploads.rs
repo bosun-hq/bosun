@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::{error, warn};
 
+use crate::account_copies::file_reference;
 use crate::engine::EngineShared;
 use crate::files::FILE_BLOB_LIMIT;
 use crate::s3_storage::S3StorageError;
@@ -172,8 +173,8 @@ impl EngineShared {
         self.threads.lock().unwrap().get(thread).is_some_and(|state| state.route == DirectRouteTarget::Remote)
     }
 
-    /// Opens a file of a message from what this machine keeps. `path` names the message and the file in
-    /// it, so a caller can reach nothing that the thread does not show.
+    /// Opens a file of a message, or an artifact, from what this machine keeps. `path` names the message
+    /// and the file in it, or the artifact twice, so a caller can reach nothing that the thread does not show.
     pub(crate) fn read_attachment(
         &self,
         route: DirectRouteTarget,
@@ -186,7 +187,13 @@ impl EngineShared {
             "unavailable"
         })?;
         let record: Value = serde_json::from_str(&record.ok_or("not_found")?).map_err(|_| "unavailable")?;
-        let entry = attachment_in(&record["data"], id).ok_or("not_found")?;
+        let artifact = record["kind"] == "artifact" && item == id && record["data"]["fileKey"].is_string();
+        let entry = if artifact {
+            file_reference(&record["data"])
+        } else {
+            attachment_in(&record["data"], id).ok_or("not_found")?.clone()
+        };
+        let entry = &entry;
         let reference: BlobReference = serde_json::from_value(entry.clone()).map_err(|_| "unavailable")?;
         if reference.size > FILE_BLOB_LIMIT as u64 {
             return Err("too_large");
@@ -198,7 +205,7 @@ impl EngineShared {
         })?;
         let bytes = decrypt_blob_reference(&reference, &sealed.ok_or("not_found")?).map_err(|_| "unavailable")?;
         // Another device asks here when the storage did not have it.
-        let kept_here = entry["writerLocal"] == true;
+        let kept_here = artifact || entry["writerLocal"] == true;
         if kept_here || reference.storage_id.is_none() && route == DirectRouteTarget::Remote {
             self.send_again(thread, entry, &reference.blob);
         }

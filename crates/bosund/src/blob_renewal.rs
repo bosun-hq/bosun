@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::error;
 
+use crate::account_copies::file_reference;
 use crate::engine::{gen_id, EngineShared};
 use crate::upgrade::{DirectRouteTarget, RemoteRelayStatus};
 
@@ -51,6 +52,18 @@ impl EngineShared {
         }
     }
 
+    /// Earlier versions dropped the artifacts of a copy instead of sending them. The storage takes a file
+    /// that it has without another upload.
+    fn send_artifacts_again(&self, thread: &str) {
+        match self.events.artifact_files(thread) {
+            Ok(files) => {
+                let files: Vec<String> = files.iter().map(|file| file_reference(file).to_string()).collect();
+                self.queue_blobs(thread, &files);
+            }
+            Err(err) => error!(%thread, error = %err, "failed to read the files of artifacts"),
+        }
+    }
+
     fn renew_blobs(&self) {
         let scoped = match self.remote_relay.lock().unwrap().as_ref().map(|relay| relay.status_rx().borrow().clone()) {
             Some(RemoteRelayStatus::Connected { welcome, .. }) => welcome.thread_delete,
@@ -58,7 +71,8 @@ impl EngineShared {
         };
         let threads: Vec<String> = self.threads.lock().unwrap().iter()
             .filter(|(_, state)| state.route == DirectRouteTarget::Remote).map(|(id, _)| id.clone()).collect();
-        for thread in threads.into_iter().chain(self.account_copy_ids()) {
+        let copies = self.account_copy_ids();
+        for thread in threads.into_iter().chain(copies.iter().cloned()) {
             if self.blob_renewal.renewed.lock().unwrap().get(&thread).is_some_and(|at| at.elapsed() < RENEW_AFTER) {
                 continue;
             }
@@ -69,6 +83,9 @@ impl EngineShared {
                     continue;
                 }
             };
+            if copies.contains(&thread) {
+                self.send_artifacts_again(&thread);
+            }
             for blobs in blobs.chunks(BATCH) {
                 // Files from before the server knew threads are found without one.
                 for scope in [None, Some(&thread)].into_iter().take(1 + usize::from(scoped)) {

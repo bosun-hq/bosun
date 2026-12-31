@@ -884,6 +884,50 @@ async fn a_file_the_storage_does_not_have_comes_from_its_machine_or_says_where_i
 }
 
 #[tokio::test]
+async fn an_artifact_the_storage_does_not_have_comes_from_its_machine() {
+    let mut h = Harness::new().await;
+    let page = b"<!doctype html><h1>Tides</h1>".to_vec();
+    let digest = b64u(&bosun_client_core::bosun_crypto::sha256(&page));
+    let (reference, _) = bosun_client_core::bosun_crypto::seal_blob(&page).unwrap();
+    h.append("art_tides", "artifact", "completed", json!({
+        "artifact": "art_tides", "version": 1, "state": "active", "title": "Tides", "artifactKind": "html",
+        "bytes": page.len(), "sha256": digest, "blob": reference.blob, "fileKey": reference.file_key,
+        "replies": false, "updatedAt": now_ms(),
+    }));
+    let engine = h.connect().await;
+    wait_until(|| h.items(&engine).len() == 1).await;
+    h.relay.lock().unwrap().no_file = Some("not_found");
+    let load = async || {
+        let load = ClientAction::LoadArtifactPreview { thread_id: h.thread.clone(), artifact_id: "art_tides".into() };
+        match engine.dispatch(load).await {
+            Ok(ActionOutcome::ArtifactPreview { html, .. }) => html.unwrap(),
+            Err(EngineError::ArtifactLoad { code, .. }) => code,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(load().await, "not_found");
+    assert!(h.relay.lock().unwrap().commands.is_empty(), "an older machine cannot be asked");
+
+    let inventory = json!({ "name": "Mac", "os": "macOS", "at": now_ms(), "runtimes": [], "projects": [], "attachmentRead": true });
+    h.send(&serde_json::to_value(build_discovery(&h.account, &h.machine, 1, "k1", &h.account_key, &inventory, None).unwrap()).unwrap());
+    wait_until(|| engine.state().machines.iter().any(|m| m.online && m.reported.as_ref().is_some_and(|row| row["attachmentRead"] == true))).await;
+    let answer = |bytes: &[u8]| {
+        let mut relay = h.relay.lock().unwrap();
+        relay.reply_frames = vec![json!({ "op": "result_frame", "seq": 0, "data": b64u(bytes) })];
+        relay.reply = json!({
+            "blob": { "format": "blob", "count": 1, "bytes": bytes.len(), "sha256": b64u(&bosun_client_core::bosun_crypto::sha256(bytes)) },
+            "file": { "truncated": false },
+        });
+    };
+    let mut other = page.clone();
+    other[20] ^= 1;
+    answer(&other);
+    assert_eq!(load().await, "integrity");
+    answer(&page);
+    assert_eq!(load().await.as_bytes(), page);
+}
+
+#[tokio::test]
 async fn windows_hear_when_a_file_has_reached_the_storage() {
     let mut h = Harness::new().await;
     let engine = h.connect().await;

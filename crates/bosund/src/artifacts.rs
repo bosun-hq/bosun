@@ -284,7 +284,7 @@ pub(crate) fn artifact_tool_catalog() -> Vec<Value> {
     vec![
         json!({
             "name": "publish_artifact",
-            "description": "Publish or update an internal E2E encrypted artifact (html, markdown, text, or multi-file site directory/.tar/image/PDF) in the current Bosun thread. A page runs its own scripts without a network, so put scripts, styles, fonts and pictures into the file or the site instead of loading them from a CDN. It can use localStorage, and `bosun.reply({ text, data })` sends what the user chose to this thread as a message from them; it works once after each press in the page and not when the page opens.",
+            "description": "Show the user a page, report or site you made: use this for every finished HTML file instead of a local server. Publish or update an internal E2E encrypted artifact (html, markdown, text, or multi-file site directory/.tar/image/PDF) in the current Bosun thread. A page runs its own scripts without a network, so put scripts, styles, fonts and pictures into the file or the site instead of loading them from a CDN. It can use localStorage, and `bosun.reply({ text, data })` sends what the user chose to this thread as a message from them; it works once after each press in the page and not when the page opens.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
