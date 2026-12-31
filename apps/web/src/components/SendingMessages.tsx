@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { PendingAttachment, ThreadId, ThreadSnapshot } from "@bosun/client-core";
+import { keepSentPictures } from "../state/pictures.ts";
+import { FileCard } from "./FileCard.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 
 /** How long a delivered message may take to come back from its machine before it is no longer shown as sending. */
@@ -10,7 +12,7 @@ const PREPARING_MS = 30_000;
 interface SendingMessage {
   id: number;
   text: string;
-  files: number;
+  files: readonly PendingAttachment[];
   /** What the thread held when the message was sent. */
   before: ReadonlySet<string>;
   delivered: boolean;
@@ -27,8 +29,9 @@ function messagesOf(snapshot: ThreadSnapshot): Map<string, string> {
 }
 
 /** First messages of threads that were just created. The thread opens before it has them. */
-const firstMessages = new Map<ThreadId, { text: string; files: number }>();
-export function keepFirstMessage(threadId: ThreadId, text: string, files: number): void {
+const firstMessages = new Map<ThreadId, { text: string; files: readonly PendingAttachment[] }>();
+export function keepFirstMessage(threadId: ThreadId, text: string, files: readonly PendingAttachment[]): void {
+  keepSentPictures(files);
   firstMessages.set(threadId, { text, files });
   setTimeout(() => firstMessages.delete(threadId), ECHO_MS);
 }
@@ -78,7 +81,8 @@ export function useSendingMessages(threadId: ThreadId, snapshot: ThreadSnapshot 
 
   const track = async (text: string, files: readonly PendingAttachment[], send: () => Promise<void>): Promise<void> => {
     const id = next.current++;
-    setMessages(list => [...list, { id, text, files: files.length, before: new Set(there.keys()), delivered: false }]);
+    keepSentPictures(files);
+    setMessages(list => [...list, { id, text, files, before: new Set(there.keys()), delivered: false }]);
     try {
       await send();
     } catch (err) {
@@ -110,15 +114,20 @@ export function usePreparing(snapshot: ThreadSnapshot | undefined): boolean {
   return waits;
 }
 
-export function SendingBubble({ text, files, state = "正在发送…" }: { text: string; files: number; state?: string }) {
+export function SendingBubble({ text, files, state = "正在发送…" }: { text: string; files: readonly PendingAttachment[]; state?: string }) {
+  const pictures = files.filter(file => file.kind === "image" && file.previewUrl);
+  const others = files.filter(file => !pictures.includes(file));
   return (
-    <div data-testid="sending-message" style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-      <div className="user-bubble">
-        <div style={{ fontSize: 14 }}>
+    <div className="msg--user" data-testid="sending-message" style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+      {text && (
+        <div className="user-bubble" style={{ fontSize: 14 }}>
           <MarkdownBody markdown={text} />
         </div>
-        {files > 0 && <div className="tabular" style={{ fontSize: 12, color: "var(--description)" }}>{files} 个附件</div>}
-      </div>
+      )}
+      {pictures.length > 0 && (
+        <div className="pics" data-several={pictures.length > 1 || undefined}>{pictures.map(file => <span key={file.id} className="pic pic--sending"><img src={file.previewUrl} alt={file.name} /></span>)}</div>
+      )}
+      {others.length > 0 && <div className="msg-chips">{others.map(file => <FileCard key={file.id} name={file.name} bytes={file.bytes} />)}</div>}
       <span role="status" style={{ fontSize: 11, color: "var(--helper)" }}>{state}</span>
     </div>
   );

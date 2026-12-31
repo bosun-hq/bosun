@@ -862,3 +862,99 @@ async fn a_device_that_catches_up_late_soon_has_the_text_that_it_missed() {
     assert!(subscribed.elapsed() < Duration::from_millis(1_500), "{:?}", subscribed.elapsed());
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn only_the_message_that_names_a_question_answers_it() {
+    let mut f = Fixture::new("read_only", r#"*'"method":"thread/start"'*) reply '{"thread":{"id":"native"}}';;
+        *'"method":"turn/start"'*ASK*) begin
+          item completed '{"type":"agentMessage","id":"a","text":"One","questions":[{"title":"Delete?","options":["Yes","No"]}]}'
+          item completed '{"type":"agentMessage","id":"b","text":"Two","questions":[{"title":"Color?","options":["Red"]},{"title":"Size?"}]}'
+          item completed '{"type":"agentMessage","id":"c","text":"Three","questions":[{"title":"Later?"}]}'
+          finish completed;;
+        *'"method":"turn/start"'*) begin; finish completed;;"#).await;
+    let thread = f.thread.clone();
+    f.send("ASK").await;
+    f.ended(1).await;
+    let of = |f: &Fixture, id: &str| f.of_kind("question").into_iter().rfind(|q| q.item.contains(id)).unwrap();
+    let (delete, style, later) = (of(&f, ":a:"), of(&f, ":b:"), of(&f, ":c:"));
+    assert_eq!(delete.data["linked"], true);
+
+    // Words of the person that answer nothing leave all of them open.
+    f.send("Yes").await;
+    f.ended(2).await;
+    assert_eq!(f.of_kind("question").len(), 3);
+
+    let reply = |question: &str, answer: Value, text: &str| json!({ "op": "send", "thread": thread, "text": text, "delivery": "new",
+        "answers": { "question": question, "answer": answer } });
+    let id = |q: &RecordBody, n: usize| q.data["questions"][n]["id"].as_str().unwrap().to_owned();
+    let answer = json!({ id(&delete, 0): { "selected": ["Yes"], "other": null } });
+    for (question, answer, reason) in [
+        ("nothing", answer.clone(), "unknown_request"),
+        (delete.item.as_str(), json!({ id(&delete, 0): { "selected": ["Maybe"], "other": null } }), "invalid_answer"),
+        (style.item.as_str(), json!({ id(&style, 0): { "selected": ["Red"], "other": null } }), "invalid_answer"),
+    ] {
+        assert_eq!(f.command(reply(question, answer, "x")).await["reason"], reason);
+    }
+    let sent = f.command(reply(&delete.item, answer.clone(), "Yes")).await;
+    assert_eq!(sent["outcome"], "accepted", "{sent}");
+    f.ended(3).await;
+    // Codex gets the words alone.
+    let prompt = f.trace("turn/start").pop().unwrap()["params"]["input"][0]["text"].as_str().unwrap().to_owned();
+    assert!(prompt.ends_with("Yes") && !prompt.contains("Delete?"), "{prompt}");
+    let message = f.of_kind("user_message").pop().unwrap();
+    assert_eq!(message.data["answers"]["question"], delete.item.as_str());
+    assert_eq!(message.data["answers"]["questions"][0]["prompt"], "Delete?");
+    let settled = of(&f, ":a:");
+    assert_eq!(settled.data["answer"][id(&delete, 0)]["selected"], json!(["Yes"]));
+    assert_eq!((&settled.data["resolution"]["message"], settled.ts), (&json!(message.item), delete.ts));
+    assert!(of(&f, ":b:").data["resolution"].is_null() && of(&f, ":c:").data["resolution"].is_null());
+    assert_eq!(f.command(reply(&delete.item, answer, "Yes")).await["reason"], "stale_question");
+
+    let dismiss = json!({ "op": "answer", "thread": thread, "item": later.item, "request": later.data["request"], "bind": later.data["bind"],
+        "origin": "user", "answer": {}, "decline": true });
+    let closed = f.command(dismiss.clone()).await;
+    assert_eq!(closed["outcome"], "accepted", "{closed}");
+    assert_eq!(of(&f, ":c:").status, "declined");
+    assert_eq!(f.command(dismiss).await["reason"], "stale_question");
+    assert_eq!(f.command(reply(&later.item, json!({ id(&later, 0): { "selected": [], "other": "now" } }), "now")).await["reason"], "stale_question");
+    assert_eq!(f.of_kind("run").iter().filter(|r| r.status != "running").count(), 3);
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reply_that_waits_settles_its_question_once_it_is_sent() {
+    let mut f = Fixture::new("read_only", r#"*'"method":"thread/start"'*) reply '{"thread":{"id":"native"}}';;
+        *'"method":"turn/start"'*ASK*) begin
+          item completed '{"type":"agentMessage","id":"a","text":"One","questions":[{"title":"Delete?","options":["Yes","No"]}]}';;
+        *'"method":"turn/start"'*) begin; finish completed;;
+        *'"method":"turn/steer"'*) reply '{"turnId":"t1"}'; finish completed;;"#).await;
+    let thread = f.thread.clone();
+    f.send("ASK").await;
+    let question = f.wait(|f| f.of_kind("question").pop()).await;
+    let id = question.data["questions"][0]["id"].as_str().unwrap().to_owned();
+    let reply = json!({ "op": "send", "thread": thread, "text": "Yes", "delivery": "queue",
+        "answers": { "question": question.item, "answer": { id.clone(): { "selected": ["Yes"], "other": null } } } });
+    let queued = f.command(reply.clone()).await;
+    assert_eq!(queued["disposition"], "queued", "{queued}");
+    assert_eq!(f.command(reply.clone()).await["reason"], "stale_question");
+    let edit = |change: Value| {
+        let mut body = json!({ "op": "queue_edit", "thread": thread, "queuedItem": queued["item"] });
+        body.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        body
+    };
+    // Taken back, it answers nothing.
+    assert_eq!(f.command(edit(json!({ "cancel": true }))).await["outcome"], "accepted");
+    assert_eq!(f.of_kind("question").len(), 1);
+
+    let queued = f.command(reply).await;
+    let edit = json!({ "op": "queue_edit", "thread": thread, "queuedItem": queued["item"], "text": "Yes, with a backup" });
+    assert_eq!(f.command(edit).await["outcome"], "accepted");
+    assert_eq!(f.of_kind("question").len(), 1);
+    let run = f.daemon.shared.threads.lock().unwrap()[&thread].active_run.clone().unwrap();
+    f.command(json!({ "op": "send", "thread": thread, "text": "end", "delivery": "steer", "expectedRun": run })).await;
+    f.ended(2).await;
+    let settled = f.of_kind("question").pop().unwrap();
+    assert_eq!(settled.data["answer"][&id], json!({ "selected": [], "other": "Yes, with a backup", "note": null }));
+    assert_eq!(settled.data["resolution"]["message"], queued["item"]);
+    f.daemon.shutdown().await;
+}

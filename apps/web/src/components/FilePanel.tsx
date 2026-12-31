@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatBytes, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { useEditors } from "../editors/editors.ts";
 import { changedFiles, findFiles, isScratch, visibleRows, type FileMark } from "../files/paths.ts";
 import { saveBlob } from "../files/save.ts";
@@ -361,7 +362,7 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
               value={query}
               onChange={event => setQuery(event.target.value)}
               onKeyDown={event => {
-                if (event.nativeEvent.isComposing) return;
+                if (composes(event)) return;
                 if (event.key === "Escape") {
                   event.preventDefault();
                   event.stopPropagation();

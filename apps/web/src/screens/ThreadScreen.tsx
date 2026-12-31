@@ -25,6 +25,9 @@ import {
   type BosunDataSource,
   type ModelChoice,
   type PendingAttachment,
+  type QuestionItem,
+  isThreadHandedOver,
+  repliesOf,
   type SubtaskItem,
   type ThreadId,
   type TimelineItem,
@@ -39,6 +42,7 @@ import {
   forkMachine, forkOrigin, forkPoints, provenFork,
   github, pullRequestsOpenedIn,
 } from "@bosun/client-core";
+import { composes } from "../components/composing.ts";
 import { replacedBy } from "../state/machine-roster.ts";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
@@ -88,12 +92,14 @@ import { sendKept } from "../state/drafts.ts";
 import { useDraftElsewhere, usePublishedDraft } from "../state/draft-sync.ts";
 import { DraftElsewhere, DraftRecovery } from "../components/ComposerDrafts.tsx";
 import { ArtifactCard } from "../components/TimelineCards.tsx";
-import { ApprovalCard, type FullAccess } from "../components/cards/ApprovalCard.tsx";
-import { PlanReviewCard } from "../components/cards/PlanReviewCard.tsx";
+import { MatterCard } from "../components/cards/MatterCard.tsx";
+import { MatterPlace } from "../components/cards/Card.tsx";
+import { askedOf, QuestionLine } from "../components/Answered.tsx";
+import { NeedsYouBar } from "../components/NeedsYouBar.tsx";
+import { useAutoOpenPlan } from "../state/auto-open-plan.ts";
+import { registerJump } from "../state/jump.ts";
+import { mattersOf } from "../state/matters.ts";
 import { StepListCard } from "../components/cards/StepListCard.tsx";
-import { approvalPlace } from "../components/cards/approval-place.ts";
-import { docksQuestion, QuestionCard } from "../components/cards/QuestionCard.tsx";
-import { SecretCard } from "../components/cards/SecretCard.tsx";
 
 function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserItem["subtaskResult"]>): SubtaskItem | undefined {
   return items.find((i): i is SubtaskItem => i.kind === "subtask" && i.id === taskId);
@@ -402,8 +408,17 @@ export function ThreadScreen({
   const jumpToItem = (itemId: string) => {
     stopGlide();
     if (pendingApprovals.some(item => item.id === itemId)) setAskedApproval(itemId);
+    let el = document.getElementById(`timeline-item-${itemId}`);
+    if (!el) {
+      // A question right before its answer has no line of its own.
+      const answer = snapshot?.items.find(item => item.kind === "question" && item.id === itemId);
+      const shownAs = answer?.kind === "question" ? answer.answeredBy : undefined;
+      if (shownAs) {
+        itemId = shownAs;
+        el = document.getElementById(`timeline-item-${itemId}`);
+      }
+    }
     setHighlightedId(itemId);
-    const el = document.getElementById(`timeline-item-${itemId}`);
     if (el && typeof el.scrollIntoView === "function") {
       // An item near the end does not take the view away from the newest message.
       const view = scrollRef.current;
@@ -473,6 +488,17 @@ export function ThreadScreen({
     document.addEventListener("visibilitychange", read);
     return () => document.removeEventListener("visibilitychange", read);
   }, [source, threadId, unread]);
+
+  const latestJump = useRef(jumpToItem);
+  latestJump.current = jumpToItem;
+  useEffect(() => registerJump(threadId, itemId => latestJump.current(itemId)), [threadId]);
+
+  const waitingMatters = mattersOf(snapshot?.items ?? []).open;
+  const openMatter = (itemId: string) => (openers.openPlan ? openers.openPlan(threadId, itemId) : jumpToItem(itemId));
+  useAutoOpenPlan(
+    desktop && !secondary && paneFocused && openers.openPlan ? openMatter : undefined,
+    snapshot && !isThreadHandedOver(snapshot.summary) && !snapshot.summary.location.machineRemoved ? waitingMatters.filter(item => item.kind === "question").map(item => item.id) : [],
+  );
 
   const threadActions = useThreadActions();
   const { sending, track } = useSendingMessages(threadId, snapshot);
@@ -548,20 +574,6 @@ export function ThreadScreen({
 
   const machineCap = modeCeiling(machine, summary.location.runtimeId);
 
-  const fullAccess: FullAccess = {
-    ...(machineCap && machineCap !== "full_access" ? { blocked: "受本机权限上限限制，无法开启" }
-      : location.permissionMode === "full_access" ? { blocked: "本线程已开启「完全放行」模式" }
-      // The others take another mode only between turns, and this has to come before the approval.
-      : location.runtimeId !== "claude" && location.runtimeId !== "codex" ? { blocked: "请先处理当前审批。可在输入框切换权限，本轮结束后生效。" }
-      : {}),
-    machine: location.machineName,
-    folder: location.path || location.project || "当前工作目录",
-    dirty: location.workspaceMode === "main" ? machine?.projects.find(project => project.id === location.projectId)?.dirty : undefined,
-    turnOn: () => source.setThreadPermissionMode(threadId, "full_access"),
-  };
-  // The last question that waits is answered above the message box.
-  const dockedQuestion = canSend ? items.findLast(item => item.kind === "question" && docksQuestion(item)) : undefined;
-
   const handleBatchApprove = async (targets: ApprovalItem[], decision: ApprovalDecision = "approve_once") => {
     if (batchBusy) return;
     setBatchBusy(true);
@@ -579,14 +591,20 @@ export function ThreadScreen({
     await handleBatchApprove(targets, "decline");
   };
 
+  const replies = repliesOf(items);
   const findNeedle = findQuery.trim().toLowerCase();
   const placed = placeChanges(settleStops(withoutRepeatedQuestions(items), summary.running), summary.running);
   const visibleItems = (() => {
-    const shownItems = placed.items;
+    // An answer says itself what was asked, so a question right before it needs no line.
+    const shownItems = placed.items.filter((item, index) => !(item.kind === "question" && item.answeredBy && item.answeredBy === placed.items[index + 1]?.id));
     if (!findNeedle) return shownItems;
     return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
-        return item.md.toLowerCase().includes(findNeedle);
+        const asked = replies.get(item.id);
+        return (asked ? askedOf(asked, item.md).text : item.md).toLowerCase().includes(findNeedle);
+      }
+      if (item.kind === "question") {
+        return askedOf({ questions: item.questions, answer: item.answer ?? {} }).text.toLowerCase().includes(findNeedle);
       }
       if (item.kind === "reasoning") {
         return item.summary.toLowerCase().includes(findNeedle) || item.text.toLowerCase().includes(findNeedle);
@@ -664,6 +682,8 @@ export function ThreadScreen({
         />
       )}
 
+      {canSend && <NeedsYouBar matters={waitingMatters} onOpen={openMatter} />}
+
       {tabs}
 
       <ThreadBriefBar key={threadId} source={source} threadId={threadId} />
@@ -703,7 +723,7 @@ export function ThreadScreen({
             value={findQuery}
             onChange={setFindQuery}
             onKeyDown={e => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (composes(e)) return;
               if (e.key === "Escape") {
                 e.preventDefault();
                 onCloseFind?.();
@@ -785,6 +805,24 @@ export function ThreadScreen({
     open: origin.source && onOpenThread ? () => onOpenThread(origin.source!.id, origin.anchor) : undefined,
   };
 
+  /**
+   * Where a question stands in the conversation. One that waits is answered in the panel. The answer to one that held up the
+   * agent has no message of its own, so it is shown here. The answer to any other is the message that answered it.
+   */
+  const questionRow = (item: QuestionItem): React.ReactNode => {
+    const highlighted = highlightedId === item.id;
+    if (item.state === "waiting" && (!openers.openPlan || !canSend)) return <MatterCard source={source} summary={summary} item={item} highlighted={highlighted} />;
+    if (item.state === "answered" && !item.followUp && item.answer) {
+      const asked = askedOf({ questions: item.questions, answer: item.answer });
+      return (
+        <div {...jumpTarget(item.id)} data-testid={`question-answered:${item.id}`}>
+          <UserMessage item={{ kind: "user", id: item.id, md: asked.text, ts: item.resolvedAt ?? item.ts }} asked={asked} phone={!desktop} last={false} onQuote={quote} />
+        </div>
+      );
+    }
+    return <QuestionLine item={item} highlighted={highlighted} onJump={jumpToItem} />;
+  };
+
   const rowContent = (item: TimelineRow): React.ReactNode => {
     switch (item.kind) {
       case "user":
@@ -804,10 +842,13 @@ export function ThreadScreen({
           );
         }
         const { via } = item;
+        const answered = replies.get(item.id);
+        const asked = answered && askedOf(answered, item.md);
         const from = via && items.find((entry): entry is ArtifactItem => entry.kind === "artifact" && entry.id === via.artifact);
         return (
           <UserMessage
             item={item}
+            asked={asked}
             phone={!desktop}
             last={item.id === lastMessage}
             onQuote={quote}
@@ -856,54 +897,25 @@ export function ThreadScreen({
 
       case "approval":
         return (
-          <ApprovalCard
+          <MatterCard
+            source={source}
+            summary={summary}
             item={item}
             highlighted={highlightedId === item.id}
-            machine={location.machineName}
-            runtime={location.runtime}
-            place={approvalPlace(summary, item.cwd)}
             others={pendingApprovals.length - 1}
             onShow={item.id === openApproval?.id ? undefined : () => setAskedApproval(item.id)}
-            fullAccess={fullAccess}
-            onRevoke={source.machineTools && (rule => source.machineTools!.revokeRememberedApproval(location.machineId, rule))}
-            onApprove={async (id, decision, feedback) => {
-              await source.approve(threadId, id, decision, feedback);
-            }}
           />
         );
 
       case "question":
-        return (
-          <QuestionCard
-            item={item}
-            highlighted={highlightedId === item.id}
-            as={item.id === dockedQuestion?.id ? "line" : "card"}
-            onAnswer={(id, ans) => source.answerQuestion(threadId, id, ans)}
-          />
-        );
+        return questionRow(item);
 
       case "plan_review":
-        return (
-          <PlanReviewCard
-            item={item}
-            highlighted={highlightedId === item.id}
-            onReview={(id, dec) => source.reviewPlan(threadId, id, dec)}
-          />
-        );
+      case "secret":
+        return <MatterCard source={source} summary={summary} item={item} highlighted={highlightedId === item.id} />;
 
       case "step_list":
         return <StepListCard item={item} highlighted={highlightedId === item.id} />;
-
-      case "secret":
-        return (
-          <SecretCard
-            item={item}
-            highlighted={highlightedId === item.id}
-            onProvide={(id, val, delivery) => source.provideSecret(threadId, id, val, delivery)}
-            onDecline={id => source.declineSecret(threadId, id)}
-            onDelete={source.deleteSecret && (id => source.deleteSecret!(threadId, id))}
-          />
-        );
 
       case "subtask": {
         const group = dispatchedGroups.get(item.id) ?? [];
@@ -1062,6 +1074,7 @@ export function ThreadScreen({
       >
         {!desktop && <div className="bosun-float-top">{top}</div>}
         <MessageLinksContext.Provider value={messageLinks}>
+        <MatterPlace.Provider value={{ open: openers.openPlan && canSend ? openMatter : undefined }}>
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline timeline--phone"}>
           <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
           {rows.map(item => {
@@ -1098,7 +1111,7 @@ export function ThreadScreen({
             running={summary.running}
             onPromote={async item => {
               if (source.promoteQueued) return source.promoteQueued(threadId, item.id);
-              await source.steer(threadId, item.text, []);
+              await source.steer(threadId, item.text, [], item.answers);
               await source.removeQueued(threadId, item.id);
             }}
             onEdit={(id, text) => source.editQueued(threadId, id, text)}
@@ -1126,6 +1139,7 @@ export function ThreadScreen({
             </div>
           )}
         </div>
+        </MatterPlace.Provider>
         </MessageLinksContext.Provider>
         {awayFromNewest && (
           <div className="bosun-to-newest">
@@ -1139,18 +1153,6 @@ export function ThreadScreen({
       </div>
 
       <div className={desktop ? "bosun-thread-bottom bosun-thread-bottom--desktop" : "bosun-thread-bottom"}>
-      {dockedQuestion?.kind === "question" && (
-        <div className={desktop ? "ask-dock ask-dock--desktop" : "ask-dock"} data-testid="question-dock">
-          <QuestionCard
-            key={dockedQuestion.id}
-            item={dockedQuestion}
-            as="dock"
-            keys={desktop && !secondary && paneFocused}
-            onAnswer={(id, answer) => source.answerQuestion(threadId, id, answer)}
-          />
-        </div>
-      )}
-
       {/* Authoritative Next-Wake Strip directly above Composer (desktop, split child pane, and mobile) */}
       <ThreadWakeBar
         source={source}
@@ -1199,6 +1201,7 @@ export function ThreadScreen({
         files={projectFiles}
         subtask={Boolean(summary.parentThreadId)}
         sendsFiles={Boolean(source.sendsFiles) && !replyTask}
+        onUpload={source.uploadAttachment && ((file, options) => source.uploadAttachment!(threadId, file, options))}
         pendingApprovalCount={pendingApprovals.length}
         {...(chat.executionLocation
           ? {

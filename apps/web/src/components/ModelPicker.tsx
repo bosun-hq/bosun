@@ -16,6 +16,7 @@ import {
   type ModelChoice,
   type RuntimeId,
 } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ThinkingLevel } from "./ThinkingLevel.tsx";
@@ -357,7 +358,7 @@ export function ModelPicker({
 
   // The native client's keys: ⌥1 to ⌥4 pick a model, ↑ and ↓ move between them, ← and → change the thinking level.
   const onKey = (e: KeyboardEvent) => {
-    if (e.isComposing) return;
+    if (composes(e)) return;
     if (e.key === "Escape") {
       e.stopPropagation();
       setOpen(false);

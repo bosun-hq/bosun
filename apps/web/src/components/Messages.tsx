@@ -4,6 +4,7 @@ import {
 } from "@bosun/client-core";
 
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
+import { QaText, type Asked } from "./Answered.tsx";
 import { Icon } from "./Icon.tsx";
 import { MessageFiles } from "./Pictures.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
@@ -93,9 +94,15 @@ function ArtifactChip({ label: [from, title, version], onOpen }: { label: readon
     : <span className="msg-chip msg-chip--artifact" data-testid="user-via-artifact">{text}</span>;
 }
 
+/** Pictures that were sent together all have this size. One alone keeps its shape. */
+const SEVERAL = { width: 172, height: 129 };
+const SEVERAL_ON_PHONE = { width: 146, height: 110 };
+
 /** What the user said, on the right. `last`: the newest message keeps its actions in view. */
-export function UserMessage({ item, last, phone = false, artifact, onQuote, onFork }: {
+export function UserMessage({ item, asked, last, phone = false, artifact, onQuote, onFork }: {
   item: UserItem;
+  /** The questions that it answers. A copy or a quote takes them along. */
+  asked?: Asked | undefined;
   last: boolean;
   phone?: boolean;
   /** The artifact whose page sent it. */
@@ -104,20 +111,21 @@ export function UserMessage({ item, last, phone = false, artifact, onQuote, onFo
   onFork?: OnFork | undefined;
 }) {
   const text = useRef<HTMLDivElement>(null);
-  const { on, menu } = useMessageMenu({ item, phone, onQuote, onFork, restarts: true });
+  const whole = asked ? { ...item, md: asked.text } : item;
+  const { on, menu } = useMessageMenu({ item: whole, phone, onQuote, onFork, restarts: true });
   return (
     <div className="msg msg--user" data-testid={`msg-body:${item.id}`} {...on}>
       {menu}
       {item.steer && <span className="msg-chip msg-chip--steer">插话</span>}
       {artifact && <ArtifactChip {...artifact} />}
-      {item.md && <div className="user-bubble" ref={text}><MarkdownBody markdown={item.md} /></div>}
+      {(asked || item.md) && <div className="user-bubble" ref={text}>{asked ? <QaText {...asked} /> : <MarkdownBody markdown={item.md} />}</div>}
       {onQuote && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
-      {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} />}
+      {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} frame={item.attachments.filter(file => file.kind === "image").length > 1 ? phone ? SEVERAL_ON_PHONE : SEVERAL : undefined} />}
       <div className="msg-footer">
         <span className="msg-actions" data-shown={last || undefined}>
           <Time ts={item.ts} {...(item.from ? { from: item.from } : {})} />
-          {item.md && <CopyAction md={item.md} />}
-          {onQuote && item.md.trim() && <QuoteAction item={item} onQuote={onQuote} />}
+          {whole.md && <CopyAction md={whole.md} />}
+          {onQuote && whole.md.trim() && <QuoteAction item={whole} onQuote={onQuote} />}
           {onFork && <ForkActions itemId={item.id} onFork={onFork} restarts />}
         </span>
       </div>

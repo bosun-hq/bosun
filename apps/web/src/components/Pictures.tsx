@@ -2,7 +2,9 @@ import { useContext, useRef, useState } from "react";
 import { formatBytes, type AttachmentMeta } from "@bosun/client-core";
 
 import { MessageLinksContext } from "../markdown/context.ts";
-import { usePicture, type Picture, type PictureSource, type PictureState } from "../state/pictures.ts";
+import { localPicture, usePicture, type Picture, type PictureSource, type PictureState } from "../state/pictures.ts";
+import { saveBlob } from "../files/save.ts";
+import { FileCard } from "./FileCard.tsx";
 import { Icon } from "./Icon.tsx";
 import { Button, Spinner } from "./kit.tsx";
 import { Lightbox, type Shown } from "./Lightbox.tsx";
@@ -44,7 +46,7 @@ function Thumb({ from, itemId, file, large, frame, onReady, onOpen }: {
   onOpen: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const state = usePicture(box, `${from.threadId}\n${itemId}\n${file.id}`, file.name, () => from.source.readAttachment!(from.threadId, itemId, file.id), from.reach);
+  const state = usePicture(box, `${from.threadId}\n${itemId}\n${file.id}`, file.name, () => localPicture(file.id) ?? from.source.readAttachment!(from.threadId, itemId, file.id), from.reach);
   const max = large ? LARGE : THUMB;
   const unknown = large ? DRAWN : { width: 240, height: 160 };
   const { width: w, height: h } = state.phase === "ready" ? state.picture : file.width && file.height ? { width: file.width, height: file.height } : unknown;
@@ -71,7 +73,7 @@ function Thumb({ from, itemId, file, large, frame, onReady, onOpen }: {
 
 export interface Frame { width: number; height: number }
 
-/** The files of a message or a tool: pictures as thumbnails that open, the others by name. With a `frame`, each picture stands whole in a box of that size. */
+/** The files of a message or a tool: pictures as thumbnails that open, the others by name. With a `frame`, each picture has a box of that size. */
 export function MessageFiles({ itemId, files, large = false, frame }: { itemId: string; files: readonly AttachmentMeta[]; large?: boolean; frame?: Frame | undefined }) {
   const { pictures: from } = useContext(MessageLinksContext);
   const ready = useRef(new Map<string, Picture>());
@@ -106,7 +108,13 @@ export function MessageFiles({ itemId, files, large = false, frame }: { itemId: 
       {others.length > 0 && (
         <div className="msg-chips">
           {others.map(file => (
-            <span key={file.id} className="msg-chip"><span className="truncate">{file.name}{file.bytes > 0 && ` · ${formatBytes(file.bytes)}`}</span></span>
+            <FileCard
+              key={file.id} name={file.name} bytes={file.bytes}
+              onSave={from?.source.readAttachment && (async () => {
+                const bytes = await from.source.readAttachment!(from.threadId, itemId, file.id);
+                return saveBlob(from.source, file.name, new Blob([bytes as Uint8Array<ArrayBuffer>], { type: file.mime }));
+              })}
+            />
           ))}
         </div>
       )}

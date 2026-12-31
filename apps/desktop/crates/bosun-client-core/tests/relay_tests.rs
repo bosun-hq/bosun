@@ -2500,6 +2500,10 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
         user_message("itm_q0", "completed", "Queued on another device"),
         user_message("itm_q1", "pending", "Edited"),
         user_message("itm_q1", "cancelled", "Edited"),
+        RecordBody {
+            item: "run_1".into(), kind: "run".into(), run: Some("run_1".into()), ts: 1_765_000_002_000,
+            status: "running".into(), data: json!({ "runtime": "codex" }), native: None,
+        },
     ];
     let mut prev = genesis_hash();
     let mut records = Vec::new();
@@ -2572,7 +2576,7 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
                     &[][..]
                 }
                 ("queue_edit", Some(_)) => &records[6..7],
-                ("queue_edit", None) if body["cancel"] == true => &records[7..8],
+                ("queue_edit", None) if body["cancel"] == true => &records[7..9],
                 _ => &[][..],
             };
             for record in published {
@@ -2646,6 +2650,14 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
     engine.remove_queued(&thread_id, "itm_q1").await.unwrap();
     assert!(queue().is_empty());
     assert!(!in_timeline("itm_q1"));
+
+    // Its machine moves a queued message into the turn, with what it answers and carries.
+    let promote = ClientAction::PromoteQueued { thread_id: thread_id.clone(), queued_id: "itm_q2".into() };
+    engine.dispatch(promote).await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &json!({ "op": "queue_edit", "thread": thread_id, "queuedItem": "itm_q2", "promote": true, "expectedRun": "run_1" })
+    );
 
     engine
         .dispatch(ClientAction::DecideApproval {

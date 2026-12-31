@@ -1072,6 +1072,13 @@ async fn handle_send(
     if parsed.not_after.is_some_and(|n| n <= Utc::now().timestamp_millis()) {
         return session.send_rejected(shared, sender, cmd_id, "expired");
     }
+    let answers = match body.get("answers").filter(|answers| !answers.is_null()) {
+        None => Value::Null,
+        Some(answers) => match crate::question_replies::admit(shared, thread, answers) {
+            Ok(answers) => answers,
+            Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
+        },
+    };
     if let Some(context) = body.get("context") {
         crate::project_context::take_from_client(shared, thread, context);
     }
@@ -1090,6 +1097,9 @@ async fn handle_send(
         "attachments": parsed.attachments, "refs": parsed.refs, "notAfter": parsed.not_after,
         "signedQueue": queued || parsed.delivery == SendDelivery::Steer,
     });
+    if !answers.is_null() {
+        payload["answers"] = answers;
+    }
     let mut extra = Map::new();
     extra.insert("item".into(), json!(item_id));
     extra.insert("thread".into(), json!(thread));
@@ -1216,8 +1226,10 @@ pub(crate) fn publish_message(
             data[field] = payload[field].clone();
         }
     }
-    if !payload["notAfter"].is_null() {
-        data["notAfter"] = payload["notAfter"].clone();
+    for field in ["notAfter", "answers"] {
+        if !payload[field].is_null() {
+            data[field] = payload[field].clone();
+        }
     }
     let ts = Utc::now().timestamp_millis();
     if status != "completed" {
@@ -1229,7 +1241,11 @@ pub(crate) fn publish_message(
     shared.emit_thread_record(thread, &RecordBody {
         item: item.to_owned(), kind: "user_message".to_owned(), status: status.to_owned(),
         run: run.map(str::to_owned), data, ts, native: None,
-    }).map(|_| ()).map_err(|_| "unavailable")
+    }).map_err(|_| "unavailable")?;
+    if status == "completed" && !payload["answers"].is_null() {
+        crate::question_replies::delivered(shared, thread, item, &payload["from"], &payload["answers"], ts);
+    }
+    Ok(())
 }
 
 pub(crate) async fn steer_message(
@@ -1378,6 +1394,9 @@ async fn handle_queue_edit(
                 QueueEditAction::Text { text } => {
                     if text.trim().is_empty() { return Err("invalid"); }
                     payload["text"] = json!(text);
+                    if !payload["answers"].is_null() {
+                        crate::question_replies::rewritten(&mut payload["answers"], text);
+                    }
                     queue_engine.edit(thread, &row.id, &payload).map_err(|_| "already_dispatched")?;
                     if let Err(error) = publish_message(shared, thread, &payload, row.queue_seq, "pending", None) {
                         let _ = queue_engine.store().edit(thread, &row.id, &row.payload_json);
@@ -1472,10 +1491,9 @@ fn handle_answer(
             return;
         }
     };
-    let outcome = shared
-        .interactions
-        .resolve_answer_command(&parsed, &sender.device)
-        .map(|_| ());
+    let outcome = crate::question_replies::dismiss(shared, &parsed, &sender.device, now_ms).unwrap_or_else(|| {
+        shared.interactions.resolve_answer_command(&parsed, &sender.device).map(|_| ())
+    });
     let reply = build_answer_reply(cmd_id, now_ms, &parsed.item, outcome, ckpt.as_ref());
     session.send_command_result_value(shared, sender, cmd_id, &reply);
 }

@@ -182,7 +182,7 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Open thread with Question + Plan Review (ceiling = auto_edit)
     fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
-    expect(screen.getByTestId("question-card:itm_kv_q1")).toBeInTheDocument();
+    expect(screen.getByTestId("question-line:itm_kv_q1")).toBeInTheDocument();
     expect(screen.getByTestId("plan-card:itm_kv_plan1")).toBeInTheDocument();
 
     // Advanced mode choices are tucked away by default behind a compact toggle
@@ -209,6 +209,7 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Trigger a real snapshot refresh on this thread (via answering the question card) and verify
     // unsaved plan step edits and decision choices are NOT wiped by the refresh!
+    fireEvent.click(screen.getByTestId("needs-you:itm_kv_q1"));
     for (const tab of within(screen.getByTestId("question-card:itm_kv_q1")).queryAllByRole("tab")) {
       fireEvent.click(tab);
       fireEvent.click(screen.getByTestId("question-option:itm_kv_q1:1"));
@@ -216,8 +217,9 @@ describe("Bosun Mobile Web PWA", () => {
     if (!screen.queryByTestId("question-tab:itm_kv_q1:1")) fireEvent.click(screen.getByTestId("question-option:itm_kv_q1:1"));
     fireEvent.click(screen.getByTestId("question-submit:itm_kv_q1"));
     await waitFor(() => {
-      expect(screen.getByText(/已回答/)).toBeInTheDocument();
+      expect(screen.getByTestId("question-answered:itm_kv_q1")).toBeInTheDocument();
     });
+    fireEvent.click(within(screen.getByTestId("phone-page:plan")).getByRole("button", { name: "返回" }));
     expect((screen.getByTestId("plan-step-input:0") as HTMLInputElement).value).toBe(
       "将 prefill 分块大小固定为 4096 token",
     );

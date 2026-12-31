@@ -531,6 +531,9 @@ pub struct QueuedMessageView {
     pub text: String,
     pub attachment_count: usize,
     pub queued_at_ms: i64,
+    /// The question that it answers, as in `TimelineItemView::UserMessage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +567,9 @@ pub enum TimelineItemView {
         /// The artifact it was sent from, as `artifact` and `version`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<serde_json::Value>,
+        /// The follow-up question that it answers: `question`, `questions` and `answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<serde_json::Value>,
         ts_ms: i64,
     },
     AssistantMessage {
@@ -690,9 +696,15 @@ pub enum TimelineItemView {
         /// Closed without an answer (skipped, cancelled or expired).
         #[serde(default)]
         skipped: bool,
-        /// The agent does not wait for it. It is open until the person's next message, which is the answer.
+        /// The agent does not wait for it. The answer is a message of the person.
         #[serde(default)]
         follow_up: bool,
+        /// Its machine ties the answer to it, so no other message closes it. Before that, the next message did.
+        #[serde(default)]
+        linked: bool,
+        /// When its machine noted that it was answered or closed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_at: Option<i64>,
         ts_ms: i64,
     },
     PlanReview {

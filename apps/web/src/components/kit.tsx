@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type FormEvent, type FormHTMLAttributes, type MouseEvent, type ReactNode, type Ref, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { composes } from "./composing.ts";
 import { Icon } from "./Icon.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 import "../styles/kit.css";
@@ -182,7 +183,7 @@ export function Modal({ id, title, onClose, busy = false, dirty = false, discard
     const onKey = (event: KeyboardEvent) => {
       // A menu that is open in the dialog closes first.
       if (document.querySelector(".kit-menu:not([data-closing])")) return;
-      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      if (event.key !== "Escape" || composes(event) || event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
       latest.current();
@@ -230,7 +231,7 @@ export function Field({ id, label, value, onChange, onSubmit, disabled, placehol
         data-testid={id} type={masked ? "password" : "text"} inputMode={type} value={value} placeholder={placeholder} disabled={disabled} autoFocus={autoFocus}
         autoComplete={masked ? "off" : undefined} autoCorrect="off" autoCapitalize="none" spellCheck={false} data-mono={mono || undefined}
         onChange={event => onChange(event.target.value)}
-        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit(); } }}
+        onKeyDown={event => { if (event.key === "Enter" && !composes(event)) { event.preventDefault(); onSubmit(); } }}
       />
     </label>
   );

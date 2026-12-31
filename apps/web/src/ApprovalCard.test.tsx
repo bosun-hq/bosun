@@ -94,9 +94,9 @@ it("stops the turn, and declines from the keyboard only while a decision has the
   fireEvent.keyDown(screen.getByTestId("approve-once:ap"), { key: "Backspace" });
   expect(onApprove).toHaveBeenLastCalledWith("ap", "decline", undefined);
   unmount();
-  render(<ApprovalCard item={approval()} onApprove={onApprove} />);
-  fireEvent.click(screen.getByTestId("stop-turn:ap"));
-  expect(onApprove).toHaveBeenLastCalledWith("ap", "cancel", undefined);
+  render(<ApprovalCard item={approval({ id: "ap2", requestId: "ap2" })} onApprove={onApprove} />);
+  fireEvent.click(screen.getByTestId("stop-turn:ap2"));
+  expect(onApprove).toHaveBeenLastCalledWith("ap2", "cancel", undefined);
 });
 
 it("approves with full access only after the machine gave the thread full access", async () => {
@@ -142,7 +142,7 @@ it("takes back an approval that the machine remembers, and says when it could no
 it("answers several questions one at a time, from the keyboard", () => {
   const onAnswer = vi.fn(async () => {});
   const ask = (id: string, multiSelect: boolean) => ({ id, header: id, prompt: `${id}？`, multiSelect, allowOther: true, options: [{ label: "甲" }, { label: "乙" }] });
-  render(<QuestionCard item={{ kind: "question", id: "q", machine: "工作站", runtime: "Codex", questions: [ask("一", false), ask("二", true)], state: "waiting", ts: 1 }} as="dock" keys onAnswer={onAnswer} />);
+  render(<QuestionCard item={{ kind: "question", id: "q", machine: "工作站", runtime: "Codex", questions: [ask("一", false), ask("二", true)], state: "waiting", ts: 1 }} keys onAnswer={onAnswer} />);
   const press = (key: string) => fireEvent.keyDown(document.body, { key });
   const head = screen.getByTestId("question-card-head:q");
   expect(head).toHaveTextContent("1 / 2");
@@ -153,7 +153,7 @@ it("answers several questions one at a time, from the keyboard", () => {
   expect(head).toHaveTextContent("2 / 2");
   press("1");
   press("2");
-  expect(screen.getByTestId("question-submit:q")).toHaveTextContent("确定（2 项）");
+  expect(screen.getByTestId("question-submit:q")).toHaveTextContent("回答（2 项）");
   fireEvent.keyDown(screen.getByTestId("question-own:q"), { key: "1" });
   press("Enter");
   expect(onAnswer).toHaveBeenCalledWith("q", { 一: { selected: ["乙"], other: null }, 二: { selected: ["甲", "乙"], other: null } });

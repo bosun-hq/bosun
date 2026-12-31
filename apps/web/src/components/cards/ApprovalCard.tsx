@@ -8,11 +8,15 @@ import {
   type ApprovalScopeName,
   type ApprovalScopeSummary,
 } from "@bosun/client-core";
+import { keptValue, useKept } from "../../state/kept.ts";
 import { DiffView } from "../DiffView.tsx";
 import { Icon } from "../Icon.tsx";
 import { Menu } from "../Menu.tsx";
 import { Button, CopyButton, Modal } from "../kit.tsx";
-import { Card, CardError, Choice, errorText, Kbd, useSettled } from "./Card.tsx";
+import { askedFor, clip, counts, ownTool, toolName } from "./asked-for.ts";
+import { Card, CardError, Choice, errorText, Kbd, OpenInPanel, useItemPlace, useSettled } from "./Card.tsx";
+
+export { askedFor };
 
 /** What 本线程不再询问 changes, and whether it can be turned on from here. */
 export interface FullAccess {
@@ -36,25 +40,6 @@ const SCOPES: Record<ApprovalScopeName, { decision: ApprovalDecision; title: str
   machine: { decision: "approve_machine", title: "本机总是允许", note: "仅记住这台机器上的这一个精确操作，可撤销", place: "这台机器", receipt: "（始终 · 这台机器）" },
 };
 
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
-const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
-const counts = (item: ApprovalItem) => {
-  const added = item.diffs?.reduce((sum, diff) => sum + diff.added, 0) ?? 0;
-  const removed = item.diffs?.reduce((sum, diff) => sum + diff.removed, 0) ?? 0;
-  return added || removed ? `+${added} −${removed}` : "";
-};
-/** Claude's own tools ask in words, such as "读取 README.md". */
-const ownTool = (item: ApprovalItem) => item.tool?.server === "claude";
-const toolName = (tool: NonNullable<ApprovalItem["tool"]>) => [tool.server, tool.name].filter(Boolean).join(" · ");
-
-/** What a request asks for, in one line: "运行 git log", "编辑 math.ts +3 −1", "berth · list_logs". */
-export function askedFor(item: ApprovalItem): string {
-  if (item.type === "command") return item.command ? `运行 ${clip(oneLine(item.command), 60)}` : "执行命令";
-  if (item.type === "network" && item.hosts?.length) return item.hosts.join("、");
-  if (item.type === "tool" && item.tool && !ownTool(item)) return toolName(item.tool);
-  return [clip(oneLine(item.command), 60), counts(item)].filter(Boolean).join(" ");
-}
-
 /** The action that a remembered approval covers, whole. */
 const exactAction = (item: ApprovalItem) => {
   const what = item.type === "command" ? `运行 ${item.command}`
@@ -68,10 +53,11 @@ const exactAction = (item: ApprovalItem) => {
 /** A request that waits behind the one that is open. */
 function QueuedApproval({ item, highlighted, onShow }: { item: ApprovalItem; highlighted?: boolean | undefined; onShow: () => void }) {
   return (
-    <div id={`timeline-item-${item.id}`} className="ask-queued" role="group" aria-label={`等你批准：${askedFor(item)}`} data-testid={`approval-queued:${item.id}`} data-highlight={highlighted || undefined}>
+    <div {...useItemPlace(item.id)} className="ask-queued" role="group" aria-label={`等你批准：${askedFor(item)}`} data-testid={`approval-queued:${item.id}`} data-highlight={highlighted || undefined}>
       <Icon name="shield" size={14} />
       <span className="truncate">{askedFor(item)}</span>
       <Button testId={`approval-show:${item.id}`} label="显示" variant="tertiary" compact onClick={onShow} />
+      <OpenInPanel id={item.id} />
     </div>
   );
 }
@@ -92,6 +78,7 @@ function ApprovalReceipt({ item, highlighted, onRevoke }: Pick<ApprovalCardProps
   const [revoking, setRevoking] = useState(false);
   const [failed, setFailed] = useState(false);
   const { receipt } = item;
+  const place = useItemPlace(item.id);
   // It appears where the decision was just made.
   const settled = useSettled(`${item.id}|${item.state}`);
   const revoke = async () => {
@@ -112,7 +99,7 @@ function ApprovalReceipt({ item, highlighted, onRevoke }: Pick<ApprovalCardProps
   const trail = item.state === "cancelled" ? "的请求已取消" : item.state === "approved" ? scope?.receipt ?? "" : "";
   const { tone, icon } = TONES[item.state] ?? TONES.cancelled!;
   return (
-    <div id={`timeline-item-${item.id}`} className="ask-receipt" data-testid={`approval-receipt:${item.id}`} data-tone={tone} data-highlight={highlighted || undefined}>
+    <div {...place} className="ask-receipt" data-testid={`approval-receipt:${item.id}`} data-tone={tone} data-highlight={highlighted || undefined}>
       <div className="ask-receipt__line">
         <button type="button" className="ask-receipt__what" aria-expanded={open} onClick={toggle}>
           <Icon name={icon} size={14} />
@@ -335,15 +322,16 @@ type Pressed = ApprovalDecision | "feedback";
 
 function OpenApproval({ item, highlighted, onApprove, machine, runtime, place, others = 0, fullAccess }: Omit<ApprovalCardProps, "onShow">) {
   const { id } = item;
-  const [sending, setSending] = useState<Pressed>();
-  const inFlight = useRef(false);
-  const [error, setError] = useState<string>();
+  // The same request can stand in the conversation and in the panel.
+  const kept = `approval:${item.requestId ?? id}:`;
+  const [sending, setSending] = useKept<Pressed | undefined>(`${kept}sending`, undefined);
+  const [error, setError] = useKept<string | undefined>(`${kept}error`, undefined);
   // All of it is there from the start. Who folds it has to open it again before they approve.
   const [unfolded, setUnfolded] = useState(true);
   const [menu, setMenu] = useState(false);
   const [scope, setScope] = useState<ApprovalScopeName>();
   const [fullOpen, setFullOpen] = useState(false);
-  const [feedback, setFeedback] = useState("");
+  const [feedback, setFeedback] = useKept(`${kept}feedback`, "");
   const more = useRef<HTMLSpanElement>(null);
   const settled = useSettled(`${item.requestId}|${item.bindDigest}`);
   const scopeSettled = useSettled(`${item.bindDigest}|${scope ?? ""}`);
@@ -351,20 +339,18 @@ function OpenApproval({ item, highlighted, onApprove, machine, runtime, place, o
   // The card changes when the machine's record says so. Until then nobody can answer twice.
   useEffect(() => {
     if (!sending) return;
-    const timer = setTimeout(() => { inFlight.current = false; setSending(undefined); }, CONFIRM_MS);
+    const timer = setTimeout(() => setSending(undefined), CONFIRM_MS);
     return () => clearTimeout(timer);
   }, [sending]);
 
   const send = async (decision: ApprovalDecision, words?: string, pressed: Pressed = decision) => {
     // A second press can come before the next render.
-    if (inFlight.current) return;
-    inFlight.current = true;
+    if (keptValue(`${kept}sending`)) return;
     setSending(pressed);
     setError(undefined);
     try {
       await onApprove(id, decision, words);
     } catch (reason) {
-      inFlight.current = false;
       setSending(undefined);
       if (pressed === "approve_once" && fullOpen) throw reason;
       setError(errorText(reason));

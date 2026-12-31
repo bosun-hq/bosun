@@ -6321,6 +6321,30 @@ button.status-list__line:hover,
   padding: 10px 12px 0;
 }
 
+.bosun-attachments__list {
+  flex: 0 0 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 8px;
+}
+
+.bosun-attachments__list > .bosun-attachment {
+  width: auto;
+}
+
+/* On a phone the files stay in one row, so the message box keeps its place. */
+@media (max-width: 767px) {
+  .bosun-attachments__list {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .bosun-attachments__list > .bosun-attachment {
+    flex: 0 0 208px;
+  }
+}
+
 .bosun-attachments__notice {
   flex: 0 0 100%;
   font-size: 12px;
@@ -6328,9 +6352,13 @@ button.status-list__line:hover,
   color: var(--description);
 }
 
+.bosun-attachments__notice--failed {
+  color: var(--danger);
+}
+
 .bosun-attachment {
   position: relative;
-  width: 200px;
+  width: 232px;
   max-width: 100%;
   height: 56px;
   padding: 0 6px 0 8px;
@@ -6345,6 +6373,60 @@ button.status-list__line:hover,
 
 .bosun-attachment--failed {
   border-color: var(--danger-border);
+}
+
+.bosun-attachment__open {
+  flex: 0 0 40px;
+  height: 40px;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+
+.bosun-attachment__open:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.bosun-attachment__retry {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  margin-right: -6px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--danger);
+}
+
+.bosun-attachment__retry:hover {
+  background: var(--fill);
+}
+
+/* A larger place for a finger than the button shows. */
+@media (pointer: coarse) {
+  .bosun-attachment__remove::after {
+    content: "";
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    width: 40px;
+    height: 40px;
+  }
+}
+
+.file-card {
+  text-align: left;
+  color: var(--description);
+}
+
+button.file-card:hover:not(:disabled) {
+  background: var(--fill-weak);
+}
+
+.file-card > svg {
+  flex: 0 0 auto;
+  margin-right: 6px;
 }
 
 .bosun-attachment__thumb,
@@ -6439,26 +6521,6 @@ button.status-list__line:hover,
 
 .bosun-attachment__remove:hover:not(:disabled) {
   background: var(--fill-medium);
-}
-
-.bosun-attachment__progress {
-  position: absolute;
-  inset: auto 0 0;
-  height: 3px;
-  background: linear-gradient(90deg, transparent, var(--info), transparent) 0 0 / 50% 100% no-repeat;
-  animation: bosun-attachment-progress 1.2s linear infinite;
-}
-
-@keyframes bosun-attachment-progress {
-  from { background-position: -100% 0; }
-  to { background-position: 200% 0; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .bosun-attachment__progress {
-    animation: none;
-    background: var(--info);
-  }
 }
 
 .bosun-composer-note {

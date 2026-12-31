@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { diffNoteLines, locateDiffNote, type DiffNote, type ThreadId, type UnifiedFileDiff } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { diffRuns, splitRows, type DiffRun, type SplitRow } from "../diff/lines.ts";
 import { removeDiffNote, saveDiffNote, useDiffNotes } from "../state/diff-notes.ts";
 import { Icon } from "./Icon.tsx";
@@ -272,7 +273,7 @@ export function NoteTextarea({
       value={text}
       onChange={e => onChange(e.target.value)}
       onKeyDown={e => {
-        if (e.nativeEvent.isComposing) return;
+        if (composes(e)) return;
         if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey))) {
           e.preventDefault();
           e.stopPropagation();

@@ -436,6 +436,11 @@ pub enum ClientAction {
         thread_id: String,
         archived: bool,
     },
+    /// Stores a file before its message is sent. The message then names it without its bytes.
+    UploadAttachment {
+        thread_id: String,
+        attachment: PendingAttachment,
+    },
     SendMessage {
         thread_id: String,
         text: String,
@@ -451,12 +456,25 @@ pub enum ClientAction {
         text: String,
         attachments: Vec<PendingAttachment>,
     },
+    /// A message that answers a follow-up question. `answers` names the question and what was picked.
+    SendReply {
+        thread_id: String,
+        text: String,
+        answers: Value,
+        /// Into the turn that is running.
+        steer: bool,
+    },
     EditQueued {
         thread_id: String,
         queued_id: String,
         text: String,
     },
     RemoveQueued {
+        thread_id: String,
+        queued_id: String,
+    },
+    /// Sends a queued message into the turn that is running.
+    PromoteQueued {
         thread_id: String,
         queued_id: String,
     },
@@ -827,6 +845,12 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("text_len", &text.len())
                 .finish(),
+            Self::SendReply { thread_id, text, steer, .. } => f
+                .debug_struct("SendReply")
+                .field("thread_id", thread_id)
+                .field("text_len", &text.len())
+                .field("steer", steer)
+                .finish(),
             Self::QueueMessage {
                 thread_id,
                 text,
@@ -852,6 +876,11 @@ impl std::fmt::Debug for ClientAction {
                 queued_id,
             } => f
                 .debug_struct("RemoveQueued")
+                .field("thread_id", thread_id)
+                .field("queued_id", queued_id)
+                .finish(),
+            Self::PromoteQueued { thread_id, queued_id } => f
+                .debug_struct("PromoteQueued")
                 .field("thread_id", thread_id)
                 .field("queued_id", queued_id)
                 .finish(),
@@ -1207,6 +1236,10 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("CancelMachineInvite")
                 .field("id", id)
                 .finish(),
+            Self::UploadAttachment { thread_id, .. } => f
+                .debug_struct("UploadAttachment")
+                .field("thread_id", thread_id)
+                .finish_non_exhaustive(),
             Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
             Self::SwitchLocalMachineAccount => f.write_str("SwitchLocalMachineAccount"),
@@ -2413,6 +2446,8 @@ struct EngineInner {
     /// Held while this computer is taken out of an account.
     leaving: tokio::sync::Mutex<()>,
     background: Mutex<background::Background>,
+    /// References of files that were stored before their message, by thread and attachment.
+    uploaded: Mutex<HashMap<(String, String), Value>>,
 }
 
 /// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
@@ -2435,6 +2470,7 @@ impl ClientEngine {
         let inner = EngineInner {
             leaving: Default::default(),
             background: Default::default(),
+            uploaded: Default::default(),
             direct: broadcast::Sender::new(DIRECT_EVENTS),
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
@@ -2962,6 +2998,7 @@ impl ClientEngine {
             inner: Arc::new(EngineInner {
                 leaving: Default::default(),
             background: Default::default(),
+            uploaded: Default::default(),
             direct: broadcast::Sender::new(DIRECT_EVENTS),
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
@@ -4085,6 +4122,17 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
+            ClientAction::UploadAttachment { thread_id, attachment } => {
+                if self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).mode == EngineMode::Live {
+                    let key = (thread_id.clone(), attachment.id.clone());
+                    let refs = self.upload_live_attachments(&thread_id, vec![attachment]).await?;
+                    if let Some(reference) = refs.into_iter().next() {
+                        self.inner.uploaded.lock().unwrap_or_else(|e| e.into_inner()).insert(key, reference);
+                    }
+                }
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::SendMessage {
                 thread_id,
                 text,
@@ -4147,6 +4195,7 @@ impl ClientEngine {
                         files: vec![],
                         steer: false,
                         via: None,
+                        answers: None,
                         ts_ms: ts,
                     });
                     detail.is_running = true;
@@ -4232,6 +4281,31 @@ impl ClientEngine {
                 })
             }
 
+            ClientAction::SendReply { thread_id, text, answers, steer } => {
+                if text.trim().is_empty() {
+                    return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
+                }
+                let (mode, machine_id, run) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone(), guard.active_run_items.get(&thread_id).cloned())
+                };
+                if mode != EngineMode::Live {
+                    let send = ClientAction::SendMessage { thread_id, text, attachments: vec![] };
+                    return Box::pin(self.dispatch(send)).await;
+                }
+                let mut payload = json!({ "op": "send", "thread": thread_id, "delivery": "new", "text": text, "answers": answers });
+                if steer {
+                    payload["delivery"] = json!("steer");
+                    payload["expectedRun"] = json!(run.ok_or_else(|| EngineError::CommandRejected("stale_run".into()))?);
+                }
+                self.send_live_command_and_await_ack(&machine_id, &payload).await?;
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::QueueMessage {
                 thread_id,
                 text,
@@ -4296,6 +4370,7 @@ impl ClientEngine {
                         text,
                         attachment_count,
                         queued_at_ms: ts,
+                        answers: None,
                     });
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
@@ -4386,6 +4461,26 @@ impl ClientEngine {
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
                 })
+            }
+
+            ClientAction::PromoteQueued { thread_id, queued_id } => {
+                let (mode, machine_id, run) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone(), guard.active_run_items.get(&thread_id).cloned())
+                };
+                if mode == EngineMode::Live {
+                    let run = run.ok_or_else(|| EngineError::CommandRejected("stale_run".into()))?;
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({ "op": "queue_edit", "thread": thread_id, "queuedItem": queued_id, "promote": true, "expectedRun": run }),
+                    )
+                    .await?;
+                }
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::InterruptRun { thread_id } => {
@@ -5108,12 +5203,12 @@ impl ClientEngine {
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let (item_id, bind, options, first_id, questions, follow_up) = detail
+                    let (item_id, bind, options, first_id, questions, follow_up, linked) = detail
                         .timeline
                         .iter()
                         .find_map(|item| match item {
                             TimelineItemView::QuestionCard {
-                                id, request_id: rid, bind, questions, options, follow_up, ..
+                                id, request_id: rid, bind, questions, options, follow_up, linked, ..
                             } if rid == &request_id => Some((
                                 id.clone(),
                                 bind.clone(),
@@ -5121,6 +5216,7 @@ impl ClientEngine {
                                 questions.first().and_then(|q| q.get("id")).and_then(Value::as_str),
                                 questions,
                                 *follow_up,
+                                *linked,
                             )),
                             _ => None,
                         })
@@ -5149,7 +5245,8 @@ impl ClientEngine {
                     if answers.as_ref().is_some_and(BTreeMap::is_empty) {
                         return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
-                    let follow_up = follow_up
+                    // Its machine closes one that is linked without a reply, as it does with a question that the agent waits for.
+                    let follow_up = (follow_up && !(linked && answers.is_none()))
                         .then(|| answers.as_ref().map(|answers| follow_ups::reply(questions, answers)));
                     (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers, follow_up)
                 };
@@ -5158,12 +5255,8 @@ impl ClientEngine {
                     let text = reply.ok_or_else(|| {
                         EngineError::InvalidInput("A follow-up question cannot be skipped".into())
                     })?;
-                    return Box::pin(self.dispatch(ClientAction::SendMessage {
-                        thread_id,
-                        text,
-                        attachments: vec![],
-                    }))
-                    .await;
+                    let answers = json!({ "question": item_id, "answer": answers });
+                    return Box::pin(self.dispatch(ClientAction::SendReply { thread_id, text, answers, steer: false })).await;
                 }
                 if mode == EngineMode::Live {
                     let mut payload = json!({
@@ -7711,6 +7804,7 @@ impl ClientEngine {
     }
 
     fn sign_out_live(&self) -> Result<(), EngineError> {
+        self.inner.uploaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let (previous_account, previous_device, previous_relay) = {
             let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             match &guard.state.auth_state {
@@ -8174,8 +8268,18 @@ impl ClientEngine {
                 format!("a message can carry at most {MAX_ATTACHMENTS_PER_MESSAGE} attachments"),
             ));
         }
+        let stored = |att: &PendingAttachment| {
+            if att.bytes.is_some() {
+                return None;
+            }
+            let uploaded = self.inner.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+            uploaded.get(&(thread_id.to_string(), att.id.clone())).cloned()
+        };
         // Check everything that can be checked before the first byte is uploaded.
         for att in &attachments {
+            if stored(att).is_some() {
+                continue;
+            }
             let Some(bytes) = att.bytes.as_ref() else {
                 return Err(attachment_error(
                     "missing_bytes",
@@ -8191,6 +8295,10 @@ impl ClientEngine {
         }
         let mut refs = Vec::with_capacity(attachments.len());
         for att in attachments {
+            if let Some(reference) = stored(&att) {
+                refs.push(reference);
+                continue;
+            }
             let bytes = Zeroizing::new(att.bytes.unwrap_or_default());
             let reference = self.upload_thread_blob(thread_id, &bytes).await?;
             let mut entry = json!({
@@ -13678,6 +13786,8 @@ fn apply_verified_record_body(
                 answered: status != "waiting",
                 skipped: !matches!(status, "waiting" | "completed"),
                 follow_up: data.get("delivery").and_then(Value::as_str) == Some("follow_up"),
+                linked: data["linked"] == true,
+                resolved_at: data["resolution"]["at"].as_i64(),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -13689,7 +13799,7 @@ fn apply_verified_record_body(
                 } else {
                     detail.timeline.push(view);
                 }
-                follow_ups::settle(&mut detail.timeline);
+                follow_ups::settle(&mut detail.timeline, &detail.queued_messages);
             }
         }
         "secret_request" => {
@@ -13770,12 +13880,14 @@ fn apply_verified_record_body(
                     {
                         message.text = text.clone();
                         message.attachment_count = attachment_count;
+                        message.answers = follow_ups::answers_of(&data);
                     } else {
                         detail.queued_messages.push(QueuedMessageView {
                             id: item_id.clone(),
                             text: text.clone(),
                             attachment_count,
                             queued_at_ms: ts,
+                            answers: follow_ups::answers_of(&data),
                         });
                     }
                 } else {
@@ -13790,6 +13902,7 @@ fn apply_verified_record_body(
                     files: shown_attachments(&data),
                     steer: data["delivery"] == "steer",
                     via: shown_via(&data),
+                    answers: follow_ups::answers_of(&data),
                     ts_ms: ts,
                 };
                 if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -13798,7 +13911,6 @@ fn apply_verified_record_body(
                     } else {
                         detail.timeline.push(view);
                     }
-                    follow_ups::settle(&mut detail.timeline);
                     detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                     detail.summary.preview = text.chars().take(90).collect();
                 }
@@ -13806,6 +13918,9 @@ fn apply_verified_record_body(
                     sum.updated_at_ms = sum.updated_at_ms.max(ts);
                     sum.preview = text.chars().take(90).collect();
                 }
+            }
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                follow_ups::settle(&mut detail.timeline, &detail.queued_messages);
             }
         }
         "assistant_message" => {

@@ -2,6 +2,8 @@ import type { ArtifactItem, github, RuntimeLabel, ThreadId } from "@bosun/client
 
 /** One tab of the right panel. What a tab shows is found again from these fields, so no content is kept here. */
 export type PanelTab =
+  /** What waits for the person, the plan, and the work of the thread. An item is opened and shown. */
+  | { kind: "plan"; threadId: ThreadId; itemId?: string }
   /** The project's files. A path and a line pick the file shown. */
   | { kind: "files"; threadId: ThreadId; path?: string; line?: number }
   /** What the thread changed. A path picks the file to show first. */

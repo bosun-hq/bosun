@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, CornerLeftUp, Folder, Search } from "lucide-react";
+import { composes } from "./composing.ts";
 import { isApple } from "../state/shortcuts.ts";
 import type { BosunDataSource, MachineId, ProjectFolders } from "@bosun/client-core";
 
@@ -225,7 +226,7 @@ export function FolderPicker({
     if (window.matchMedia?.("(pointer: fine)").matches) search.current?.focus();
   };
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (composes(e)) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       move(e.key === "ArrowDown" ? 1 : -1);

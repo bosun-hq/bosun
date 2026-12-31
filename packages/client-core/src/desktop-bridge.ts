@@ -69,6 +69,7 @@ import {
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
 import { attachmentReadError } from "./models/attachment-errors.ts";
+import { AttachmentUploads, type UploadOptions } from "./models/attachment-uploads.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import type { LeftCopies } from "./web-session-auth.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
@@ -112,7 +113,7 @@ import { usageCalendar, withUsageAllowed } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, parseQuestionAnswer, questionRecord, readQuestionReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
   ApprovalDecision,
@@ -140,6 +141,7 @@ import type {
   PlanReviewItem,
   QuestionAnswer,
   QuestionItem,
+  QuestionReply,
   QuotaLimitItem,
   RuntimeId,
   RuntimeLabel,
@@ -453,7 +455,7 @@ interface RustThreadDetail {
   streamingText?: string | null;
   isRunning: boolean;
   isStarting?: boolean;
-  queuedMessages: { id: string; text: string; queuedAtMs: number }[];
+  queuedMessages: { id: string; text: string; queuedAtMs: number; answers?: unknown }[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
   runUsage?: { id: string; tsMs: number; input: number; cachedInput: number; output: number; costMicros?: number | null }[];
@@ -657,7 +659,7 @@ interface BridgeAttachmentPayload {
  * (BSB0), uploads the ciphertext and puts only the reference into the signed command; without the
  * content it refuses the message, so a file can no longer be dropped while the UI says "sent".
  */
-async function bridgeAttachmentPayload(attachments?: PendingAttachment[]): Promise<BridgeAttachmentPayload[]> {
+async function bridgeAttachmentPayload(attachments?: readonly PendingAttachment[]): Promise<BridgeAttachmentPayload[]> {
   const out: BridgeAttachmentPayload[] = [];
   let total = 0;
   if ((attachments?.length ?? 0) > MAX_BRIDGE_ATTACHMENTS) throw new ProtocolError("too_many", ATTACHMENT_ERROR_TEXT.too_many!);
@@ -1842,6 +1844,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           from: "这台设备",
           ...(raw.steer ? { steer: true } : {}),
           ...(raw.via ? { via: raw.via as { artifact: string; version: number } } : {}),
+          ...readQuestionReply(raw.answers),
           ...turnOf(id),
           ...messageAttachments(raw.files),
         });
@@ -2023,10 +2026,13 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
         const qItem: QuestionItem = {
           kind: "question",
           id: requestId,
+          ...(id && id !== requestId ? { recordId: id } : {}),
           machine: summary.location.machineName,
           runtime,
           state: raw.skipped ? "skipped" : raw.answered || this.replyIsOnItsWay(threadId, raw) ? "answered" : "waiting",
           ...(raw.follow_up === true ? { followUp: true as const } : {}),
+          ...(raw.linked === true ? { linked: true as const } : {}),
+          ...(typeof raw.resolved_at === "number" ? { resolvedAt: raw.resolved_at } : {}),
           ...(raw.answered && !raw.skipped && raw.answers && typeof raw.answers === "object" ? { answer: parseQuestionAnswer(raw.answers) } : {}),
           questions: signedQuestions.length > 0 ? signedQuestions : [
             {
@@ -2268,14 +2274,18 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       return out;
     })();
 
+    const queued = (detail.queuedMessages ?? []).map(q => ({
+      id: q.id,
+      text: q.text,
+      createdAt: q.queuedAtMs,
+      ...readQuestionReply(q.answers),
+    }));
+    settleFollowUps(items, queued, this.waiting.filter(w => w.threadId === threadId));
+
     return {
       summary,
       items,
-      queued: (detail.queuedMessages ?? []).map(q => ({
-        id: q.id,
-        text: q.text,
-        createdAt: q.queuedAtMs,
-      })),
+      queued,
       // Zero says that no run has reported how full its context is.
       ...(detail.contextUsedTokens && detail.contextLimitTokens
         ? { contextUsedTokens: detail.contextUsedTokens, contextLimitTokens: detail.contextLimitTokens }
@@ -2739,15 +2749,44 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       .map(w => (closed ? { ...w, failed: true } : w));
   }
 
-  /** A message for an offline machine also answers the follow-up questions before it. */
+  /** A message for an offline machine answers its question too. Without the link it answers every follow-up question before it. */
   private replyIsOnItsWay(threadId: ThreadId, raw: Record<string, unknown>): boolean {
     const asked = Number(raw.ts_ms ?? raw.tsMs ?? 0);
-    return raw.follow_up === true && this.waiting.some(w => w.threadId === threadId && !w.failed && w.sentAt >= asked);
+    return raw.follow_up === true && this.waiting.some(w =>
+      w.threadId === threadId && !w.failed && (w.answers?.question === raw.id || (raw.linked !== true && w.sentAt >= asked)));
   }
 
   async dismissWaitingMessage(threadId: ThreadId, id: string): Promise<void> {
     this.waiting = this.waiting.filter(w => w.id !== id);
     this.emit({ type: "thread", threadId });
+  }
+
+  private readonly uploads = new AttachmentUploads<void>();
+
+  async uploadAttachment(threadId: ThreadId, attachment: PendingAttachment, { signal, onProgress }: UploadOptions = {}): Promise<void> {
+    if (!attachment.blob) return;
+    onProgress?.(0.1);
+    const stored = this.uploads.start(threadId, attachment.blob, async () => {
+      const [file] = await bridgeAttachmentPayload([attachment]);
+      await this.dispatchAction({ kind: "uploadAttachment", threadId, attachment: file });
+    });
+    try {
+      await stored;
+    } catch (err) {
+      throw localizeAttachmentError(err);
+    }
+    if (!signal?.aborted) onProgress?.(1);
+  }
+
+  /** What goes to the app with a message. A file that it has already stored goes without its content. */
+  private async filesFor(threadId: ThreadId, attachments: readonly PendingAttachment[] = []): Promise<BridgeAttachmentPayload[]> {
+    if (attachments.length > MAX_BRIDGE_ATTACHMENTS) throw new ProtocolError("too_many", ATTACHMENT_ERROR_TEXT.too_many!);
+    const stored = await Promise.all(attachments.map(async ({ blob }) => {
+      const upload = blob && this.uploads.find(threadId, blob);
+      return upload ? await upload.then(() => true, () => false) : false;
+    }));
+    const rest = await bridgeAttachmentPayload(attachments.filter((_, i) => !stored[i]));
+    return attachments.map(({ id, name, mime, bytes }, i) => (stored[i] ? { id, name, mime, bytes } : rest.shift()!));
   }
 
   private machineIsOffline(threadId: ThreadId): boolean {
@@ -2760,15 +2799,22 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     kind: "sendMessage" | "steer" | "queueMessage",
     threadId: ThreadId,
     text: string,
-    attachments: BridgeAttachmentPayload[],
+    files: readonly PendingAttachment[] = [],
+    answers?: QuestionReply,
   ): Promise<void> {
+    const attachments = await this.filesFor(threadId, files);
     const sentAt = Date.now();
-    const message = { id: `wait_${sentAt}_${this.waiting.length}`, threadId, text, files: attachments.length, sentAt };
+    const message = { id: `wait_${sentAt}_${this.waiting.length}`, threadId, text, files: attachments.length, sentAt, ...(answers ? { answers } : {}) };
     const wait = () => {
       this.waiting.push(message);
       this.emit({ type: "thread", threadId });
     };
-    const sent = this.dispatchAction({ kind, threadId, text, attachments });
+    const sent = this.dispatchAction({ kind, threadId, text, attachments, ...(answers ? { answers } : {}) }).catch(async (err: unknown) => {
+      if (!(err instanceof Error) || !err.message.includes("(missing_bytes)")) throw err;
+      // The app started again since it stored the files.
+      for (const { blob } of files) if (blob) this.uploads.forget(threadId, blob);
+      return this.dispatchAction({ kind, threadId, text, attachments: await this.filesFor(threadId, files) });
+    });
     try {
       if (!this.machineIsOffline(threadId)) {
         await sent;
@@ -2802,20 +2848,18 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     }
   }
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const files = await bridgeAttachmentPayload(attachments);
-    await this.mover.deliver(threadId, target => this.deliver("sendMessage", target, text, files));
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
+    // A thread that was moved leaves its questions behind.
+    await this.mover.deliver(threadId, target => this.deliver("sendMessage", target, text, attachments, target === threadId ? answers : undefined));
   }
 
-  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const files = await bridgeAttachmentPayload(attachments);
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
     // The run this was meant for ended with the move.
-    await this.mover.deliver(threadId, (target, moved) => this.deliver(moved ? "sendMessage" : "steer", target, text, files));
+    await this.mover.deliver(threadId, (target, moved) => this.deliver(moved ? "sendMessage" : "steer", target, text, attachments, target === threadId ? answers : undefined));
   }
 
   async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const files = await bridgeAttachmentPayload(attachments);
-    await this.mover.deliver(threadId, target => this.deliver("queueMessage", target, text, files));
+    await this.mover.deliver(threadId, target => this.deliver("queueMessage", target, text, attachments));
   }
 
   moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {
@@ -2842,6 +2886,10 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     await this.dispatchAction({ kind: "removeQueued", threadId, queuedId });
   }
 
+  async promoteQueued(threadId: ThreadId, queuedId: string): Promise<void> {
+    await this.dispatchAction({ kind: "promoteQueued", threadId, queuedId });
+  }
+
   async interrupt(threadId: ThreadId): Promise<void> {
     await this.dispatchAction({ kind: "interrupt", threadId });
   }
@@ -2866,10 +2914,12 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
   async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
     const snap = this.thread(threadId);
     const item = snap?.items.find((i): i is QuestionItem => i.kind === "question" && i.id === itemId);
-    if (item?.followUp) {
-      if (answer) await sendFollowUpReply(this, threadId, snap!.summary.running, followUpReply(item, answer));
-      return;
+    if (item?.followUp && answer) {
+      const answers = { question: questionRecord(item), questions: item.questions.map(({ id, header, prompt }) => ({ id, header, prompt })), answer };
+      return sendFollowUpReply(this, threadId, snap!.summary.running, followUpReply(item, answer), answers);
     }
+    // Only a machine that ties answers to their question can close one that nothing waits for.
+    if (item?.followUp && !item.linked) return;
     await this.dispatchAction({
       kind: "answerQuestion",
       threadId,
@@ -3068,7 +3118,8 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
   async createThread(input: CreateThreadInput): Promise<ThreadId> {
     // Reads the files first, so a file that is too large does not leave an empty thread behind.
     assertAttachmentsFit(input.attachments);
-    const files = await bridgeAttachmentPayload(input.attachments);
+    const files = input.attachments ?? [];
+    await bridgeAttachmentPayload(files);
     const title = input.title || titleFromMessage(input.text);
     const context = input.context && { goal: input.context.goal, rules: input.context.rules, decisions: input.context.decisions };
     const outcome = await this.dispatchAction({

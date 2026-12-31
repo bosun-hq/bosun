@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { canRetryRead, validateRasterBytes, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import { canRetryRead, validateRasterBytes, type BosunDataSource, type PendingAttachment, type ThreadId } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 
 /** Reads the pictures of a thread, and what its messages say about where they are. */
@@ -109,11 +109,28 @@ export function forgetPicture(key: string): void {
   URL.revokeObjectURL(entry.picture.url);
 }
 
+/** Pictures that were just sent from here. The thread shows them at once instead of reading them back. */
+const sentFromHere = new Map<string, Blob>();
+const SENT_KEPT = 24;
+
+export function keepSentPictures(files: readonly PendingAttachment[]): void {
+  for (const { id, kind, blob } of files) if (kind === "image" && blob) sentFromHere.set(id, blob);
+  for (const id of sentFromHere.keys()) {
+    if (sentFromHere.size <= SENT_KEPT) break;
+    sentFromHere.delete(id);
+  }
+}
+
+export function localPicture(id: string): Promise<Uint8Array> | undefined {
+  return sentFromHere.get(id)?.arrayBuffer().then(bytes => new Uint8Array(bytes));
+}
+
 /** Pictures belong to the account's threads, so they go when it signs out. */
 export function clearPictures(): void {
   for (const { picture } of kept.values()) URL.revokeObjectURL(picture.url);
   kept = new Map();
   reading = new Map();
+  sentFromHere.clear();
 }
 
 /** Without another reason to try, a failed read is repeated after these times, and then no more. */

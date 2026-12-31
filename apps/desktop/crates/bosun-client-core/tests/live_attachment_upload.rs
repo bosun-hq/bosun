@@ -669,12 +669,21 @@ async fn run_attachment_flow(thread_scoped: bool) {
     // 1. Send with two attachments: one spanning several 64 KiB chunks, one tiny.
     let log_bytes: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
     let png_bytes = b"\x89PNG\r\n\x1a\nnot really a picture".to_vec();
+    // The first file is stored as soon as it is added, so the message names it without its bytes.
+    let mut early = attachment("build.log", "text/plain", &log_bytes);
+    engine
+        .dispatch(ClientAction::UploadAttachment { thread_id: thread_id.clone(), attachment: early.clone() })
+        .await
+        .unwrap();
+    assert_eq!(blob_server.lock().unwrap().objects.len(), 1);
+    assert!(sends().is_empty());
+    early.bytes = None;
     engine
         .dispatch(ClientAction::SendMessage {
             thread_id: thread_id.clone(),
             text: "See the attached log".into(),
             attachments: vec![
-                attachment("build.log", "text/plain", &log_bytes),
+                early,
                 attachment("shot.png", "image/png", &png_bytes),
             ],
         })

@@ -9,9 +9,9 @@ import { useModalFocus } from "./useModalFocus.ts";
 import "../styles/phone-page.css";
 
 /** What a phone shows over the whole window, and the right panel shows beside the thread. */
-export type PhoneTab = Extract<PanelTab, { kind: "files" | "diff" | "pr" | "issue" }>;
+export type PhoneTab = Extract<PanelTab, { kind: "plan" | "files" | "diff" | "pr" | "issue" }>;
 
-const TITLE = { files: "文件", diff: "改动" };
+const TITLE = { plan: "计划", files: "文件", diff: "改动" };
 
 /** A page over the whole window of a phone. */
 export function PhonePage({ title, testId, onClose, children }: { title: string; testId: string; onClose: () => void; children: ReactNode }) {
@@ -48,7 +48,7 @@ export function PhoneTabPage({ source, tab, onClose }: { source: BosunDataSource
   const { View } = PANEL_VIEWS.find(({ kind }) => kind === tab.kind)!;
   return (
     <PhonePage title={TITLE[tab.kind]} testId={`phone-page:${tab.kind}`} onClose={onClose}>
-      <View key={tabKey(tab)} source={source} snapshot={snapshot} subtasks={[]} openTabs={[]} tab={tab} onClose={onClose} />
+      <View key={tabKey(tab)} source={source} snapshot={snapshot} subtasks={source.subtasks().filter(task => task.parentThreadId === tab.threadId)} openTabs={[]} tab={tab} onClose={onClose} />
     </PhonePage>
   );
 }

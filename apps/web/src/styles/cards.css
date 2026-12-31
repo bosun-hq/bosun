@@ -72,13 +72,8 @@
 .ask-tabs button[aria-selected="true"] { background: var(--surface); box-shadow: var(--shadow-xs, 0 1px 2px rgb(0 0 0 / 0.06)); color: var(--title); }
 .ask-answer { display: flex; align-items: center; gap: 6px; font-size: 14px; line-height: 20px; font-weight: 500; color: var(--title); overflow-wrap: anywhere; }
 .ask-answer > svg { color: var(--success-fg); }
-.ask-line { font-size: 13px; line-height: 20px; color: var(--description); }
 
 /* The question that waits, above the message box. Only its options scroll. */
-.ask-dock { flex-shrink: 0; padding: 4px 12px; background: var(--bg); }
-.ask-dock--desktop { padding: 4px 24px; background: var(--surface); }
-.ask-dock .ask { max-width: 760px; margin: 0 auto; }
-.ask-dock .ask-question { max-height: max(68px, calc(46dvh - 144px)); margin: 0 -2px; padding: 2px; overflow-y: auto; }
 
 .ask-queued { width: 100%; min-height: 40px; display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 12px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); font-size: 13px; line-height: 20px; color: var(--subtitle); }
 .ask-queued > svg { flex-shrink: 0; color: var(--warning-fg); }
@@ -131,8 +126,6 @@
   .ask-delivery { min-height: 36px; }
   .ask-question__both { grid-template-columns: minmax(0, 1fr); }
   .ask-tabs button { height: 36px; }
-  .ask-dock .ask-question { max-height: max(96px, calc(46dvh - 176px)); }
-  .ask-dock .ask__kbd { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { .ask-receipt__arrow { transition: none; } }
 .ask-task__text { max-height: 240px; overflow-y: auto; color: var(--title); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -143,3 +136,34 @@
 .ask-secret__saved { display: flex; align-items: flex-start; gap: 8px; }
 .ask-secret__saved > svg { flex-shrink: 0; margin-top: 3px; color: var(--success-fg); }
 .ask-secret__chip { align-self: flex-start; max-width: 100%; padding: 4px 8px; border-radius: 6px; background: var(--fill-weak); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
+
+.ask__panel { flex-shrink: 0; width: 28px; height: 28px; margin: -3px -6px -3px 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; color: var(--description); }
+.ask__panel:hover { background: var(--fill-weak); color: var(--title); }
+.clamped { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.clamped__box { width: 100%; min-width: 0; }
+.clamped__box[data-folded] { max-height: 220px; overflow: hidden; }
+.clamped__box[data-long] { mask-image: linear-gradient(#000 calc(100% - 40px), transparent); }
+.clamped__more { min-height: 24px; font-size: 12px; line-height: 18px; color: var(--subtitle); text-decoration: underline; text-underline-offset: 2px; }
+.clamped__more:hover { color: var(--title); }
+
+.ask-link { width: fit-content; max-width: calc(100% + 16px); min-width: 0; min-height: 32px; margin: 0 -8px; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 8px; text-align: left; font-size: 13px; line-height: 20px; color: var(--description); }
+.ask-link > svg { flex-shrink: 0; }
+button.ask-link:hover { background: var(--fill-weak); }
+button.ask-link:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.ask-link[data-highlight] { background: var(--fill); }
+.ask-link__state { flex-shrink: 0; }
+.ask-link__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--subtitle); }
+/* One that waits is a card: the question first, then what can be said to it. */
+.ask-link[data-waiting] { width: 100%; max-width: none; margin: 0; gap: 16px; padding: 12px 16px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow-default); }
+button.ask-link[data-waiting]:hover { border-color: var(--border); background: var(--surface); }
+.ask-link[data-waiting][data-highlight] { border-color: var(--primary); }
+.ask-link__what { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ask-link[data-waiting] .ask-link__title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; font-size: 14px; font-weight: 500; color: var(--title); }
+.ask-link[data-waiting] .ask-link__state { min-width: 0; display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; }
+.ask-link__dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--warning); }
+.ask-link__go { flex-shrink: 0; height: 32px; display: inline-flex; align-items: center; padding: 0 16px; border-radius: 999px; background: var(--fill); font-size: 13px; font-weight: 500; color: var(--title); }
+button.ask-link:hover .ask-link__go { background: var(--fill-strong); }
+@media (max-width: 767px) {
+  .ask-link { min-height: 44px; }
+  .ask__panel { width: 36px; height: 36px; margin: -7px -8px -7px 0; }
+}

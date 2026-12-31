@@ -3,6 +3,7 @@ import {
   groupMembers, pickerFound, pickerOptions, pickerRows, projectInitials, projectUses, toneIndex,
   type BosunDataSource, type GroupRow, type Machine, type MachineId, type PickerEntry, type PickerFound, type PickerOption, type PickerRow, type SingleRow,
 } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { isApple, isShortcut, shortcutHint } from "../state/shortcuts.ts";
 import { directoryError } from "./FolderPicker.tsx";
 import { Icon } from "./Icon.tsx";
@@ -107,7 +108,7 @@ function Palette({ source, machines, selected, onPickNone, onPick, onAdd, onClos
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.nativeEvent.isComposing) return;
+    if (composes(event)) return;
     const number = (isApple() ? event.metaKey : event.ctrlKey) && /^[1-9]$/.test(event.key) ? Number(event.key) : 0;
     const row = number ? options.find(option => option.kind === "row" && option.row.shortcut === number) : undefined;
     const handled = (run: () => void) => {

@@ -142,6 +142,8 @@ describe("浏览器", () => {
     const source = new DemoDataSource();
     source.machines().find(({ id }) => id === source.thread("thr_kv_cache")!.summary.location.machineId)!.developmentPorts = { enabled: true };
     prepare(source);
+    // Its question was seen before, so the panel stays closed.
+    window.localStorage.setItem("bosun.web.shown-questions.v1", JSON.stringify(["itm_kv_q1"]));
     render(<App initialSource={source} />);
     fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
     return source;

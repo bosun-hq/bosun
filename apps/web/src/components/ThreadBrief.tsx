@@ -13,6 +13,7 @@ import {
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { DiffView } from "./DiffView.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { StatusDot } from "./Primitives.tsx";
@@ -131,7 +132,7 @@ function ThreadBriefDialog({
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing) close();
+      if (e.key === "Escape" && !composes(e)) close();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
