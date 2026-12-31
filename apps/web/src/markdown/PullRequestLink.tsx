@@ -1,5 +1,6 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { GitMerge, GitPullRequest } from "lucide-react";
 import type { PullRequestState, WorkTaskPullRequest } from "@bosun/client-core";
 import { isPlainPress } from "../components/pr-panel/GitHubAnchor.tsx";
 import { MessageLinksContext, type PullRequestPreview } from "./context.ts";
@@ -91,11 +92,15 @@ export function PullRequestLink({ url, children }: { url: string; children?: Rea
     if (shown) hide(); else show();
   };
 
+  const about = pullRequest?.(url);
+  const state = about?.known?.state;
+  const Mark = state === "merged" ? GitMerge : GitPullRequest;
+
   return (
     <>
       <a
         ref={link}
-        className="md-link"
+        className="md-link md-link--pr"
         data-href={url}
         data-testid="pr-link"
         href={url}
@@ -107,7 +112,7 @@ export function PullRequestLink({ url, children }: { url: string; children?: Rea
           onPointerEnter: later, onPointerLeave: hide, onFocus: event => { if (event.currentTarget.matches(":focus-visible")) show(); }, onBlur: hide,
           ...(shown ? { "aria-describedby": id } : {}),
         })}
-      >{children}</a>
+      ><Mark className={`md-link__pr${state ? ` bosun-pr-row__icon--${state}` : ""}`} size={14} strokeWidth={2} aria-hidden="true" />{about?.here && children === url ? `PR ${about.number}` : children}</a>
       {shown && createPortal(
         <div ref={card} id={id} role={phone ? "dialog" : "tooltip"} aria-label={phone ? `${shown.repo} #${shown.number}` : undefined} className="pr-link-card" data-testid="pr-link-preview" style={place ?? { visibility: "hidden" }}>
           <p className="pr-link-card__repo">{`${shown.repo} #${shown.number}`}</p>

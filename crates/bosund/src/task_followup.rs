@@ -42,9 +42,21 @@ pub(crate) async fn ask(
     command: &str,
     body: &Value,
 ) -> Result<Value, Refusal> {
+    ask_for(shared, route, machine, command, body, ANSWER_TIMEOUT).await
+}
+
+/// Like `ask`, for an answer that takes the other machine a while.
+pub(crate) async fn ask_for(
+    shared: &EngineShared,
+    route: DirectRouteTarget,
+    machine: &str,
+    command: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value, Refusal> {
     let answer = crate::peer_commands::expect_answer(shared, machine, command);
     shared.send_peer_command_on(route, machine, command, body, shared.checkpoint())?;
-    match tokio::time::timeout(ANSWER_TIMEOUT, answer).await {
+    match tokio::time::timeout(timeout, answer).await {
         Ok(Ok(result)) => Ok(result),
         _ => Err("delivery_unknown"),
     }
@@ -220,7 +232,12 @@ pub(crate) async fn send_tool(
     }
     let command = format!("cmd_task_send_{}", crate::service::uuid_v4());
     let route = shared.thread_route(&caller.thread_id);
-    match ask(shared, route, &task.target_machine, &command, &body).await {
+    let answer = ask(shared, route, &task.target_machine, &command, &body).await;
+    // Without an answer the message may still arrive.
+    if answer.as_ref().map_or_else(|code| *code == "delivery_unknown", |result| result["outcome"] == "accepted") {
+        crate::task_integration::followed_up(shared, &orch, &task);
+    }
+    match answer {
         Ok(result) if result["outcome"] == "accepted" => Ok(reply(
             result["disposition"].as_str().unwrap_or("queued"),
             result["run"].as_str(),
@@ -228,6 +245,24 @@ pub(crate) async fn send_tool(
         Ok(result) => Ok(reply(result["reason"].as_str().unwrap_or("rejected"), None)),
         Err(outcome) => Ok(reply(outcome, None)),
     }
+}
+
+/// The user sends the work of a finished subtask back to it. The same `item` arrives once.
+pub(crate) async fn send_back(shared: &EngineShared, task: &SubtaskRecord, text: &str, item: String) -> Result<(), Refusal> {
+    if task.target_machine == shared.identity.device {
+        let queue = shared.current_queue_engine().ok_or("unavailable")?;
+        if crate::repeats::answer(shared, &queue, &task.child_thread, &item, None).await.is_some() {
+            return Ok(());
+        }
+        let message = FollowUp { text, refs: &[], item, from: &task.root_thread, origin: "agent", steer: None };
+        return deliver(shared, &queue, task, message).await.map(drop);
+    }
+    let body = json!({
+        "op": "task_send", "task": task.task_id, "attempt": task.attempt_id, "text": text, "refs": [], "delivery": "queue", "origin": "agent",
+    });
+    let route = shared.thread_route(&task.root_thread);
+    let answer = ask(shared, route, &task.target_machine, &format!("cmd_task_send_{item}"), &body).await?;
+    if answer["outcome"] == "accepted" { Ok(()) } else { Err("unavailable") }
 }
 
 /// Handles `task_send` for a child on this machine, from its parent's machine or from a client.

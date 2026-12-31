@@ -34,7 +34,7 @@ describe("the brief of a Thread", () => {
   it("tells that the agent changed it, shows the change and takes it back", async () => {
     render(<Bar />);
     const bar = screen.getByTestId("thread-brief");
-    expect(bar).toHaveTextContent(/浏览器推送改用 aes128gcm.*智能体.*更新/);
+    expect(bar).toHaveAccessibleName(/浏览器推送改用 aes128gcm.*智能体.*更新/);
     expect(bar.querySelector(".status-dot")).toBeInTheDocument();
     fireEvent.click(bar);
     expect(within(screen.getByTestId("thread-brief-body")).getByRole("heading", { name: "为什么" })).toBeInTheDocument();
@@ -77,7 +77,7 @@ describe("the brief of a Thread", () => {
     fireEvent.change(screen.getByTestId("thread-brief-text"), { target: { value: "## 目标\n上线" } });
     fireEvent.click(screen.getByTestId("thread-brief-save"));
     expect(await screen.findByTestId("thread-brief-body")).toHaveTextContent("上线");
-    expect(screen.getByTestId("thread-brief")).toHaveTextContent("上线");
+    expect(screen.getByTestId("thread-brief")).toHaveAccessibleName(/上线/);
     unmount();
 
     delete thread().brief;
@@ -130,7 +130,7 @@ describe("tickets for later", () => {
     const input = create.mock.calls[0]![0];
     expect(input).toMatchObject({ home: CHAT, ticket: TICKET, title: "推送支持免打扰时段", workspaceMode: "worktree", brief: { by: "user" } });
     expect(input.runtimeId).toBe(thread(CHAT).location.runtimeId);
-    expect(screen.getByTestId("thread-brief")).toHaveTextContent("晚上 11 点到早上 7 点");
+    expect(screen.getByTestId("thread-brief")).toHaveAccessibleName(/晚上 11 点到早上 7 点/);
     fireEvent.click(screen.getByTestId(`project-row:${BOSUN}`));
     fireEvent.click(screen.getByTestId("project-tab:tasks"));
     expect(screen.queryByTestId(`ticket:${TICKET}`)).not.toBeInTheDocument();

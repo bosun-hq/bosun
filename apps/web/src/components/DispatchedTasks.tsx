@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { pausedGroups, type BosunDataSource, type SubtaskItem, type ThreadId, type TimelineItem, type UsagePause, type WorkTaskTarget } from "@bosun/client-core";
+import { stageAsks, pausedGroups, type BosunDataSource, type SubtaskItem, type ThreadId, type TimelineItem, type UsagePause, type WorkTaskTarget } from "@bosun/client-core";
 import { SubtaskCard } from "./SubtaskCard.tsx";
 import { useWorkTasks } from "./TaskRow.tsx";
 import { ParentPausedCard, PausedGroupCard, PausedSubtaskCard } from "./UsageLimits.tsx";
@@ -37,6 +37,7 @@ export function DispatchedTasks({
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onOpenArtifact,
   besideId,
   onReply,
 }: {
@@ -49,6 +50,7 @@ export function DispatchedTasks({
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onOpenArtifact?: ((threadId: ThreadId, artifactId: string) => void) | undefined;
   /** The session that the right panel shows. */
   besideId?: ThreadId | null | undefined;
   onReply?: ((task: SubtaskItem) => void) | undefined;
@@ -60,7 +62,7 @@ export function DispatchedTasks({
   const groups = pausedGroups(items);
   const groupOf = (id: string) => groups.find(group => group.some(task => task.id === id));
   const tasks = subtasks.flatMap(s => (groupOf(s.id)?.[0]!.id ?? s.id) === s.id ? byId.get(s.id) ?? [] : []);
-  const finished = tasks.filter(t => t.status === "done" || t.status === "ended");
+  const finished = tasks.filter(t => !(t.subtask && stageAsks(t.subtask)) && (t.status === "done" || t.status === "ended"));
   const folded = showAll || finished.length <= FINISHED_SHOWN ? new Set() : new Set(finished.slice(FINISHED_SHOWN));
 
   if (tasks.length === 0) return null;
@@ -94,7 +96,7 @@ export function DispatchedTasks({
             {limitCard(task.id) ?? subtasks.filter(s => s.id === task.id).map(s => (
               <SubtaskCard
                 key={s.id} work={task} task={s} siblings={siblings} source={source} shownBeside={s.childThreadId !== undefined && s.childThreadId === besideId}
-                onOpen={open} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} onReply={onReply}
+                onOpen={open} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} onOpenArtifact={onOpenArtifact} onReply={onReply}
               />
             ))}
           </div>

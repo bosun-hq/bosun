@@ -1871,19 +1871,15 @@ export function ActiveBrowserShareBanner({
   const first = active[0]!;
   return (
     <div className="bosun-share-banner" data-testid="thread-browser-share-banner">
-      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-        <Globe size={14} style={{ color: "var(--warning-fg)", flexShrink: 0 }} />
-        <span className="truncate" style={{ fontSize: 12, color: "var(--subtitle)" }}>
-          正在共享浏览器（{first.scope === "operate" ? "允许操作" : "只读"}）：
-          <span className="mono">{first.allowedOrigin}</span> · {first.allowedTabId}
-          {revokeError ? ` · 停止失败：${revokeError}` : ""}
-        </span>
-      </div>
+      <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
+      <span className="truncate" title={`${first.allowedOrigin} · ${first.allowedTabId}`}>
+        <b>正在共享浏览器</b> {first.scope === "operate" ? "允许操作" : "只读"} · {first.allowedOrigin}
+        {revokeError ? ` · 停止失败：${revokeError}` : ""}
+      </span>
       {onRevoke && (
         <ActionButton
           type="button"
-          className="btn btn--danger btn--sm"
-          style={{ minHeight: 24, padding: "0 8px", fontSize: 11.5 }}
+          className="bosun-share-banner__stop"
           data-testid={`thread-browser-share-stop:${first.id}`}
           onClick={() => {
             setRevokeError(null);
@@ -1892,8 +1888,7 @@ export function ActiveBrowserShareBanner({
             });
           }}
         >
-          <XCircle size={12} />
-          <span>停止共享</span>
+          停止共享
         </ActionButton>
       )}
     </div>

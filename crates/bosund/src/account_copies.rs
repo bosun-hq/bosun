@@ -8,7 +8,7 @@
 //!
 //! Id and key of a copy follow from the machine's own key, so the same thread always has the same copy.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tracing::error;
@@ -95,13 +95,21 @@ pub(crate) fn replace_ids<'a>(value: &mut Value, other: &impl Fn(&str) -> Option
     }
 }
 
+/// What names the file `value` in the list of files to send. An artifact calls its size `bytes`.
+pub(crate) fn file_reference(value: &Value) -> Value {
+    if value.get("size").is_some() {
+        return value.clone();
+    }
+    json!({ "blob": value["blob"], "fileKey": value["fileKey"], "size": value["bytes"] })
+}
+
 /// Encrypted files a record refers to that are not in the user's own storage.
 fn blobs_of(value: &Value, found: &mut Vec<String>) {
     match value {
         Value::Array(items) => items.iter().for_each(|item| blobs_of(item, found)),
         Value::Object(fields) => {
             if fields.contains_key("blob") && fields.contains_key("fileKey") && !fields.contains_key("storageId") {
-                found.push(value.to_string());
+                found.push(file_reference(value).to_string());
             }
             fields.values().for_each(|field| blobs_of(field, found));
         }

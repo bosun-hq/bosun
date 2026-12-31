@@ -68,7 +68,7 @@ import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/timeline.css";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
-import { ThreadPullRequest } from "../components/TaskRow.tsx";
+import { ThreadPullRequest, ThreadPullRequestFixes } from "../components/TaskRow.tsx";
 import { rememberModel } from "../state/last-model.ts";
 import { ThreadServers } from "../components/ThreadServers.tsx";
 import { ThreadBriefBar } from "../components/ThreadBrief.tsx";
@@ -690,17 +690,18 @@ export function ThreadScreen({
         />
       )}
 
-      {canSend && <NeedsYouBar matters={waitingMatters} onOpen={openMatter} />}
+      {/* One line: what waits for the person first, then the ways to what belongs to the thread. */}
+      <div className="thread-strip">
+        {canSend && <NeedsYouBar matters={waitingMatters} onOpen={openMatter} />}
+        <ThreadBriefBar key={threadId} source={source} threadId={threadId} />
+        {summary.pullRequest && <ThreadPullRequest pr={summary.pullRequest} threadId={threadId} />}
+        {!detailsShown && <ThreadServers source={source} thread={summary} machine={machine} />}
+        <LinkedThreads source={source} threadId={threadId} {...(onOpenThread ? { onOpenThread } : {})} />
+      </div>
 
       {tabs}
 
-      <ThreadBriefBar key={threadId} source={source} threadId={threadId} />
-
-      {summary.pullRequest && (
-        <ThreadPullRequest pr={summary.pullRequest} threadId={threadId} {...(canSend ? { fixIn: { source, threadId } } : {})} />
-      )}
-      {!detailsShown && <ThreadServers source={source} thread={summary} machine={machine} />}
-      <LinkedThreads source={source} threadId={threadId} {...(onOpenThread ? { onOpenThread } : {})} />
+      {canSend && summary.pullRequest && <ThreadPullRequestFixes pr={summary.pullRequest} source={source} threadId={threadId} />}
 
       {!desktop && parentBreadcrumb && (
         <div className="bosun-mobile-parent-bar" data-testid="mobile-subtask-parent-bar">
@@ -932,6 +933,7 @@ export function ThreadScreen({
             subtasks={group}
             items={items}
             pause={summary.usagePause}
+            onOpenArtifact={onOpenArtifact}
             source={source}
             onOpenTarget={openTaskTarget}
             onOpenThread={openTaskThread}
@@ -1123,7 +1125,7 @@ export function ThreadScreen({
             onRemove={id => source.removeQueued(threadId, id)}
           />
           {sending.map(message => (
-            <SendingBubble key={message.id} text={message.text} files={message.files} state={sendingState(message)} />
+            <SendingBubble key={message.id} text={message.text} files={message.files} phone={!desktop} state={sendingState(message)} />
           ))}
           {startsBelow && runLine}
 

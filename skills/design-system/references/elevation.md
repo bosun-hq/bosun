@@ -8,12 +8,14 @@ All shadows are black at low opacity. Never colored, never glowing.
 
 | Role | Value | Use |
 |---|---|---|
-| default | `0 1px 3px 0 rgba(0,0,0,.04)` | Resting cards, workspace surface, selected segment, avatars, tiles |
-| card | `0 2px 8px 0 rgba(0,0,0,.02)` | Inset surfaces inside a workspace (upload area, drop zone) |
+| default | `0 1px 3px 0 rgba(0,0,0,.04)` | The moving part of a control: selected segment, switch thumb |
+| card | `0 2px 8px 0 rgba(0,0,0,.02)` | Kept for existing marketing pages. Not for product screens |
 | popover | `0 12px 24px -4px rgba(0,0,0,.06), 0 0 1px 0 rgba(0,0,0,.1)` | Menus, dropdowns, popovers, tooltips, toasts |
 | modal | `0 12px 32px -4px rgba(0,0,0,.08), 0 0 1px 0 rgba(0,0,0,.1)` | Dialogs, off-canvas drawers |
 
 Expose them as `--shadow-default`, `--shadow-card`, `--shadow-popover` and `--shadow-modal`.
+
+**A shadow means that something floats over the page.** Cards, rows, panels, tiles, inputs and everything in a conversation rest on the page and have none.
 
 One shadow role per element. Do not stack `default` and `popover`, and do not invent intermediate shadows.
 
@@ -23,8 +25,8 @@ One shadow role per element. Do not stack `default` and `popover`, and do not in
 |---|---|---|---|
 | Page | background | — | — |
 | Recessed area | background-medium or fill-weak | optional border-light | — |
-| Card, panel | surface | 1px border-light | default |
-| Inset area in a card | fill-weak | 1px border-light (or dashed border for drop zones) | none or card |
+| Card, panel | fill-weak, or surface | none on fill-weak, 1px border-light on surface | — |
+| Inset area in a card | fill-weak | none (dashed border for drop zones) | — |
 | Menu, popover, select list | surface-medium | 0.5–1px border-light | popover |
 | Tooltip, toast | surface-strong | 0.5px border-light | popover |
 | Dialog with overlay | surface | none or 0.5px inset border | modal |
@@ -35,9 +37,10 @@ A floating layer without a backdrop must be at least `surface-medium`, so it sti
 
 ## Borders vs shadows
 
-- Borders define structure; shadows hint at depth. A card needs its `border-light` even with a shadow, especially in dark mode.
-- Use only a border (no shadow) for: table rows, list items, panels inside a card, inputs, chips, alerts.
-- Use a shadow when something sits above the plane: cards on the page, floating layers, dialogs.
+- Borders and fills define structure; shadows mean floating.
+- Use a border or a fill, and no shadow, for: cards, table rows, list items, panels, inputs, chips, alerts.
+- A step of the agent (a command, an edited file) is a light row without a frame. Only what opens under it, such as a diff, gets a thin border.
+- Use a shadow only for floating layers: menus, popovers, tooltips, toasts, dialogs, drawers.
 - Hover on a clickable card changes the border to `border` or the background to `fill-weak`. It does not grow the shadow.
 
 ## Dark mode

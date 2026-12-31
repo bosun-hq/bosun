@@ -94,6 +94,7 @@ import { compactionItem, noticeItem } from "./models/notices.ts";
 import { stepListItem } from "./models/step-list.ts";
 import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
+import { aboutCommits, integrateCommand, stageAttention, readStageFields, readStageLevel, stageLevelOf, stagesCommand, stageWait } from "./models/stages.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
 import { daemonText, rejectionText, subtaskText } from "./models/daemon-text.ts";
@@ -147,6 +148,8 @@ import type {
   RuntimeLabel,
   SecretDelivery,
   SecretItem,
+  StageLevel,
+  SubtaskIntegrationDecision,
   SubtaskItem,
   SubtaskPhase,
   SubtaskState,
@@ -160,6 +163,8 @@ import type {
   ForkThreadInput,
   LimitResumeInput,
   UsageLimitChoice,
+  WebsiteChange,
+  WebsiteChoice,
   UsageModelRow,
   UsageRange,
   UsageCalendarDay,
@@ -413,6 +418,7 @@ interface RustThreadSummary {
   brief?: Record<string, unknown> & { ts: number };
   briefBefore?: Record<string, unknown> & { ts: number };
   ticketId?: string;
+  stages?: string;
   tickets?: (Record<string, unknown> & { ts: number })[];
   imported?: boolean;
   taskFields?: Record<string, { value: unknown; at: number }>;
@@ -537,6 +543,7 @@ interface RustAppState {
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
     usageLimit?: UsageLimitChoice | null;
+    website?: WebsiteChoice | null;
     machineReplacements?: unknown;
     storage?: DesktopStorageView | null;
   };
@@ -702,7 +709,7 @@ function localizeAttachmentError(err: unknown): unknown {
 }
 
 const ARTIFACT_ERROR_TEXT: Record<string, string> = {
-  not_found: "未找到该产物文件或已过期",
+  not_found: "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试",
   not_synced: "该产物的正文尚未同步到此客户端，暂无法在此预览",
   too_large: "产物超过体积安全上限，暂无法加载",
   offline: "未连接中继，恢复连接后可加载产物",
@@ -1656,6 +1663,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     const tickets = (t.tickets ?? []).flatMap(ticket => readProjectTicket(ticket, ticket.ts) ?? []);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
     const forkedFrom = parseForkedFrom(t.forkedFrom);
+    const stages = readStageLevel(t.stages);
     const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
       id: t.id,
@@ -1674,6 +1682,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       ...(briefBefore ? { briefBefore } : {}),
       ...(usagePause ? { usagePause } : {}),
       ...(pullRequest ? { pullRequest } : {}),
+      ...(stages ? { stages } : {}),
       ...(t.ticketId ? { ticketId: t.ticketId } : {}),
       ...(tickets.length > 0 ? { tickets } : {}),
       ...taskMetaOf(t.taskFields),
@@ -1776,6 +1785,8 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     const retryOffer = readRetryOffer(sub.offers);
     const question = readTaskQuestion(sub.openQuestion);
     const moves = sub.offers ? readSubtaskMoves(sub.offers, sub.threadId) : undefined;
+    const sending = stageWait(state, sub.offers?.reason);
+    const currentAction = sending ?? sub.currentAction;
     return {
       kind: "subtask",
       id: sub.id,
@@ -1791,7 +1802,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       state,
       ...(usagePause ? { usagePause } : {}),
       ...(phase ? { phase } : {}),
-      ...(sub.currentAction ? { currentAction: subtaskText(state, sub.currentAction, this.machineNameOf) } : {}),
+      ...(currentAction ? { currentAction: subtaskText(state, currentAction, this.machineNameOf) } : {}),
       ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
       ...(sub.progressTotal && sub.progressTotal > 0
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
@@ -1799,13 +1810,14 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
       ...(sub.blockingReason && state === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
       ...(question && state === "waiting_input" ? { question } : {}),
-      ...(sub.errorDetail ? { errorDetail: subtaskText(state, sub.errorDetail, this.machineNameOf) } : {}),
+      ...(sub.errorDetail && !sending ? { errorDetail: subtaskText(state, sub.errorDetail, this.machineNameOf) } : {}),
       ...(sub.resultSummary ? { resultSummary: subtaskText(state, sub.resultSummary, this.machineNameOf) } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
       ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
       ...(sub.canRetry || state === "failed" || state === "cancelled" ? { canRetry: Boolean(sub.canRetry) } : {}),
       ...(retryOffer ? { retryOffer } : {}),
       ...(moves ? { moves } : {}),
+      ...readStageFields(sub.offers),
       summary: subtaskText(state, sub.latestOutput ?? "", this.machineNameOf),
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
@@ -2214,6 +2226,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           mime,
           state: deleted ? "deleted" : "active",
           ...(raw.replies === true && !deleted ? { replies: true } : {}),
+          ...(typeof raw.website === "string" && !deleted ? { website: raw.website } : {}),
           ...(previewHtml !== undefined ? { previewHtml } : {}),
           ...(previewText !== undefined ? { previewText } : {}),
           ts,
@@ -2337,7 +2350,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
 
   attentionItems(): AttentionItem[] {
     const threadAttention = this.threadAttention();
-    const incoming = this.incomingTasks().map(incomingTaskAttention);
+    const incoming = [...this.incomingTasks().map(incomingTaskAttention), ...stageAttention(this)];
     return incoming.length ? [...incoming, ...threadAttention].sort((a, b) => b.ts - a.ts) : threadAttention;
   }
 
@@ -3018,6 +3031,20 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     });
   }
 
+  async integrateSubtask(subtaskId: string, decision: SubtaskIntegrationDecision): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", rejectionText("unknown_task"));
+    await aboutCommits(this.dispatchAction({ kind: "moveSubtask", command: integrateCommand(task, decision) }));
+  }
+
+  stageLevel(threadId: ThreadId): StageLevel | undefined {
+    return stageLevelOf(this, threadId);
+  }
+
+  async setStageLevel(threadId: ThreadId, level: StageLevel): Promise<void> {
+    await this.dispatchAction({ kind: "moveSubtask", command: stagesCommand(threadId, level) });
+  }
+
   async resumeLimit({ threadId, ...pause }: LimitResumeInput): Promise<boolean> {
     return (await this.dispatchAction({ kind: "resumeLimit", thread: threadId, ...pause })).goesOn === true;
   }
@@ -3046,6 +3073,18 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
 
   async setUsageLimitChoice(change: Partial<UsageLimitChoice>): Promise<void> {
     await this.dispatchAction({ kind: "setUsageLimitChoice", ...change });
+  }
+
+  websiteChoice(): WebsiteChoice | undefined {
+    return this.connection() === "connected" ? this.snapshot?.state.settings?.website ?? undefined : undefined;
+  }
+
+  async setWebsiteChoice(change: WebsiteChange): Promise<void> {
+    await this.dispatchAction({
+      kind: "setWebsiteChoice",
+      ...(change.auto !== undefined && { auto: change.auto }),
+      ...(change.key !== undefined && { key: change.key ?? "" }),
+    });
   }
 
   async openArtifactExternal(threadId: ThreadId, artifactId: string): Promise<void> {
@@ -3273,8 +3312,8 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     }
   }
 
-  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
-    const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId, path: file.path });
+  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange, base?: string): Promise<WorkspaceFileDiff> {
+    const outcome = await this.dispatchAction({ kind: "readWorkspace", threadId, path: file.path, ...(base && { base }) });
     return readWorkspaceDiff(outcome.workspace, file);
   }
 

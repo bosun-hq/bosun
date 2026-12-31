@@ -24,7 +24,7 @@ Generic decoration standing in for decisions: gradients instead of hierarchy, em
 | Symptom | Fix |
 |---|---|
 | Purple/indigo/pink gradients on background, header, buttons | Neutral `background` and `surface`; primary is near-black (near-white in dark) |
-| Glow, neon outlines, colored shadows | Faint black shadows from elevation.md, 1px `border-light` |
+| Glow, neon outlines, colored shadows | 1px `border-light`; a faint black shadow only on floating layers |
 | Glassmorphism cards over blobs | Opaque `surface` on plain `background` |
 | A different accent per card or nav item | Neutral; color only for action, selection, status, data |
 | Gradient text headings | `text-title`, Onest 500 |
@@ -119,7 +119,7 @@ Score each catalog group (spacing/layout, color, icons, copy, badges/counts, dat
 Work in this order. Earlier steps remove noise that makes later decisions look harder than they are.
 
 1. **Normalize spacing.** Snap every gap, padding and radius to the scale. One gap per sibling set.
-2. **Go neutral.** Remove gradients, glow, glass, colored shadows and tinted backgrounds. Page = `background`, cards = `surface`, `border-light`, default shadow.
+2. **Go neutral.** Remove gradients, glow, glass, colored shadows and tinted backgrounds. Page = `background`, cards = `surface`, `border-light`, no shadow.
 3. **Color only for meaning.** Primary for the main action and selection, status colors for statuses, data colors for series. Everything else neutral.
 4. **One line icon set.** Replace emoji and mixed icons with Lucide at 1.8 stroke. Delete icons that don't aid recognition.
 5. **Factual copy.** Titles name things; sentence case; no hype, emoji or exclamation marks; numbers with units and baselines.
@@ -136,7 +136,7 @@ Before score: spacing 2, color 2, icons 2, copy 2, badges 2, charts 2, hierarchy
 | Step | Before | After |
 |---|---|---|
 | 1 Spacing | Card padding 28/32/24px, grid gaps 20 and 14px, 40px hero padding | Card padding 16px, grid gap 12px, sections 24px apart |
-| 2 Neutral | Purple-to-pink gradient page, glassy cards, violet glow shadows | `background` page, `surface` cards, `border-light`, default shadow |
+| 2 Neutral | Purple-to-pink gradient page, glassy cards, violet glow shadows | `background` page, `surface` cards, `border-light`, no shadow |
 | 3 Color | Each KPI card a different tint (purple, teal, orange, pink) | All cards neutral; only the "Failed" status dot is `danger` |
 | 4 Icons | 💰 📞 ⏱️ 🔥 on KPI cards, 🚀 in nav, ✨ next to "AI insights" | Lucide `wallet`, `phone`, `timer` at 16px in `text-description` on KPI labels; nav icons Lucide; sparkle removed |
 | 5 Copy, title | "Welcome back, Alex! 👋 Here's what's happening" | "Overview" + range selector "Oct 1–28, 2026" |

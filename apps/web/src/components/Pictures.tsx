@@ -1,17 +1,29 @@
 import { useContext, useRef, useState } from "react";
-import { formatBytes, type AttachmentMeta } from "@bosun/client-core";
+import { formatBytes, type AttachmentMeta, type PendingAttachment } from "@bosun/client-core";
 
 import { MessageLinksContext } from "../markdown/context.ts";
-import { localPicture, usePicture, type Picture, type PictureSource, type PictureState } from "../state/pictures.ts";
+import { localPicture, sentPicture, usePicture, type Picture, type PictureSource, type PictureState } from "../state/pictures.ts";
 import { saveBlob } from "../files/save.ts";
 import { FileCard } from "./FileCard.tsx";
 import { Icon } from "./Icon.tsx";
-import { Button, Spinner } from "./kit.tsx";
+import { Button } from "./kit.tsx";
 import { Lightbox, type Shown } from "./Lightbox.tsx";
 
 const THUMB = 260;
 /** A picture that the agent drew is the answer, not a thumbnail. */
 const LARGE = 480;
+
+/** Pictures that were sent together all have this size. One alone keeps its shape. */
+export const SEVERAL = { width: 172, height: 129 };
+export const SEVERAL_ON_PHONE = { width: 146, height: 110 };
+
+const UNKNOWN = { width: 240, height: 160 };
+
+/** The box of a picture. It has it from the start, so that nothing moves when the picture is there. */
+function boxOf(size: { width: number; height: number }): { width: number; aspectRatio: string } {
+  const width = Math.max(72, size.width);
+  return { width, aspectRatio: `${width} / ${Math.max(54, size.height)}` };
+}
 
 /** The size of a picture inside a square of `max`, never above its own. */
 export function fitSize(width: number, height: number, max: number): { width: number; height: number } {
@@ -25,7 +37,7 @@ export const DRAWN = { width: LARGE, height: LARGE / 1.5 };
 /** What stands in the box of a picture until it is there, or why it is not. */
 export function PictureWait({ state, name, onRetry }: { state: Exclude<PictureState, { phase: "ready" }>; name: string; onRetry: () => void }) {
   if (state.phase === "loading") {
-    return <span className="pic-wait" role="status" aria-label={`正在读取 ${name}`}><Spinner /><span>正在读取图片…</span></span>;
+    return <span className="pic-wait" role="status" aria-label={`正在读取 ${name}`}></span>;
   }
   return (
     <span className="pic-wait" role="group" aria-label={`${name}：${state.message}`}>
@@ -48,26 +60,38 @@ function Thumb({ from, itemId, file, large, frame, onReady, onOpen }: {
   const box = useRef<HTMLDivElement>(null);
   const state = usePicture(box, `${from.threadId}\n${itemId}\n${file.id}`, file.name, () => localPicture(file.id) ?? from.source.readAttachment!(from.threadId, itemId, file.id), from.reach);
   const max = large ? LARGE : THUMB;
-  const unknown = large ? DRAWN : { width: 240, height: 160 };
-  const { width: w, height: h } = state.phase === "ready" ? state.picture : file.width && file.height ? { width: file.width, height: file.height } : unknown;
+  const unknown = large ? DRAWN : UNKNOWN;
+  // What was sent from here is there already.
+  const [here] = useState(() => sentPicture(file.id));
+  const { width: w, height: h } = state.phase === "ready" ? state.picture : file.width && file.height ? { width: file.width, height: file.height } : here?.size ?? unknown;
   const size = frame ?? fitSize(w, h, max);
-  const width = Math.max(72, size.width);
   if (state.phase === "ready") onReady(state.picture);
   return (
     <div
       ref={box}
       className="pic"
       data-large={large || undefined}
-      data-state={state.phase}
+      data-state={here && state.phase === "loading" ? "ready" : state.phase}
       data-testid={`picture:${file.id}`}
-      style={{ width, aspectRatio: `${width} / ${Math.max(54, size.height)}` }}
+      style={boxOf(size)}
     >
       {state.phase === "ready" ? (
         <button type="button" aria-label={`查看图片 ${file.name}，${formatBytes(state.picture.blob.size)}`} onClick={onOpen}>
-          <img src={state.picture.url} alt="" draggable={false} />
+          <img src={here?.url ?? state.picture.url} alt="" draggable={false} />
         </button>
-      ) : <PictureWait state={state} name={file.name} onRetry={state.again} />}
+      ) : here && state.phase === "loading" ? <img src={here.url} alt={file.name} draggable={false} /> : <PictureWait state={state} name={file.name} onRetry={state.again} />}
     </div>
+  );
+}
+
+/** A picture that is on its way, in the box that it has when it is there. */
+export function SendingPicture({ file, frame, sending }: { file: PendingAttachment; frame?: Frame | undefined; sending: boolean }) {
+  const [size, setSize] = useState(() => (file.width && file.height ? { width: file.width, height: file.height } : sentPicture(file.id)?.size));
+  const { width, height } = size ?? UNKNOWN;
+  return (
+    <span className="pic" data-state={sending ? "sending" : "ready"} style={boxOf(frame ?? fitSize(width, height, THUMB))}>
+      <img src={file.previewUrl} alt={file.name} onLoad={({ currentTarget: { naturalWidth, naturalHeight } }) => { if (!size && naturalWidth) setSize({ width: naturalWidth, height: naturalHeight }); }} />
+    </span>
   );
 }
 

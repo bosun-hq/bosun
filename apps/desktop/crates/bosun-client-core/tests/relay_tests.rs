@@ -373,7 +373,8 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                                 data: json!({
                                     "mode": "approval_required",
                                     "runtime": "claude",
-                                    "title": "Live Auto Plan Thread"
+                                    "title": "Live Auto Plan Thread",
+                                    "stages": "each"
                                 }),
                                 native: None,
                             },
@@ -451,6 +452,8 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                                     "state": "waiting_input",
                                     "title": "Verify eviction ordering",
                                     "retry": { "used": 0, "limit": 3, "mode": "auto_edit", "action": retry_action() },
+                                    "integration": { "state": "confirm", "level": "each", "head": "a".repeat(40), "target": "refs/heads/main" },
+                                    "reviews": "tsk_0",
                                 }),
                                 native: None,
                             },
@@ -607,6 +610,16 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
                 "thread_fork" => {
                     assert_eq!((&body["item"], &body["mode"], &body["workspace"]), (&json!("itm_a"), &json!("read_only"), &json!("shared")));
                     assert_eq!((&body["method"], &body["expectedRuntimeEpoch"]), (&json!("context"), &json!(0)));
+                    json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
+                }
+                "task_integrate" => {
+                    assert_eq!((&body["head"], &body["target"]), (&json!("a".repeat(40)), &json!("refs/heads/main")));
+                    assert!(body.get("reason").is_none(), "a merge has no reason, and the daemon takes no other key");
+                    json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
+                }
+                "task_stages_set" => {
+                    let fields: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+                    assert_eq!(fields, ["ckpt", "level", "op", "origin", "thread"]);
                     json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" })
                 }
                 "task_reopen" => {
@@ -930,6 +943,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         json!({ "op": "task_handoff_preview" }),
         json!({ "op": "task_cancel", "abandon": { "target": "dev_gone" } }),
         json!({ "op": "task_reopen", "chain": "chain_1" }),
+        json!({ "op": "task_integrate", "action": "merge", "head": "a".repeat(40), "target": "refs/heads/main" }),
     ]
     .map(|mut command| {
         command.as_object_mut().unwrap().extend(about.as_object().unwrap().clone());
@@ -942,6 +956,13 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         previews.push(handoff);
     }
     assert_eq!((&previews[0]["text"], &previews[1]), (&json!("what goes along"), &Value::Null));
+
+    let level = json!({ "op": "task_stages_set", "thread": thread_id.clone(), "level": "auto", "origin": "user" });
+    engine.dispatch(ClientAction::MoveSubtask(serde_json::from_value(level).unwrap())).await.unwrap();
+    let state = engine.state();
+    assert_eq!(state.threads.iter().find(|t| t.id == thread_id).unwrap().project.stages.as_deref(), Some("each"));
+    let offers = state.subtasks.iter().find(|s| s.id == "tsk_live_1").unwrap().offers.clone().unwrap();
+    assert_eq!((&offers["integration"]["state"], &offers["reviews"]), (&json!("confirm"), &json!("tsk_0")));
 
     // 3a. A usage limit pauses the thread, and the answer names that pause.
     let thread = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap();

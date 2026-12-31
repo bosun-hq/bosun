@@ -43,6 +43,7 @@ const REQUEST_LABEL: Readonly<Record<AttentionItem["kind"], string>> = {
   plan: "待确认计划",
   secret: "待填密钥",
   task_request: "待接受任务",
+  stage: "待确认阶段",
 };
 
 /** One row of the list. A session that waits for the user brings the requests it waits with. */

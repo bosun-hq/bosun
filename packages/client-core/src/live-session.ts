@@ -13,6 +13,8 @@ import {
   readUserS3StorageSetting,
   stageAccountSetting,
   USER_S3_SETTING_FIELD,
+  readWebsiteSetting,
+  WEBSITE_SETTING_FIELD,
   type AccountSettingEnvelope,
   type AccountSettingField,
   type AccountSettingValue,
@@ -213,6 +215,8 @@ import type {
   RuntimeLabel,
   SecretDelivery,
   SecretItem,
+  StageLevel,
+  SubtaskIntegrationDecision,
   SubtaskItem,
   SubtaskPhase,
   SubtaskState,
@@ -226,6 +230,8 @@ import type {
   LimitResumeInput,
   UsageFilter,
   UsageLimitChoice,
+  WebsiteChange,
+  WebsiteChoice,
   UsageCalendarDay,
   UsageSnapshot,
   WebPushRegistrationPayload,
@@ -246,6 +252,7 @@ import { stepListItem } from "./models/step-list.ts";
 import { opensTurn } from "./models/thread-fork.ts";
 import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
+import { aboutCommits, integrateCommand, stageAttention, readStageFields, readStageLevel, stageLevelOf, stagesCommand, stageWait } from "./models/stages.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
 import { daemonText, isRejectionCode, rejectionText, subtaskText, taskAttemptNumber, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
@@ -902,9 +909,10 @@ function recordBodyToTimelineItem(
       const moves = readSubtaskMoves(data, parentThreadId);
       // The machine's own words for this are written for the agent, in English.
       const unstarted = unstartedText(taskState, data.reason, nameOf);
-      const currentAction = unstarted ?? firstText(data.now, data.currentAction)
+      const sending = stageWait(taskState, data.reason);
+      const currentAction = unstarted ?? sending ?? firstText(data.now, data.currentAction)
         ?? (data.state === "pending_policy" ? "Waiting for target approval" : undefined);
-      const errorDetail = unstarted ?? firstText(data.error, data.errorDetail, data.reason);
+      const errorDetail = unstarted ?? firstText(data.error, data.errorDetail, sending ? undefined : data.reason);
       const resultSummary = unstarted ?? firstText(objectOf(data.result).summary, data.result, data.resultSummary);
       const pendingPrompt = firstText(objectOf(data.pending).question);
       const question = taskState === "waiting_input" ? readTaskQuestion(Array.isArray(data.openQuestions) ? data.openQuestions[0] : undefined) : undefined;
@@ -946,6 +954,7 @@ function recordBodyToTimelineItem(
         ...(taskState === "failed" || taskState === "not_started" || taskState === "cancelled" ? { canRetry: retry !== undefined } : {}),
         ...(retry ? { retryOffer: retry } : {}),
         ...(moves ? { moves } : {}),
+        ...readStageFields(data),
         summary: subtaskText(taskState, firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
@@ -1035,6 +1044,7 @@ function recordBodyToTimelineItem(
         mime,
         state: "active",
         ...(d.replies ? { replies: true } : {}),
+        ...(d.website ? { website: d.website } : {}),
         ts: d.updatedAt,
       };
     }
@@ -1630,7 +1640,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   }
 
   attentionItems(): AttentionItem[] {
-    const out: AttentionItem[] = this.incomingTasks().map(incomingTaskAttention);
+    const out: AttentionItem[] = [...this.incomingTasks().map(incomingTaskAttention), ...stageAttention(this)];
     for (const snap of this.threadsMap.values()) {
       // Nobody waits for an answer in a thread that is moving or was moved.
       if (snap.summary.location.machineRemoved || isThreadHandedOver(snap.summary)) continue;
@@ -4315,6 +4325,9 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       snap.summary.title = d.title;
     }
     Object.assign(snap.summary, readThreadIdentity(threadId, d));
+    const stages = readStageLevel(d.stages);
+    if (stages) snap.summary.stages = stages;
+    else delete snap.summary.stages;
     const forkedFrom = readForkedFrom(body, threadId, writerId);
     if (forkedFrom) snap.summary.forkedFrom = forkedFrom;
     let nextRuntimeId = prevRuntimeId;
@@ -5331,6 +5344,21 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     }, task.parentThreadId);
   }
 
+  async integrateSubtask(subtaskId: string, decision: SubtaskIntegrationDecision): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", rejectionText("unknown_task"));
+    const command = integrateCommand(task, decision);
+    await aboutCommits(this.signDispatchAndAwaitAck(this.writerOf(command.thread), { ...command }, command.thread));
+  }
+
+  stageLevel(threadId: ThreadId): StageLevel | undefined {
+    return stageLevelOf(this, threadId);
+  }
+
+  async setStageLevel(threadId: ThreadId, level: StageLevel): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { ...stagesCommand(threadId, level) }, threadId);
+  }
+
   async resumeLimit({ machineId, threadId, ...pause }: LimitResumeInput): Promise<boolean> {
     const { result } = await this.signDispatchAndAwaitAck(machineId, { op: "limit_resume", thread: threadId, ...pause, origin: "user" }, threadId);
     return result.disposition === "dispatched" || result.run !== undefined;
@@ -5924,8 +5952,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     }
   }
 
-  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
-    return readWorkspaceDiff(await this.readWorkspace(threadId, { op: "git.diff", path: file.path, base: "HEAD" }), file);
+  async workspaceDiff(threadId: ThreadId, file: WorkspaceChange, base = "HEAD"): Promise<WorkspaceFileDiff> {
+    return readWorkspaceDiff(await this.readWorkspace(threadId, { op: "git.diff", path: file.path, base }), file);
   }
 
   private readWorkspace(threadId: ThreadId, body: { op: string; [k: string]: unknown }): Promise<Record<string, unknown>> {
@@ -6076,7 +6104,23 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     this.emit({ type: "devices" });
   }
 
-  private async publishChoice(field: AccountSettingField, value: string): Promise<void> {
+  websiteChoice(): WebsiteChoice | undefined {
+    const settings = this.state === "connected" ? this.accountSettingsSub?.snapshot() : undefined;
+    if (!settings) return undefined;
+    const { auto, key } = readWebsiteSetting(settings);
+    return { auto, ownKey: key !== undefined };
+  }
+
+  async setWebsiteChoice(change: WebsiteChange): Promise<void> {
+    const settings = this.accountSettingsSub?.snapshot();
+    if (!settings) throw new ProtocolError("offline", "未连接账号服务");
+    const now = readWebsiteSetting(settings);
+    const key = change.key === undefined ? now.key : change.key ?? undefined;
+    await this.publishChoice(WEBSITE_SETTING_FIELD, { v: 1, auto: change.auto ?? now.auto, ...(key && { key }) });
+    this.emit({ type: "devices" });
+  }
+
+  private async publishChoice(field: AccountSettingField, value: AccountSettingValue): Promise<void> {
     const settings = this.accountSettingsSub?.snapshot();
     if (!this.hlcClock || !settings) throw new ProtocolError("offline", "未连接账号服务");
     const previous = settings.get(field);
@@ -6239,8 +6283,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     const inFlight = this.artifactPreviewLoads.get(artKey);
     if (inFlight) return inFlight;
 
-    const loadTask = (async () => {
-      let plaintext: Uint8Array;
+    const fromStorage = async (): Promise<Uint8Array> => {
       if (data.storageId) {
         const s3Client = this.userS3Client(data.storageId);
         if (!s3Client) {
@@ -6250,7 +6293,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
           );
         }
         try {
-          plaintext = await s3Client.downloadBlob({
+          return await s3Client.downloadBlob({
             size: data.bytes,
             blob: data.blob,
             fileKey: data.fileKey,
@@ -6280,7 +6323,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         }
       } else {
         try {
-          plaintext = await this.blobs.download(threadId, {
+          return await this.blobs.download(threadId, {
             size: data.bytes,
             blob: data.blob,
             fileKey: data.fileKey,
@@ -6291,7 +6334,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
             throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
           }
           if (err instanceof BlobNotFoundError) {
-            throw new ProtocolError("not_found", "未找到该产物文件或已过期");
+            throw new ProtocolError("not_found", "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试");
           }
           if (err instanceof BlobQuotaError) {
             throw new ProtocolError("unavailable", "产物存储配额受限，暂无法加载");
@@ -6301,6 +6344,18 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
           }
           throw new ProtocolError("unavailable", err instanceof Error ? err.message : "产物下载失败");
         }
+      }
+    };
+    const loadTask = (async () => {
+      let plaintext: Uint8Array;
+      try {
+        plaintext = await fromStorage();
+      } catch (missing) {
+        // The machine that made it may still have it.
+        const machine = this.machinesMap.get(this.writerOf(threadId));
+        if (!this.online || !machine?.online || !machine.supportsAttachmentRead) throw missing;
+        plaintext = await this.readProjectFile(threadId, "fs.readAttachment", `${artifactId}/${artifactId}`)
+          .then(file => file.bytes, () => { throw missing; });
       }
 
       if (plaintext.byteLength !== data.bytes || b64u(sha256(plaintext)) !== data.sha256) {

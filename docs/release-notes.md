@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An agent can split work into stages. A subtask commits in its own worktree, another agent reviews exactly those commits, and the card shows the files, the lines and the verdict. After you press 合并, Bosun merges them into the branch of the conversation, one at a time, and the next stage starts from the merged code. 退回 sends them back with your reason. Conflicts change no file and are named. Each conversation can ask before every stage, before each merge (the default), or never. Stages also run on another machine. This needs Bosun of this version and Git 2.38 or later on the machines involved, and a conversation with its own worktree.
 - One API accepts 10,000 WebSocket connections and 30,000 messages per second by default, instead of 128 and 1000. `BOSUN_API_MAX_CONNECTIONS` and the new `BOSUN_API_MESSAGES_PER_SECOND` change that.
 - A file that Codex or Claude writes is shown while it is written, with its name and the lines so far. It used to say 继续思考中 until the whole file was written. Behind a gateway of your own Claude may send the text in one go, and then only the name shows early. Antigravity reports a file only once its text is complete.
 - The four conversations used last on a machine keep Codex or Claude running for 30 minutes after a turn instead of 5, so their next message does not wait for a start. What a turn asks other machines for is asked while the agent starts.

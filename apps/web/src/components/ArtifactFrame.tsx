@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { openSitePage, type ArtifactItem, type ArtifactReply, type ArtifactReplyReceipt, type ArtifactSite } from "@bosun/client-core";
+import type { AnnotationEvent, PageAnchor } from "../artifact/annotation.ts";
 import { ArtifactBridge, type ReplyStatus } from "../artifact/bridge.ts";
 import { ARTIFACT_SANDBOX, artifactThemeCss, buildArtifactPage } from "../artifact/page.ts";
 import { mobileShell } from "../mobile/shell.ts";
@@ -25,6 +26,24 @@ interface ArtifactFrameProps extends ArtifactFrameEvents {
   /** The other pages of a site. */
   site?: ArtifactSite | undefined;
   reply?: ((reply: ArtifactReply) => Promise<ArtifactReplyReceipt>) | undefined;
+  annotations?: FrameAnnotations | undefined;
+}
+
+/** 批注 over the page: what it listens for, and the places it follows. */
+export interface FrameAnnotations {
+  on: boolean;
+  /** Escape in the page is for the app. */
+  escape: boolean;
+  /** What moves in the page stands still. */
+  still?: boolean | undefined;
+  /** A new value gives up the drag that goes on: Escape was pressed outside the page. */
+  cancelled?: number | undefined;
+  anchors: readonly PageAnchor[];
+  /** Brings a place into view, once for each new object. */
+  reveal?: { id: string } | undefined;
+  onEvent(event: AnnotationEvent): void;
+  /** The page of a site that shows, once for each new frame. */
+  onPage(path: string): void;
 }
 
 /** A page that starts over more often than this is caught in a loop. */
@@ -48,6 +67,9 @@ export function ArtifactFrame(props: ArtifactFrameProps) {
     setPage({ ...next, ...(at && { at: `#${at}` }) });
     setRun(n => n + 1);
   };
+  const path = site ? page?.path ?? site.entry : "";
+  const { annotations } = props;
+  useLayoutEffect(() => annotations?.onPage(path), [path, run]);
   if (stopped) return null;
   const startOver = () => {
     const now = Date.now();
@@ -59,7 +81,7 @@ export function ArtifactFrame(props: ArtifactFrameProps) {
   return <RunningPage key={run} {...props} {...page} onStartOver={startOver} onOpenPage={address => void openPage(address)} />;
 }
 
-function RunningPage({ item, html, at, theme, reply, onStartOver, onOpenPage, ...events }: ArtifactFrameProps & {
+function RunningPage({ item, html, at, theme, reply, annotations, onStartOver, onOpenPage, ...events }: ArtifactFrameProps & {
   at?: string; onStartOver: () => void; onOpenPage: (address: string) => void;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -70,8 +92,8 @@ function RunningPage({ item, html, at, theme, reply, onStartOver, onOpenPage, ..
     const kept = keptNow(item.id);
     return kept && write(kept);
   });
-  const latest = useRef({ item, reply, theme, events, page, onStartOver, onOpenPage });
-  latest.current = { item, reply, theme, events, page, onStartOver, onOpenPage };
+  const latest = useRef({ item, reply, theme, events, page, annotations, onStartOver, onOpenPage });
+  latest.current = { item, reply, theme, events, page, annotations, onStartOver, onOpenPage };
   const served = servesFrame();
 
   useEffect(() => {
@@ -88,6 +110,14 @@ function RunningPage({ item, html, at, theme, reply, onStartOver, onOpenPage, ..
   };
   const sendTheme = () => post({ type: "bosun.theme", css: artifactThemeCss(latest.current.theme), colorScheme: latest.current.theme });
 
+  const sendMode = () => {
+    const { on = false, escape = false, still = false } = latest.current.annotations ?? {};
+    post({ type: "bosun.annotate", on, escape });
+    post({ type: "bosun.still", on: still });
+  };
+  // Only places go to the page. What the person wrote about them does not.
+  const sendAnchors = () => post({ type: "bosun.anchors", anchors: latest.current.annotations?.anchors ?? [] });
+
   useLayoutEffect(() => {
     if (page === undefined) return;
     const bridge = new ArtifactBridge({
@@ -99,7 +129,13 @@ function RunningPage({ item, html, at, theme, reply, onStartOver, onOpenPage, ..
       onKept: values => keep(item.id, values, text => latest.current.events.onNotice(text)),
       onStorageFull: () => latest.current.events.onNotice("产物本地存储已达 5 MiB 上限"),
       onReply: status => latest.current.events.onReply(status),
-      onReady: sendTheme,
+      onReady: () => {
+        sendTheme();
+        if (!latest.current.annotations) return;
+        sendMode();
+        sendAnchors();
+      },
+      onAnnotation: event => latest.current.annotations?.onEvent(event),
       onBlocked: what => latest.current.events.onBlocked(what),
       onOpenPage: address => latest.current.onOpenPage(address),
       // Only a press opens a site, not the page on its own. A press in the frame counts for the app too.
@@ -132,6 +168,12 @@ function RunningPage({ item, html, at, theme, reply, onStartOver, onOpenPage, ..
 
   // The app puts its new colours on the document in an effect of its own, after this one.
   useEffect(() => queueMicrotask(sendTheme), [theme]);
+
+  const { on, escape, still, cancelled, anchors, reveal } = annotations ?? {};
+  useEffect(() => { if (on !== undefined) sendMode(); }, [on, escape, still]);
+  useEffect(() => { if (cancelled) post({ type: "bosun.annotation.cancel" }); }, [cancelled]);
+  useEffect(() => { if (anchors) sendAnchors(); }, [anchors]);
+  useEffect(() => { if (reveal) post({ type: "bosun.reveal", id: reveal.id }); }, [reveal]);
 
   if (page === undefined) return null;
   return (

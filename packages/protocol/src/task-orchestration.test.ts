@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ed25519PublicKey } from "@bosun/crypto";
 import {
   buildRecord, commandDigest, encodeTaskJson, parseAnyRetryAction, parseRetryAction, retryActionDigest, genesisHash, makeTaskOutputData, openRecord, parseRecordBody,
-  parseTaskAckOrchestration, parseTaskClientCommand, parseTaskReturnSchema, parseTaskSpawnOrchestration,
+  parseTaskAckOrchestration, parseTaskClientCommand, parseTaskStagesCommand, parseTaskReturnSchema, parseTaskSpawnOrchestration,
   ProtocolError, resultReason, TASK_OUTPUT_ENVELOPE_BYTES, TASK_OUTPUT_VALUE_BYTES, TASK_RESULT_INLINE_BYTES,
   type RecordBody, type RetryAction, type RetryActionV2, type TaskJson,
 } from "./index.ts";
@@ -76,6 +76,25 @@ describe("§8 task orchestration wire fields", () => {
       { ...reopen, chain: "" }, { ...reopen, target: "dev_new" },
     ]) expect(rejection(() => parseTaskClientCommand(invalid))).toBe("invalid");
     expect(resultReason("breaker_not_open")).toBe("breaker_not_open");
+  });
+
+  test("a decision about stages is closed, and names the commit and the branch it is about", () => {
+    const about = { ...pair, op: "task_integrate", thread: "thr_1", origin: "user" } as const;
+    const seen = { head: "a".repeat(40), target: "refs/heads/bosun/thr_1" };
+    const start = { ...about, action: "start" } as const;
+    const merge = { ...about, action: "merge", ...seen } as const;
+    const back = { ...about, action: "return", ...seen, reason: "missing tests" } as const;
+    for (const command of [start, merge, back]) expect(parseTaskClientCommand(command)).toEqual(command);
+    for (const invalid of [
+      { ...about }, { ...about, action: "undo" }, { ...start, ...seen }, { ...merge, head: "main" }, { ...merge, target: "" }, { ...merge, target: "x".repeat(1025) },
+      { ...merge, reason: "no" }, { ...back, reason: " " }, { ...back, reason: "\0" }, { ...back, reason: "长".repeat(6000) },
+      { ...merge, origin: "agent" }, { ...merge, attempt: "tsk_2.a1" }, { ...about, action: "merge", head: seen.head },
+    ]) expect(rejection(() => parseTaskClientCommand(invalid))).toBe("invalid");
+    const level = { op: "task_stages_set", thread: "thr_1", level: "auto", origin: "user" } as const;
+    expect(parseTaskStagesCommand(level)).toEqual(level);
+    for (const invalid of [{ ...level, level: "never" }, { ...level, origin: "agent" }, { ...level, mode: "full_access" }, { ...level, thread: "" }]) {
+      expect(rejection(() => parseTaskStagesCommand(invalid))).toBe("invalid");
+    }
   });
 
   test("record readers keep legacy summaries and understand encrypted task projections", () => {

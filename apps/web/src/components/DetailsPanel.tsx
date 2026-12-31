@@ -30,6 +30,7 @@ import { ActionButton, ErrorLine } from "./kit.tsx";
 import { OpenInEditor } from "./OpenInEditor.tsx";
 import { dependencyOf, mapPlaceOf, subtaskStateLabel, type MapPlace } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { StageLevelPicker, stageLook } from "./SubtaskStages.tsx";
 import { ThreadServers } from "./ThreadServers.tsx";
 import { WorkspaceSection } from "./WorkspaceChip.tsx";
 
@@ -40,7 +41,7 @@ const PULL_REQUEST_COLOR: Partial<Record<PullRequestState, string>> = {
 };
 
 /** The card, its distance to the edge and the gap to the thread. */
-export const DETAILS_RESERVE = 340 + 12 + 12;
+export const DETAILS_RESERVE = 340;
 const MIN_THREAD_COLUMN = 480;
 /** Whether the thread keeps enough room next to the card. Otherwise the card lies over it. */
 export const detailsFitBeside = (width: number) => width - DETAILS_RESERVE >= MIN_THREAD_COLUMN;
@@ -121,32 +122,22 @@ function Spend({ usage, runtime }: { usage: { last: UsageTotal; total: UsageTota
   );
 }
 
-const TaskState = ({ state }: { state: SubtaskState }) => (
-  <span className={`badge badge--${SUBTASK_TONE[state] ?? "neutral"}`}>{subtaskStateLabel(state)}</span>
-);
+const TaskState = ({ task }: { task: SubtaskItem }) => {
+  const stage = stageLook(task);
+  return <span className="bosun-details__state" data-tone={stage?.tone ?? SUBTASK_TONE[task.state]}>{stage?.label ?? subtaskStateLabel(task.state)}</span>;
+};
 
-/** Which subtasks wait for which others. */
-function Dependencies({ tasks }: { tasks: readonly SubtaskItem[] }) {
-  if (!tasks.some(task => task.dependsOn?.length)) return null;
-  return (
-    <Section title="任务依赖" testId="task-dependency-graph">
-      {tasks.map(task => (
-        <div key={task.id} className="bosun-details__dependency">
-          <div><b>{task.title}</b><TaskState state={task.state} /></div>
-          {task.dependsOn?.map(name => {
-            const before = dependencyOf(name, task, tasks);
-            return (
-              <div key={name} data-testid={`task-edge:${task.id}:${name}`}>
-                <span>↳ {before?.title ?? name}</span>
-                {before ? <TaskState state={before.state} /> : <span className="badge badge--muted">状态未知</span>}
-              </div>
-            );
-          })}
-        </div>
-      ))}
-    </Section>
-  );
+/** What a subtask waits for, under its title. */
+function After({ task, tasks }: { task: SubtaskItem; tasks: readonly SubtaskItem[] }) {
+  return task.dependsOn?.map(name => {
+    const before = dependencyOf(name, task, tasks);
+    return <small key={name} data-testid={`task-edge:${task.id}:${name}`}>接在「{before?.title ?? name}」之后{!before && "，状态未知"}</small>;
+  });
 }
+
+const Fact = ({ label, children }: { label: string; children: React.ReactNode }) => (
+  <div className="bosun-details__fact"><span>{label}</span><div>{children}</div></div>
+);
 
 function machineState(machine: Machine | null): string {
   if (!machine) return "离线";
@@ -203,30 +194,28 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
     <>
       {!beside && <div className="bosun-details-scrim" onClick={onClose} />}
       <aside className={`bosun-details${beside ? "" : " bosun-details--overlay"}`} aria-label="线程详情" data-testid="details-popover">
-        <div className="bosun-details__head">
-          <button type="button" className="bosun-details__machine" title="打开机器设置" onClick={() => onOpenMachineSettings(location.machineId)}>
-            <span><Icon name="monitor" color="var(--description)" /><i data-online={machine?.online || undefined} /></span>
-            <span className="bosun-details__text">
-              <strong style={{ fontWeight: 500 }}>{location.machineName}</strong>
-              <small>{machineState(machine)}</small>
-            </span>
-          </button>
-          {editors?.canReveal(place) && (
-            <ActionButton
-              className="bosun-chrome-icon-btn" data-testid="reveal-folder" aria-label={revealLabel()} title={revealLabel()}
-              onClick={async () => {
-                setRevealError(undefined);
-                await editors.reveal(place!).catch((err: Error) => setRevealError(err.message));
-              }}
-            >
-              <Icon name="folder" size={15} />
-            </ActionButton>
-          )}
-        </div>
-        {revealError && <div className="bosun-details__facts"><ErrorLine>{revealError}</ErrorLine></div>}
         <div className="bosun-details__facts">
-          <div><RuntimeLogo runtime={location.runtime} size={14} /><span>{location.runtime} · {modelText(location.model)}</span></div>
-          {location.branch && !workspaceKind(summary) && <div><Icon name="branch" size={14} /><span>{location.branch}</span></div>}
+          <Fact label="机器">
+            <button type="button" className="bosun-details__machine" title={`${machineState(machine)}，打开机器设置`} onClick={() => onOpenMachineSettings(location.machineId)}>
+              <i data-online={machine?.online || undefined} />
+              <span className="truncate">{location.machineName}</span>
+              {!machine?.online && <small>{machineState(machine)}</small>}
+            </button>
+            {editors?.canReveal(place) && (
+              <ActionButton
+                className="bosun-chrome-icon-btn" data-testid="reveal-folder" aria-label={revealLabel()} title={revealLabel()}
+                onClick={async () => {
+                  setRevealError(undefined);
+                  await editors.reveal(place!).catch((err: Error) => setRevealError(err.message));
+                }}
+              >
+                <Icon name="folder" size={15} />
+              </ActionButton>
+            )}
+          </Fact>
+          {revealError && <ErrorLine>{revealError}</ErrorLine>}
+          <Fact label="运行时"><RuntimeLogo runtime={location.runtime} size={14} /><span className="truncate" title={`${location.runtime} · ${modelText(location.model)}`}>{location.runtime} · {modelText(location.model)}</span></Fact>
+          {location.branch && !workspaceKind(summary) && <Fact label="分支"><code className="truncate" title={location.branch}>{location.branch}</code></Fact>}
           <WorkspaceSection key={summary.id} source={source} thread={summary} onOpenThread={onOpenThread} />
         </div>
         {editors && <OpenInEditor key={`editor:${summary.id}`} editors={editors} place={place} />}
@@ -275,8 +264,6 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
           </Section>
         )}
 
-        <Dependencies tasks={subtasks} />
-
         {artifacts.length > 0 && (
           <Section title="产物">
             {artifacts.map(artifact => (
@@ -294,6 +281,12 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
 
         <ThreadServers source={source} thread={summary} machine={machine} inDetails />
 
+        {source.stageLevel?.(summary.id) && (
+          <Section title="分阶段的子任务">
+            <StageLevelPicker key={summary.id} source={source} threadId={summary.id} />
+          </Section>
+        )}
+
         <Section
           title={running ? `会话关系 · ${running} 个运行中` : "会话关系"} testId="thread-relationships"
           action={mapPlace && <button type="button" data-testid="open-orchestration-map" onClick={() => onOpenMap!(mapPlace)}>在编排图中查看</button>}
@@ -304,10 +297,10 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
               <RuntimeLogo runtime={task.runtime} size={14} />
               <span className="bosun-details__text">
                 <span>{task.title}</span>
-                <small>{task.machine} · {task.runtime}</small>
+                {task.machineId !== location.machineId && <small>{task.machine}</small>}
+                <After task={task} tasks={subtasks} />
               </span>
-              <TaskState state={task.state} />
-              <Icon name="chevron-right" color="var(--subtitle)" />
+              <TaskState task={task} />
             </button>
           ))}
           {earlier.length > 0 && (

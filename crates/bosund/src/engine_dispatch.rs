@@ -69,7 +69,7 @@ use crate::thread_ops::{
     profile_for_runtime, runtime_offers_mode,
     ParsedArtifactDelete, ParsedArtifactReply, ParsedInterrupt, ParsedLimitResume,
     ParsedQueueEdit, ParsedSend, ParsedSessionRestart, ParsedTaskAbandon, ParsedTaskAck,
-    ParsedTaskCancel, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
+    ParsedTaskCancel, ParsedTaskIntegrate, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
     ParsedTaskRetry, ParsedThreadCreate, ParsedThreadDelete, ParsedThreadFork, PROJECT_CHAT_ROLE,
     ParsedThreadForkSeedSettle, ParsedThreadRuntimeSwitch, QueueEditAction,
     RuntimeSwitchRecordInput, SendDelivery, ThreadGenesisInput, WorkspaceSelection,
@@ -120,6 +120,9 @@ pub(crate) async fn dispatch_command(
             | "project_links"
             | "project_link"
             | "project_recall"
+            | "task_commits"
+            | "task_base"
+            | "task_merged"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
@@ -252,6 +255,12 @@ pub(crate) async fn dispatch_command(
             Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
             Err(code) => session.send_rejected(shared, sender, cmd_id, code),
         },
+        "task_commits" | "task_base" | "task_merged" => {
+            match crate::task_integration::answer_machine(shared, sender, body).await {
+                Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+                Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+            }
+        }
         "capture_ref" => handle_capture_ref(session, shared, sender, cmd_id, body),
 
         // --- Permissions & MCP Ops ---
@@ -334,6 +343,8 @@ pub(crate) async fn dispatch_command(
         }
         "task_cancel" => handle_task_cancel(session, shared, sender, cmd_id, body).await,
         "task_reopen" => handle_task_reopen(session, shared, sender, cmd_id, body),
+        "task_integrate" => handle_task_integrate(session, shared, sender, cmd_id, body).await,
+        "task_stages_set" => handle_task_stages_set(session, shared, sender, cmd_id, body),
         "task_retry" => handle_task_retry(session, shared, sender, cmd_id, body).await,
         "task_handoff_preview" => {
             handle_task_handoff_preview(session, shared, sender, cmd_id, body).await
@@ -371,7 +382,7 @@ pub(crate) fn send_op_rejection(
                 return;
             }
         }
-        "task_cancel" | "task_reopen" | "task_retry" | "task_reassign" | "task_abandon" => {
+        "task_cancel" | "task_reopen" | "task_integrate" | "task_retry" | "task_reassign" | "task_abandon" => {
             if let Ok(val) = build_task_command_rejected_reply(
                 cmd_id,
                 reason,
@@ -1561,13 +1572,13 @@ async fn handle_interrupt(
 
 /// Emits an updated canonical `itm_thread` (`kind: "thread"`, `status: "completed"`) header
 /// record reflecting the current `ThreadRuntimeState` so connected clients immediately update
-/// `location.permissionMode`, `location.mode`, `location.model`, and `writerSettings`.
-pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
+/// `location.permissionMode`, `location.mode`, `location.model`, and `writerSettings`. Returns whether it is stored.
+pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) -> bool {
     let now = Utc::now().timestamp_millis();
     let header_opt = {
         let mut threads = shared.threads.lock().unwrap();
         let Some(st) = threads.get_mut(thread_id) else {
-            return;
+            return false;
         };
         let mut data = match st.last_header.as_ref().and_then(|h| h.data.as_object()) {
             Some(existing) => existing.clone(),
@@ -1644,9 +1655,7 @@ pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) 
         Some(header)
     };
 
-    if let Some(header) = header_opt {
-        let _ = shared.emit_thread_record(thread_id, &header);
-    }
+    header_opt.is_some_and(|header| shared.emit_thread_record(thread_id, &header).is_ok())
 }
 
 async fn handle_thread_settings(
@@ -3814,6 +3823,7 @@ fn launch_admitted_incoming_task(
     }
 
     if let Some(path) = worktree {
+        crate::task_integration::base_used(shared, &entry.project, entry.base.as_deref());
         crate::task_queue::use_worktree(shared, &entry.child_key.thread, path);
     }
 
@@ -5261,6 +5271,68 @@ fn handle_task_reopen(
         }
         Err(reason) => send_reopen_rejected(session, reason),
     }
+}
+
+/// The user merges a subtask's commits, sends them back or lets a held stage start.
+async fn handle_task_integrate(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    sender: &DeviceInfo,
+    cmd_id: &str,
+    body: &Value,
+) {
+    let decided = match (ParsedTaskIntegrate::parse(body), repeats::message_item(shared, &sender.device, cmd_id)) {
+        (Ok(command), Ok(item)) => {
+            let thread = command.thread.clone();
+            crate::task_integration::decide(shared, command, &sender.device, item).await.map(|()| thread)
+        }
+        _ => Err("invalid"),
+    };
+    let (now_ms, ckpt) = (Utc::now().timestamp_millis(), current_list_ckpt(session));
+    let reply = match decided {
+        Ok(thread) => build_task_command_accepted_reply(cmd_id, &thread, now_ms, ckpt.as_ref()),
+        Err(reason) => build_task_command_rejected_reply(cmd_id, reason, false, now_ms, ckpt.as_ref()),
+    };
+    if let Ok(reply) = reply {
+        session.send_command_result_value(shared, sender, cmd_id, &reply);
+    }
+}
+
+/// The user decides how often the stages of a thread's tasks ask.
+fn handle_task_stages_set(
+    session: &mut EngineSession,
+    shared: &EngineShared,
+    sender: &DeviceInfo,
+    cmd_id: &str,
+    body: &Value,
+) {
+    let is_closed = body.as_object().is_some_and(|map| {
+        map.keys().all(|key| matches!(key.as_str(), "op" | "thread" | "level" | "origin" | "ckpt"))
+    });
+    let level = body["level"].as_str().and_then(crate::task_integration::Level::parse);
+    let (Some(level), Some(thread), true, true) = (level, body["thread"].as_str(), is_closed, body["origin"] == "user") else {
+        return session.send_rejected(shared, sender, cmd_id, "invalid");
+    };
+    let put = |level: Value| {
+        let mut threads = shared.threads.lock().unwrap();
+        let data = threads.get_mut(thread).and_then(|st| st.last_header.as_mut())?.data.as_object_mut()?;
+        Some(if level.is_null() { data.remove("stages") } else { data.insert("stages".into(), level) }.unwrap_or_default())
+    };
+    let Some(before) = put(json!(level.as_str())) else {
+        return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    };
+    if !emit_thread_header_update(shared, thread) {
+        // Another level would come back with the next start.
+        put(before);
+        return session.send_rejected(shared, sender, cmd_id, "unavailable");
+    }
+    if let Some(orch) = shared.current_orchestrator() {
+        // Held stages and finished work are judged again.
+        orch.changed.notify_one();
+    }
+    let mut extra = Map::new();
+    extra.insert("thread".into(), json!(thread));
+    session.send_accepted(shared, sender, cmd_id, "applied", extra);
 }
 
 async fn handle_task_retry(

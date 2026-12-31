@@ -108,7 +108,7 @@ export function renewablePostgres(url: string, options?: PostgresClientOptions, 
   });
   return {
     client,
-    /** Does nothing unless a new connection gets the answer that the open ones do not. Their queries fail then. */
+    /** Call it when the open connections fail or do not answer. If a new one gets an answer, it replaces them, and their queries fail. */
     async renew(): Promise<void> {
       const next = createPostgres(url, options);
       const answer = next`SELECT 1`.then(() => true, () => false);

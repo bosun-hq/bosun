@@ -134,6 +134,10 @@ const cloudflareJurisdiction = cloudflareJurisdictionRaw === "eu" || cloudflareJ
   ? cloudflareJurisdictionRaw
   : undefined;
 
+const hereNowKey = await readSecretFile("BOSUN_API_HERENOW_KEY_FILE") ?? (Bun.env.BOSUN_API_HERENOW_KEY?.trim() || undefined);
+if (hereNowKey && !/^[A-Za-z0-9_-]{16,256}$/.test(hereNowKey)) throw new Error("BOSUN_API_HERENOW_KEY is not an API key of here.now");
+if (hereNowKey && !bucket) throw new Error("Websites on here.now require attachment storage (S3_BUCKET)");
+
 const parsedApiOrigin = origin ? URL.parse(origin) : null;
 const allowLoopbackWebOrigins = dev || (parsedApiOrigin !== null && isRelayLoopback(parsedApiOrigin.hostname));
 const webOrigins = parseWebOriginsEnv(Bun.env.BOSUN_WEB_ORIGINS, { allowLoopbackHttp: allowLoopbackWebOrigins });
@@ -181,6 +185,7 @@ try {
       },
     } : {}),
     ...(push && { push }),
+    ...(hereNowKey && { websites: { apiKey: hereNowKey, log: (entry: Record<string, unknown>) => console.log(JSON.stringify(entry)) } }),
     metaPrune,
     shutdownDelayMs: Number(shutdownDelay) * 1000,
     ...(maxConnections !== undefined && { maxConnections: Number(maxConnections) }),

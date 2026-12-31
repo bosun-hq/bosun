@@ -264,7 +264,7 @@ describe("desktop bridge artifacts", () => {
     });
     expect(await load("art_html", "Artifact unavailable (not_found): the stored object no longer exists")).toEqual({
       code: "not_found",
-      message: "未找到该产物文件或已过期",
+      message: "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试",
     });
     expect(await load("art_html", "Artifact unavailable (offline): artifacts need a connection to the account relay")).toEqual({
       code: "disconnected",

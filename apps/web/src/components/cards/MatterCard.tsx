@@ -5,6 +5,7 @@ import { ApprovalCard, type FullAccess } from "./ApprovalCard.tsx";
 import { PlanReviewCard } from "./PlanReviewCard.tsx";
 import { QuestionCard } from "./QuestionCard.tsx";
 import { SecretCard } from "./SecretCard.tsx";
+import { SubtaskStage } from "../SubtaskStages.tsx";
 
 function fullAccessOf(source: BosunDataSource, { id, location }: ThreadSummary): FullAccess {
   const machine = source.machines().find(m => m.id === location.machineId) ?? null;
@@ -49,6 +50,10 @@ export function MatterCard({ source, summary, item, highlighted = false, keys = 
         onDecline={id => source.declineSecret(threadId, id)}
         onDelete={source.deleteSecret && (id => source.deleteSecret!(threadId, id))}
       />
+    );
+    case "stage_merge":
+    case "stage_start": return (
+      <SubtaskStage task={item.task} siblings={source.subtasks().filter(other => other.parentThreadId === threadId)} source={source} inPanel />
     );
     case "approval": return (
       <ApprovalCard

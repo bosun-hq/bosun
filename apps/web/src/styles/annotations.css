@@ -1,0 +1,74 @@
+/* 批注 over the running page of an artifact. Only its own controls take presses. */
+.annotated { position: relative; }
+.annotation-marks { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+
+.annotation-outline { position: absolute; box-sizing: border-box; border-radius: 4px; border: 2px solid var(--mark); background: var(--mark-fill); }
+.annotation-outline[data-text] { border: 0; border-radius: 2px; background: color-mix(in srgb, var(--mark) 36%, transparent); }
+.annotation-outline[data-drag] { border-style: dashed; }
+.annotation-name { position: absolute; max-width: 240px; padding: 4px 10px; border-radius: 8px; background: var(--annotation-dark); color: var(--annotation-light); font-size: 12px; line-height: 18px; white-space: nowrap; }
+
+.annotation-pin { position: absolute; display: flex; align-items: center; justify-content: center; min-width: 22px; height: 22px; padding: 0 6px; transform: translate(-50%, -50%); border-radius: 999px; background: var(--primary); color: var(--primary-foreground); font-size: 12px; font-weight: 500; line-height: 16px; box-shadow: 0 0 0 1.5px var(--surface); pointer-events: auto; }
+.annotation-pin::after { content: ""; position: absolute; inset: -5px; }
+.annotation-pin[data-selected] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--mark); }
+.annotation-pin:focus-visible { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--focus-ink); outline: none; }
+
+.annotation-dock { position: absolute; right: 16px; bottom: 16px; left: 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; pointer-events: none; }
+.annotation-dock > * { pointer-events: auto; }
+/* Dark over a light page and lighter than a dark one, so that the tools never look like a part of the page. */
+.annotated { --annotation-dark: var(--primary); --annotation-light: var(--primary-foreground); }
+[data-theme="dark"] .annotated { --annotation-dark: var(--surface-strong); --annotation-light: var(--title); }
+.annotation-tools, .annotation-hint { border-radius: 999px; background: var(--annotation-dark); color: var(--annotation-light); box-shadow: var(--shadow-popover); }
+[data-theme="dark"] .annotation-tools, [data-theme="dark"] .annotation-hint, [data-theme="dark"] .annotation-name { outline: 1px solid var(--border); }
+.annotation-tools { display: flex; align-items: center; gap: 4px; padding: 4px; }
+.annotation-tool { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 32px; height: 32px; padding: 0 8px; border-radius: 999px; font-size: 12px; line-height: 16px; transition: background-color 120ms var(--ease-out); }
+.annotation-tool:hover:not(:disabled), .annotation-tool[aria-expanded="true"], .annotation-tool[aria-pressed="true"]:not([data-testid="annotation-toggle"]) { background: color-mix(in srgb, var(--annotation-light) 16%, transparent); }
+.annotation-tool:disabled { opacity: .4; }
+.annotation-tool:focus-visible { outline: 2px solid var(--mark); outline-offset: -2px; }
+.annotation-tools__rule { width: 1px; height: 16px; background: color-mix(in srgb, var(--annotation-light) 24%, transparent); }
+.annotation-hint { display: inline-flex; align-items: center; gap: 8px; min-height: 28px; padding: 4px 12px; font-size: 12px; line-height: 16px; animation: bosun-fade-in 180ms var(--ease-out); }
+.annotation-hint > button { font-weight: 500; text-decoration: underline; }
+
+.annotation-panel { position: absolute; z-index: 1; display: flex; flex-direction: column; border: 1px solid var(--hairline); border-radius: 14px; background: var(--surface-strong); box-shadow: var(--shadow-popover); animation: bosun-fade-in 180ms var(--ease-out); }
+.annotation-panel__head { display: flex; align-items: center; min-height: 28px; padding: 6px 6px 0 14px; }
+.annotation-panel__head > :first-child { flex: 1; min-width: 0; margin-right: 8px; }
+.annotation-panel__head small { color: var(--description); font-size: 12px; line-height: 16px; }
+.annotation-panel__foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding: 0 10px 10px; }
+
+/* The card is the box to write in: no second frame inside it. */
+.annotation-card { max-height: calc(100% - 24px); overflow: auto; }
+.annotation-card[data-docked] { right: 12px; bottom: 12px; left: 12px; z-index: 2; }
+.annotation-text { display: block; flex-shrink: 0; width: 100%; min-height: 48px; max-height: 160px; padding: 4px 14px 8px; resize: none; border: 0; outline: none; background: transparent; color: var(--title); font: inherit; font-size: 14px; line-height: 20px; }
+.annotation-text:focus-visible { outline: none; }
+.annotation-text::placeholder { color: var(--helper); }
+.annotation-note { margin: 0; padding: 0 14px 8px; color: var(--description); font-size: 12px; line-height: 16px; }
+.annotation-note[data-tone="warning"] { color: var(--warning-fg); }
+.annotation-link { color: var(--info-fg); font-size: 12px; line-height: 16px; }
+.annotation-link:hover { text-decoration: underline; }
+
+.annotation-said { display: flex; flex-direction: column; gap: 12px; padding: 2px 14px 12px; }
+.annotation-said p { margin: 0; color: var(--title); font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.annotation-said .annotation-note { padding: 0; color: var(--warning-fg); font-size: 12px; line-height: 16px; }
+.annotation-said > div > :not(p) { margin-top: 4px; }
+.annotation-outcome { display: flex; align-items: center; gap: 4px; color: var(--description); font-size: 12px; line-height: 16px; }
+.annotation-outcome > svg { flex-shrink: 0; }
+.annotation-outcome[data-state="failed"] { color: var(--danger); }
+.annotation-outcome[data-state="unknown"] { color: var(--warning-fg); }
+.annotation-reply { border-top: 1px solid var(--hairline); }
+.annotation-reply .annotation-text { min-height: 40px; padding: 10px 14px; }
+
+.annotation-list { right: 16px; bottom: 64px; width: min(300px, calc(100% - 32px)); max-height: calc(100% - 80px); }
+.annotation-list b { color: var(--title); font-size: 14px; font-weight: 500; line-height: 20px; }
+.annotation-list__count { margin-left: 6px; color: var(--description); font-weight: 400; }
+.annotation-list__body { flex: 1; min-height: 0; overflow: auto; padding: 4px 6px 0; }
+.annotation-list ul { margin: 0; padding: 0; list-style: none; }
+.annotation-list h3 { margin: 12px 8px 4px; color: var(--subtitle); font-size: 12px; font-weight: 500; line-height: 16px; }
+.annotation-version { padding: 4px 8px 0; color: var(--description); font-size: 12px; line-height: 16px; }
+.annotation-empty { margin: 0; padding: 4px 8px 8px; color: var(--description); font-size: 13px; line-height: 20px; }
+.annotation-scope { margin: 0; padding: 6px 14px 12px; color: var(--helper); font-size: 12px; line-height: 16px; }
+.annotation-row { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 8px; border-radius: 10px; text-align: left; }
+.annotation-row:hover { background: var(--fill-weak); }
+.annotation-row__number { flex-shrink: 0; min-width: 14px; color: var(--description); font-size: 13px; line-height: 20px; }
+.annotation-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.annotation-row__text > span { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; color: var(--title); font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
+.annotation-row__text small { color: var(--description); font-size: 12px; line-height: 18px; }
+[data-resolved] > .annotation-row .annotation-row__text > span { color: var(--description); }

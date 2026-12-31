@@ -4,8 +4,9 @@ import { keptValue, useKept } from "../../state/kept.ts";
 import { MarkdownBody } from "../MarkdownBody.tsx";
 import { Icon } from "../Icon.tsx";
 import { Menu } from "../Menu.tsx";
-import { ActionButton, Spinner } from "../kit.tsx";
+import { ActionButton } from "../kit.tsx";
 import { Card, CardError, Choice, errorText, useSettled, type CardTone } from "./Card.tsx";
+import { Steps } from "./Steps.tsx";
 
 export type PlanDecision =
   | { start: true; mode: PermissionMode; steps?: string[]; decisions?: Record<string, string> }
@@ -101,17 +102,9 @@ export function PlanReviewCard({ item, highlighted, onReview }: {
         ) : (
           <>
             <p className="ask__title">{item.title}</p>
-            <ol>
-              {steps.map((step, index) => {
-                const state = item.state === "approved" ? item.stepStates?.[index] : undefined;
-                return (
-                  <li key={index} data-state={state}>
-                    {state === "done" ? <Icon name="check" size={14} /> : state === "running" ? <Spinner size={14} /> : <span>{index + 1}.</span>}
-                    <span>{step}</span>
-                  </li>
-                );
-              })}
-            </ol>
+            {item.state === "approved" && item.stepStates?.length
+              ? <Steps steps={steps.map((text, index) => ({ text, state: item.stepStates?.[index] }))} />
+              : <ol>{steps.map((step, index) => <li key={index}><span>{index + 1}.</span><span>{step}</span></li>)}</ol>}
           </>
         )}
       </div>

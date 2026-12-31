@@ -109,20 +109,44 @@ export function forgetPicture(key: string): void {
   URL.revokeObjectURL(entry.picture.url);
 }
 
+/** The sizes of pictures that the message box showed, so that their places in the thread have them from the start. */
+const sizes = new Map<string, { width: number; height: number }>();
+export function noteSize(id: string, width: number, height: number): void {
+  if (width > 0 && height > 0) sizes.set(id, { width, height });
+}
+
+interface SentPicture { blob: Blob; url: string; size?: { width: number; height: number } }
+
 /** Pictures that were just sent from here. The thread shows them at once instead of reading them back. */
-const sentFromHere = new Map<string, Blob>();
+const sentFromHere = new Map<string, SentPicture>();
 const SENT_KEPT = 24;
 
+function forgetSent(id: string): void {
+  const sent = sentFromHere.get(id);
+  if (!sent) return;
+  sentFromHere.delete(id);
+  sizes.delete(id);
+  URL.revokeObjectURL(sent.url);
+}
+
 export function keepSentPictures(files: readonly PendingAttachment[]): void {
-  for (const { id, kind, blob } of files) if (kind === "image" && blob) sentFromHere.set(id, blob);
+  for (const { id, kind, blob } of files) {
+    if (kind !== "image" || !blob || sentFromHere.has(id)) continue;
+    const size = sizes.get(id);
+    sentFromHere.set(id, { blob, url: URL.createObjectURL(blob), ...(size ? { size } : {}) });
+  }
   for (const id of sentFromHere.keys()) {
     if (sentFromHere.size <= SENT_KEPT) break;
-    sentFromHere.delete(id);
+    forgetSent(id);
   }
 }
 
+export function sentPicture(id: string): Pick<SentPicture, "url" | "size"> | undefined {
+  return sentFromHere.get(id);
+}
+
 export function localPicture(id: string): Promise<Uint8Array> | undefined {
-  return sentFromHere.get(id)?.arrayBuffer().then(bytes => new Uint8Array(bytes));
+  return sentFromHere.get(id)?.blob.arrayBuffer().then(bytes => new Uint8Array(bytes));
 }
 
 /** Pictures belong to the account's threads, so they go when it signs out. */
@@ -130,7 +154,8 @@ export function clearPictures(): void {
   for (const { picture } of kept.values()) URL.revokeObjectURL(picture.url);
   kept = new Map();
   reading = new Map();
-  sentFromHere.clear();
+  for (const id of [...sentFromHere.keys()]) forgetSent(id);
+  sizes.clear();
 }
 
 /** Without another reason to try, a failed read is repeated after these times, and then no more. */

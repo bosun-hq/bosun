@@ -384,7 +384,7 @@ pub struct ForkSettlement {
     pub choice: String,
 }
 
-/// A command about the current attempt of a subtask (protocol §8.8), signed as it is. Its thread is the parent.
+/// A command about the current attempt of a subtask or its stages (protocol §8.8, §8.10), signed as it is. Its thread is the parent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SubtaskMove {
@@ -406,6 +406,22 @@ pub enum SubtaskMove {
     TaskHandoffPreview { thread: String, task: String, attempt: String, origin: String },
     /// Lets it start again after too many failed starts, which `chain` names.
     TaskReopen { thread: String, task: String, attempt: String, chain: String, origin: String },
+    /// Merges its commits, sends them back with a reason, or lets it start.
+    TaskIntegrate {
+        thread: String,
+        task: String,
+        attempt: String,
+        action: String,
+        origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// When the machine asks about the stages of a thread.
+    TaskStagesSet { thread: String, level: String, origin: String },
 }
 
 impl SubtaskMove {
@@ -414,7 +430,9 @@ impl SubtaskMove {
             Self::TaskRetry { thread, .. }
             | Self::TaskCancel { thread, .. }
             | Self::TaskHandoffPreview { thread, .. }
-            | Self::TaskReopen { thread, .. } => thread,
+            | Self::TaskReopen { thread, .. }
+            | Self::TaskIntegrate { thread, .. }
+            | Self::TaskStagesSet { thread, .. } => thread,
         }
     }
 }
@@ -496,10 +514,12 @@ pub enum ClientAction {
         machine_id: String,
         action: DirectoryAction,
     },
-    /// Lists the uncommitted changes in a thread's folder. With `path`, reads the diff of that file.
+    /// Lists the uncommitted changes in a thread's folder. With `path`, reads the diff of that file, against the
+    /// commit `base` or the last one.
     ReadWorkspace {
         thread_id: String,
         path: Option<String>,
+        base: Option<String>,
     },
     /// Reads a pull request or issue of a thread's repository from GitHub on the thread's machine, or merges it or checks
     /// it out there. `command` is one of `github_command_timeout`, complete with the commit it is about.
@@ -768,6 +788,8 @@ pub enum ClientAction {
     MoveSubtask(SubtaskMove),
     /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
     SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
+    /// Whether pages of agents go public, and the account's own key for here.now. An empty key removes it.
+    SetWebsiteChoice { auto: Option<bool>, key: Option<String> },
     /// Decisions about old enrollments of a computer, by their id.
     ReplaceMachines(Replacements),
     /// Writes, reads and deletes a small object in the bucket of `draft`, or in the saved one.
@@ -1149,6 +1171,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("on_limit", on_limit)
                 .field("subtasks", subtasks)
                 .finish(),
+            Self::SetWebsiteChoice { auto, .. } => f.debug_struct("SetWebsiteChoice").field("auto", auto).finish_non_exhaustive(),
             Self::ReplaceMachines(changes) => f.debug_tuple("ReplaceMachines").field(changes).finish(),
             Self::TestStorage { .. } => f.write_str("TestStorage"),
             Self::SaveStorage { .. } => f.write_str("SaveStorage"),
@@ -1763,6 +1786,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             version,
             deleted: false,
             replies: active.replies,
+            website: active.website.clone(),
             ts_ms: active.updated_at,
         },
         ArtifactRecord::Deleted {
@@ -1782,6 +1806,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             version,
             deleted: true,
             replies: false,
+            website: None,
             ts_ms: *updated_at,
         },
     };
@@ -2877,6 +2902,7 @@ impl ClientEngine {
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 usage_limit: None,
+                website: None,
                 machine_replacements: Default::default(),
                 storage: None,
                 pending_account: first_run.pending_account,
@@ -5061,8 +5087,8 @@ impl ClientEngine {
             ClientAction::GitHubCommand { thread_id, command } => {
                 self.github_command(&thread_id, &command).await.map(ActionOutcome::MachineAnswer)
             }
-            ClientAction::ReadWorkspace { thread_id, path } => {
-                self.read_workspace(&thread_id, path).await
+            ClientAction::ReadWorkspace { thread_id, path, base } => {
+                self.read_workspace(&thread_id, path, base).await
             }
 
             ClientAction::ReadProjectFile { thread_id, path, list, whole } => {
@@ -6937,6 +6963,10 @@ impl ClientEngine {
                 self.set_usage_limit_choice(on_limit.as_deref(), subtasks).await?;
                 Ok(ActionOutcome::Ok)
             }
+            ClientAction::SetWebsiteChoice { auto, key } => {
+                self.set_website_choice(auto, key).await?;
+                Ok(ActionOutcome::Ok)
+            }
             ClientAction::ReplaceMachines(changes) => {
                 self.replace_machines(changes).await?;
                 Ok(ActionOutcome::Ok)
@@ -7207,6 +7237,7 @@ impl ClientEngine {
             d.machine_replacements = Default::default();
             d.state.settings.machine_replacements = Default::default();
             d.state.settings.usage_limit = None;
+            d.state.settings.website = None;
             d.storage_log = Default::default();
             d.state.settings.storage = None;
             d.state.removed_machine_ids.clear();
@@ -8606,7 +8637,14 @@ impl ClientEngine {
             size,
             storage_id: meta.storage_id.clone(),
         };
-        let plaintext = self.download_blob(thread_id, &reference).await?;
+        let plaintext = match self.download_blob(thread_id, &reference).await {
+            Ok(plaintext) => plaintext,
+            // The machine that made it may still have it.
+            Err(error @ EngineError::ArtifactLoad { .. }) => {
+                self.read_kept_artifact(thread_id, &meta.artifact, size).await.ok_or(error)?
+            }
+            Err(error) => return Err(error),
+        };
         if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
             return Err(artifact_error(
                 "integrity",
@@ -8614,6 +8652,23 @@ impl ClientEngine {
             ));
         }
         Ok(plaintext)
+    }
+
+    async fn read_kept_artifact(&self, thread_id: &str, artifact: &str, size: usize) -> Option<Vec<u8>> {
+        {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = &guard.thread_details.get(thread_id)?.summary.machine_id;
+            guard.state.machines.iter().find(|machine| {
+                &machine.id == writer
+                    && machine.online
+                    && machine.reported.as_ref().is_some_and(|row| row["attachmentRead"] == true)
+            })?;
+        }
+        let path = format!("{artifact}/{artifact}");
+        match self.read_file_of_thread(thread_id, "fs.readAttachment", FILE_BLOB_LIMIT, path).await {
+            Ok(ActionOutcome::ProjectFile { bytes, .. }) if bytes.len() == size => Some(bytes),
+            _ => None,
+        }
     }
 
     /// Fetches one object from the account relay's object storage and opens it.
@@ -9172,6 +9227,7 @@ impl ClientEngine {
         &self,
         thread_id: &str,
         path: Option<String>,
+        base: Option<String>,
     ) -> Result<ActionOutcome, EngineError> {
         let (mode, machine_id) = {
             let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -9186,7 +9242,8 @@ impl ClientEngine {
         }
         let payload = match path {
             Some(path) => {
-                json!({ "op": "git.diff", "thread": thread_id, "path": path, "base": "HEAD" })
+                let base = base.as_deref().unwrap_or("HEAD");
+                json!({ "op": "git.diff", "thread": thread_id, "path": path, "base": base })
             }
             None => json!({ "op": "git.status", "thread": thread_id }),
         };
@@ -11279,6 +11336,7 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "continues": summary.project.continues,
             "forkedFrom": summary.project.forked_from,
             "ticket": summary.project.ticket_id,
+            "stages": summary.project.stages,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -12609,6 +12667,7 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     project.task_id = task.or(project.task_id.take());
     project.task_attempt = attempt.or(project.task_attempt);
     project.ticket_id = ticket.or(project.ticket_id.take());
+    project.stages = header.get("stages").and_then(Value::as_str).map(str::to_owned).or(project.stages.take());
     project.imported |= header.get("importedFrom").is_some();
     let own = header.get("machine").is_none_or(|machine| machine == summary.machine_id.as_str());
     if own && !["continuedFrom", "importedFrom", "parent"].iter().any(|field| header.get(field).is_some()) {
@@ -12702,6 +12761,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "taskPolicyPeerReset",
     "taskOrchestrationV1",
     "taskProfileChildren",
+    "taskIntegration",
     "usageImport",
     "workspaceCleanup",
     "workspaceAttach",
@@ -14283,12 +14343,13 @@ fn apply_verified_record_body(
 
 /// The parts of a task card that say what the user can do with the task next. The clients check them.
 fn task_offers(data: &Value, ts: i64) -> Option<Value> {
-    const OFFERS: [&str; 7] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned", "breaker"];
-    const ABOUT: [&str; 7] = ["task", "attempt", "state", "reason", "target", "isolation", "supersedes"];
+    const OFFERS: [&str; 8] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned", "breaker", "integration"];
+    const ABOUT: [&str; 9] = ["task", "attempt", "state", "reason", "target", "isolation", "supersedes", "reviews", "held"];
     let mut offers: serde_json::Map<String, Value> =
         OFFERS.iter().filter(|key| data[**key].is_object()).map(|key| ((*key).to_owned(), data[*key].clone())).collect();
     let unsent = data["contextSent"]["unsent"] == true;
-    if offers.is_empty() && !unsent && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
+    let is_stage = data["reviews"].is_string() || data["held"] == true || data["reason"] == "sending_commits";
+    if offers.is_empty() && !unsent && !is_stage && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
         return None;
     }
     // Both show the text that was sent, and check it.

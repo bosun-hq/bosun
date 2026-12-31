@@ -36,6 +36,7 @@ import { stagingDeletionFixtureEmail, stagingEmailHeader, stagingOtpHeader, stag
 import { isNotServing } from "./serving.ts";
 import { ThreadPurge } from "./thread-purge.ts";
 import { deletionReply, readDeletionMarker, type DeletionRow } from "./thread-deletion-journal.ts";
+import { Websites, WEBSITES_PATH, WEBSITES_FINALIZE_PATH, WEBSITES_DELETE_PATH, type WebsiteOptions } from "./websites.ts";
 import { errorCode, forwardDirect, isId, parseCommand, parseDevice, parseDisc, parseFrame, parseGrantEnv, parseMeta, parseRecord, validated } from "./wire.ts";
 
 export const VAPID_PUBLIC_KEY_PATH = "/v1/push/vapid-public-key";
@@ -79,6 +80,8 @@ export interface RelayOptions {
   /** How long `stop` keeps serving after readiness fails, so that load balancers can move new work elsewhere. */
   shutdownDelayMs?: number;
   blobs?: Omit<BlobOptions, "now" | "active" | "managed">;
+  /** Puts the pages of agents on here.now with the key of this service. */
+  websites?: WebsiteOptions;
   /** Accounts explicitly enabled after the service, writer and clients are compatible. */
   threadDeletionAccounts?: ReadonlySet<string>;
   /** Independent owner-only recovery rotation checkpoint witness. */
@@ -186,7 +189,6 @@ function blobMember(ws: WS) {
 
 const PAGE = 200;
 const DATABASE_ANSWER_MS = 5_000;
-class NoAnswer extends Error {}
 /** What a health check or a browser asks for on its own is not work, so it must not make a waiting API take over. */
 const isWork = (req: Request, path: string) => req.method !== "OPTIONS" && path !== "/v0/capabilities" && path !== VAPID_PUBLIC_KEY_PATH &&
   (path === "/ws" || path === "/admin" || /^\/(api|v0|v1|m|admin)\//.test(path));
@@ -215,7 +217,7 @@ export interface RelayServing {
   claim(options?: { vacant?: boolean }): Promise<boolean>;
   check(): Promise<"serving" | "restarted" | "lost">;
   release(): Promise<void>;
-  /** Replaces connections that do not answer any more. */
+  /** Replaces the connections if new ones work and these do not. */
   renew(): Promise<void>;
   /** True once the API that took over has stopped in an orderly way. */
   vacant(): Promise<boolean>;
@@ -486,6 +488,8 @@ export function serveRelay(
       },
     });
   };
+  // The clients prove who they are for the origin of the uploads, so there is none without storage.
+  const websites = blobs && opts.websites && new Websites(opts.websites, requestWindow("websites", 20));
   const purge = new ThreadPurge(store.db, now, blobs && opts.blobs && {
     hasLease: (account, blob) => blobs.hasLease(account, blob),
     delete: (key, signal) => opts.blobs!.objects.delete(key, signal, true),
@@ -2628,10 +2632,15 @@ export function serveRelay(
         }
         return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
       }
+      if (url.pathname === WEBSITES_PATH || url.pathname === WEBSITES_FINALIZE_PATH || url.pathname === WEBSITES_DELETE_PATH) {
+        if (!accepting) return unavailable();
+        if (!websites) return Response.json({ code: "not_configured" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+        return trackWrite(websites.handleRequest(req, url.pathname, authenticateUploadDevice(clientIp())));
+      }
       if (url.pathname === "/health") return health(url.pathname);
       // What this deployment can do, for whoever set it up. It says nothing about how it is configured.
       if (url.pathname === "/v0/capabilities" && req.method === "GET") {
-        return Response.json({ attachments: blobs !== undefined }, { headers: { "Cache-Control": "no-store" } });
+        return Response.json({ attachments: blobs !== undefined, ...(websites && { websites: true }) }, { headers: { "Cache-Control": "no-store" } });
       }
       if (url.pathname === "/metrics") {
         if (opts.metrics === false) return new Response(null, { status: 404 });
@@ -2806,7 +2815,12 @@ export function serveRelay(
     return activation ??= (async () => {
       // One that has just failed must not take the work from an API that can do it.
       const vacant = starting || broken || performance.now() < yieldUntil;
-      if (!await ownership.claim({ vacant })) return false;
+      const claimed = await ownership.claim({ vacant }).catch(error => {
+        // The connections can be what is broken. The next request finds new ones.
+        void ownership.renew().catch(() => {});
+        throw error;
+      });
+      if (!claimed) return false;
       // The other API may have changed everything since this one last worked.
       forgetAll();
       rotation.close();
@@ -2883,11 +2897,12 @@ export function serveRelay(
         for (const ws of connections) closeSocket(ws, 1012, "database restarted");
       }
       unanswered = false;
-    } catch (error) {
+    } catch {
       if (!serving) return;
       databaseAnswers = false;
       unanswered = true;
-      if (error instanceof NoAnswer) await ownership.renew();
+      // Not only without an answer: Bun 1.4.3 can keep a pool whose connections were cut, and then every query fails at once.
+      await ownership.renew();
     } finally {
       checking = false;
     }
@@ -2899,7 +2914,7 @@ export function serveRelay(
     let timer: Timer | undefined;
     try {
       return await Promise.race([check, new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new NoAnswer("PostgreSQL does not answer")), DATABASE_ANSWER_MS);
+        timer = setTimeout(() => reject(new Error("PostgreSQL does not answer")), DATABASE_ANSWER_MS);
       })]);
     } finally { clearTimeout(timer); }
   }

@@ -51,11 +51,12 @@ export function QuestionLine({ item, highlighted, onJump }: { item: QuestionItem
   const choices = waiting ? choicesOf(item) : "";
   const face = waiting ? (
     <>
+      <Icon name="help" size={16} />
       <span className="ask-link__what">
         <strong className="ask-link__title">{matterTitle(item)}</strong>
-        <span className="ask-link__state"><i className="ask-link__dot" /><span className="truncate">{choices ? `${said} · ${choices}` : said}</span></span>
+        <span className="ask-link__state"><b>{said}</b>{choices && <span className="truncate">{choices}</span>}</span>
       </span>
-      {act && <span className="ask-link__go">回答</span>}
+      {act && <span className="card-go">回答<Icon name="chevron-right" size={14} /></span>}
     </>
   ) : (
     <>

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { canonicalBytes, sealBlob } from "@bosun/crypto";
+import { canonicalBytes, sealBlob, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
 import { changeDiffNotes, loadDiffNotes, MemoryLocalStore, type ToolRunItem } from "./index.ts";
@@ -309,6 +309,32 @@ describe("what a device shows after a restart", () => {
     await expect(read("att_local")).rejects.toMatchObject({ code: "attachment_writer_local" });
     await expect(read("att_new")).rejects.toMatchObject({ code: "unsupported_storage" });
     await expect(read("att_other")).rejects.toMatchObject({ code: "attachment_not_synced" });
+  });
+
+  test("an artifact that the storage does not have comes from its machine", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const page = new TextEncoder().encode("<!doctype html><h1>Tides</h1>");
+    const { size, ...kept } = sealBlob(page).reference;
+    h.append({
+      item: "art_tides", kind: "artifact",
+      data: { artifact: "art_tides", version: 1, state: "active", title: "Tides", artifactKind: "html", bytes: size, sha256: b64u(sha256(page)), ...kept, replies: false, updatedAt: Date.now() } as RecordBody["data"],
+    });
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => h.items(session).includes("art_tides"));
+    const load = () => session.loadArtifactPreview(h.thread, "art_tides");
+    await expect(load()).rejects.toMatchObject({ code: "not_found" });
+
+    h.announce({ attachmentRead: true });
+    await until(() => session.machines().some(m => m.online && m.supportsAttachmentRead));
+    h.onCommand(envelope => h.refuseFile(envelope, "not_found"));
+    await expect(load()).rejects.toMatchObject({ code: "not_found", message: "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试" });
+    h.onCommand(envelope => {
+      expect(h.openBody(envelope)).toMatchObject({ op: "fs.readAttachment", path: "art_tides/art_tides" });
+      h.replyFile(envelope, "blob", page);
+    });
+    await load();
+    expect(session.thread(h.thread)!.items.find(item => item.id === "art_tides")).toMatchObject({ previewHtml: expect.stringContaining("Tides") });
   });
 
   test("a picture that the storage does not have comes from its machine, once that is there", async () => {

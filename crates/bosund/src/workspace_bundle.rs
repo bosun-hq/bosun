@@ -105,6 +105,7 @@ struct Git {
 
 struct GitOutput {
     ok: bool,
+    code: Option<i32>,
     signal: Option<i32>,
     stdout: Vec<u8>,
     stderr: String,
@@ -274,6 +275,7 @@ fn run(mut cmd: Command, input: Option<Vec<u8>>, timeout: Duration) -> Result<Gi
         let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
         status.map(|status| GitOutput {
             ok: status.success(),
+            code: status.code(),
             signal: status.signal(),
             stdout,
             stderr,
@@ -889,6 +891,81 @@ fn write_bundle(
         .map_err(|_| "unavailable")?;
     std::io::copy(&mut source, &mut target).map_err(|_| "unavailable")?;
     Ok(base)
+}
+
+// ---------------------------------------------------------------------------
+// Commits without working files, for the stages of a task
+// ---------------------------------------------------------------------------
+
+/// Merges two commits without touching a branch, an index or a file, and returns Git's exit code and output.
+///
+/// A merge driver is a command from the repository's configuration, which a subtask can write. Every driver fails here, so
+/// that the files it would merge count as conflicts.
+pub(crate) fn merge_tree(repository: &Path, tip: &str, head: &str, timeout: Duration) -> Result<(i32, Vec<u8>), Reason> {
+    let git = Git::new(repository);
+    let args = ["config", "--null", "--name-only", "--get-regexp", r"^merge\..*\.driver$"].map(OsStr::new);
+    let drivers = git.output(&args, None)?;
+    if !matches!(drivers.code, Some(0 | 1)) {
+        return Err("unavailable");
+    }
+    let mut cmd = git.command();
+    let mut count = 0;
+    // A name may have a `=`, which `-c` would take for the end of the name.
+    for key in split_nul(&drivers.stdout) {
+        cmd.env(format!("GIT_CONFIG_KEY_{count}"), OsStr::from_bytes(key)).env(format!("GIT_CONFIG_VALUE_{count}"), "false");
+        count += 1;
+    }
+    cmd.env("GIT_CONFIG_COUNT", count.to_string())
+        .args(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", tip, head])
+        .stdin(Stdio::null());
+    let out = run(cmd, None, timeout)?;
+    Ok((out.code.ok_or("unavailable")?, out.stdout))
+}
+
+/// Writes the history of `tip` into `bundle`, without what the `known` commits contain.
+pub(crate) fn pack_commits(repository: &Path, tip: &str, known: &[String], bundle: &Path) -> Result<(), Reason> {
+    let git = Git::new(repository);
+    if existing_commits(&git, &[tip.to_owned()])?.is_empty() {
+        return Err("missing_commits");
+    }
+    let temp = TempDir::beside(bundle)?;
+    let store = temp.0.join("store.git");
+    init_store(&temp.0, &store, &git.line(&["rev-parse", "--show-object-format"], "not_a_repo")?)?;
+    let git_path = |name: &str| -> Result<PathBuf, Reason> {
+        Ok(repository.join(git.line(&["rev-parse", "--git-path", name], "not_a_repo")?))
+    };
+    write_alternates(&store, &git_path("objects")?)?;
+    if let Ok(shallow) = fs::read(git_path("shallow")?) {
+        fs::write(store.join("shallow"), shallow).map_err(|_| "unavailable")?;
+    }
+    write_bundle(&store, tip, &existing_commits(&git, known)?, bundle).map(drop)
+}
+
+/// Takes the commits of a bundle into the repository and keeps them under `reference`. No branch and no file changes.
+pub(crate) fn unpack_commits(repository: &Path, bundle: &Path, tip: &str, reference: &str) -> Result<(), Reason> {
+    if !is_commit_id(tip) || !reference.starts_with("refs/bosun/") {
+        return Err("invalid");
+    }
+    let git = Git::new(repository);
+    let heads = git.output(&[OsStr::new("bundle"), OsStr::new("list-heads"), bundle.as_os_str()], None)?;
+    if !heads.ok || heads.stdout != format!("{tip} {SNAPSHOT_REF}\n").as_bytes() {
+        return Err("invalid");
+    }
+    let refspec = format!("+{SNAPSHOT_REF}:{reference}");
+    let args = [
+        OsStr::new("-c"), OsStr::new("fetch.fsckObjects=true"), OsStr::new("fetch"), OsStr::new("--quiet"),
+        OsStr::new("--no-tags"), OsStr::new("--no-write-fetch-head"), OsStr::new("--no-recurse-submodules"),
+        bundle.as_os_str(), OsStr::new(&refspec),
+    ];
+    let out = git.output(&args, None)?;
+    if out.ok {
+        Ok(())
+    } else if out.stderr.contains("prerequisite") {
+        Err("missing_commits")
+    } else {
+        tracing::debug!(stderr = %out.stderr, "refused the commits of another machine");
+        Err("invalid")
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -10,11 +10,12 @@ import {
   type ThreadSummary,
 } from "@bosun/client-core";
 import { usePanelOpeners } from "../state/panel-openers.ts";
+import { Icon } from "./Icon.tsx";
 import { ActionButton } from "./kit.tsx";
 import { isPhone, keyOf, messageOf, ServerPage, useServerPage, useServers, type ServerPageProps } from "./ServerPage.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 
-/** The web servers that this thread's agent started and that still run. */
+/** The web servers that this thread's agent started and that still run: a number in the line under the header, which opens the list. */
 export function ThreadServers({ source, thread, machine, inDetails = false }: {
   source: BosunDataSource;
   thread: ThreadSummary;
@@ -28,6 +29,7 @@ export function ThreadServers({ source, thread, machine, inDetails = false }: {
   const [preview, setPreview] = useState<DevelopmentServer | null>(null);
   const [stopping, setStopping] = useState<{ key: string; busy: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
   useEffect(() => {
     setPreview(null);
     setStopping(null);
@@ -48,7 +50,7 @@ export function ThreadServers({ source, thread, machine, inDetails = false }: {
   };
   const links = !isPhone();
 
-  return (
+  const list = (
     <section className={inDetails ? "bosun-details__section bosun-details__servers" : "bosun-thread-servers"} aria-label="正在运行的服务" data-testid={inDetails ? "details-servers" : "thread-servers"}>
       {inDetails && <h3>服务器</h3>}
       {servers.map(server => {
@@ -89,6 +91,21 @@ export function ThreadServers({ source, thread, machine, inDetails = false }: {
         <ServerPreview key={keyOf(preview)} source={source} threadId={thread.id} machine={machine} server={preview} onClose={() => setPreview(null)} />
       )}
     </section>
+  );
+  if (inDetails) return list;
+  const names = servers.map(server => `:${server.port}`).join("、");
+  return (
+    <>
+      <button
+        type="button" className="thread-strip__item" data-testid="thread-servers-toggle" aria-expanded={open} aria-label={`正在运行的服务 ${names}`} title={`正在运行的服务 ${names}`}
+        onClick={() => setOpen(!open)}
+      >
+        <Icon name="server" size={14} />
+        <span className="thread-strip__label">服务</span>
+        <span className="tabular">{servers.length}</span>
+      </button>
+      {(open || preview || error) && list}
+    </>
   );
 }
 

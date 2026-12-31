@@ -1,5 +1,6 @@
 import { artifactStorageBytes, MAX_ARTIFACT_STORAGE_BYTES, type ArtifactItem, type ArtifactReply, type ArtifactReplyReceipt } from "@bosun/client-core";
 import { checkArtifactReplyPayload } from "@bosun/protocol";
+import { ANNOTATION_KIND, readAnnotationEvent, type AnnotationEvent } from "./annotation.ts";
 import { parseWebUrl } from "../markdown/web-url.ts";
 
 const REPLIES_PER_WINDOW = 5;
@@ -57,6 +58,8 @@ export interface ArtifactBridgePort {
   onStorageFull(): void;
   /** A link to another page of the same site. */
   onOpenPage(address: string): void;
+  /** Where the person points, and where the parts are that they pointed at. */
+  onAnnotation?(event: AnnotationEvent): void;
   /** Returns whether it was opened. */
   onOpenLink(url: string): boolean;
   now?: () => number;
@@ -86,6 +89,10 @@ export class ArtifactBridge {
     else if (type === "bosun.storageWrite") this.keep(rest);
     else if (type === "bosun.openLink") { if (rest.pass === this.port.pass) this.openLink(rest.url); }
     else if (type === "bosun.openPage") { if (rest.pass === this.port.pass && typeof rest.address === "string" && rest.address.length <= 2048) this.port.onOpenPage(rest.address); }
+    else if (typeof type === "string" && type.startsWith("bosun.annotation.")) {
+      const event = rest.pass === this.port.pass ? readAnnotationEvent(type.slice("bosun.annotation.".length), rest) : undefined;
+      if (event) this.port.onAnnotation?.(event);
+    }
     else if (type === "bosun.reply" && typeof rest.requestId === "string") void this.reply(rest.requestId, rest);
   }
 
@@ -117,6 +124,8 @@ export class ArtifactBridge {
     };
     if (!item.replies || !reply) return fail("invalid");
     if (input.pass !== this.port.pass) return fail("needs_press");
+    // Only the person writes these, and never through the page.
+    if ((input.data as { kind?: unknown } | null | undefined)?.kind === ANNOTATION_KIND) return fail("invalid");
     let payload: { text?: string; data?: unknown };
     try {
       payload = checkArtifactReplyPayload({ text: input.text, data: input.data });

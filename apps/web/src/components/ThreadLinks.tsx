@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, X } from "lucide-react";
+import { Check, Link2, X } from "lucide-react";
 import {
   isThreadHandedOver,
   keepsLinks,
@@ -18,6 +18,7 @@ import {
 } from "@bosun/client-core";
 import { composes } from "./composing.ts";
 import { SearchInput } from "./FormControls.tsx";
+import { Menu } from "./Menu.tsx";
 import { useWorkTasks } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
@@ -43,7 +44,7 @@ function useStatusOf(source: BosunDataSource): (thread: ThreadSummary) => WorkTa
   return thread => status.get(thread.id) ?? "done";
 }
 
-/** The threads linked to this one, under the thread's header. */
+/** The threads linked to this one, in a menu of the line under the thread's header. */
 export function LinkedThreads({
   source,
   threadId,
@@ -59,24 +60,28 @@ export function LinkedThreads({
 
 function LinkedList({ source, linked, onOpenThread }: { source: BosunDataSource; linked: ThreadSummary[]; onOpenThread?: (threadId: ThreadId) => void }) {
   const statusOf = useStatusOf(source);
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
   return (
-    <nav className="bosun-thread-links" aria-label="关联的线程" data-testid="thread-links">
-      <span>关联</span>
-      <ul>
-        {linked.map(thread => {
-          const status = statusOf(thread);
-          return (
-            <li key={thread.id}>
-              <button type="button" title={thread.title} disabled={!onOpenThread} data-testid={`thread-link:${thread.id}`} onClick={() => onOpenThread?.(thread.id)}>
-                <TaskStatusIcon status={status} size={14} />
-                <span className="truncate">{thread.title}</span>
-                <small aria-hidden="true">{WORK_TASK_STATUS_LABEL[status]}</small>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </nav>
+    <>
+      <button
+        ref={button} type="button" className="thread-strip__item" data-testid="thread-links" aria-haspopup="menu" aria-expanded={open}
+        aria-label={`关联的线程，${linked.length} 个`} title={linked.map(thread => thread.title).join("\n")} onClick={() => setOpen(!open)}
+      >
+        <Link2 size={14} strokeWidth={1.8} aria-hidden="true" />
+        <span className="thread-strip__label">关联</span>
+        <span className="tabular">{linked.length}</span>
+      </button>
+      {open && (
+        <Menu
+          label="关联的线程" testId="thread-links-menu" width={300} anchor={button} onClose={() => setOpen(false)}
+          items={linked.map(thread => ({
+            id: `thread-link:${thread.id}`, label: thread.title, note: WORK_TASK_STATUS_LABEL[statusOf(thread)],
+            disabled: !onOpenThread, onSelect: () => onOpenThread?.(thread.id),
+          }))}
+        />
+      )}
+    </>
   );
 }
 

@@ -251,7 +251,8 @@ export function DesktopSettingsPage({
   const compact = windowWidth < 768;
   const pageTitle = NAVIGATION.find(item => item.id === currentPage)?.label ?? "设置";
   // 发布网站 is only there where the client can do it.
-  const subTabs = (SUB_TABS[currentPage] ?? []).filter(tab => tab.id !== "publish" || source.websites);
+  const publishes = Boolean(source.websites || source.setWebsiteChoice);
+  const subTabs = (SUB_TABS[currentPage] ?? []).filter(tab => tab.id !== "publish" || publishes);
 
   const q = search.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(q);
@@ -264,7 +265,7 @@ export function DesktopSettingsPage({
   const nothingListed = Boolean(q) && !NAVIGATION.some(isListed);
 
   const selectNav = (item: NavItem) => {
-    const hitTab = q ? SUB_TABS[item.id]?.find(t => matches(t.label) && (t.id !== "publish" || source.websites)) : undefined;
+    const hitTab = q ? SUB_TABS[item.id]?.find(t => matches(t.label) && (t.id !== "publish" || publishes)) : undefined;
     setShowLoginMethods(false);
     setSection(hitTab ? hitTab.id : item.id);
   };
@@ -679,7 +680,7 @@ export function DesktopSettingsPage({
             {/* ---- 9. 隐私、存储与导入 (`PrivacyPage.tsx` + `AboutPage.tsx`) ---- */}
             {section === "privacy" && <PrivacyPage source={source} relayUrl={relayUrl} />}
             {section === "storage" && <StoragePage port={source.storage} />}
-            {section === "publish" && source.websites && <PublishPage port={source.websites} />}
+            {section === "publish" && publishes && <PublishPage port={source.websites} source={source} />}
             {section === "import" && <ImportPage source={source} />}
             {section === "about" && <AboutPage source={source} />}
           </div>

@@ -809,7 +809,7 @@ fn is_ip_literal_hostname(hostname: &str) -> bool {
         || parse_ipv4_dotted_quad(hostname).is_some()
 }
 
-fn is_loopback_host(hostname: &str) -> bool {
+pub(crate) fn is_loopback_host(hostname: &str) -> bool {
     let lower = hostname.to_ascii_lowercase();
     if lower == "localhost" || lower == "[::1]" || lower == "::1" {
         return true;

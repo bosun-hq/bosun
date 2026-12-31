@@ -163,6 +163,15 @@ describe("artifact records (§3.3)", () => {
     expect(parseRecordBody(md)).toEqual(md);
   });
 
+  test("keeps only an address that can be opened", () => {
+    const id = "A".repeat(43);
+    const website = (value: unknown) => parseArtifactRecord({ item: "art_1", kind: "artifact", run: null, ts: 1, status: "completed", data: {
+      artifact: "art_1", version: 1, state: "active", title: "Page", artifactKind: "html", bytes: 1, sha256: id, blob: id, fileKey: id, replies: false, updatedAt: 1, website: value,
+    } } as never).data;
+    expect(website("https://calm-sun.here.now/")).toMatchObject({ website: "https://calm-sun.here.now/" });
+    for (const bad of ["http://calm-sun.here.now/", "javascript:alert(1)", "https://a:b@here.now/", 7]) expect(website(bad)).not.toHaveProperty("website");
+  });
+
   test("accepts deleted artifact tombstones and rejects blob fields on tombstones", () => {
     const del = deletedBody();
     expect(parseRecordBody(del)).toEqual(del);

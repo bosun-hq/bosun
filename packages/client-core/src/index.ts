@@ -36,6 +36,7 @@ export { itemOfStep, toolRunOf } from "./models/tool-runs.ts";
 export * from "./models/step-list.ts";
 export * from "./models/usage-limits.ts";
 export * from "./models/reassign.ts";
+export { integrateCommand, readStageFields, readStageLevel, stageAsks, stageLevelOf, stagesCommand } from "./models/stages.ts";
 export { canRetrySubtask, retryConfirmation, retryCount, textStart } from "./models/task-offers.ts";
 export * from "./models/dispatch-targets.ts";
 export * from "./models/incoming-tasks.ts";

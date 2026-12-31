@@ -3,6 +3,7 @@ import type { PendingAttachment, ThreadId, ThreadSnapshot } from "@bosun/client-
 import { keepSentPictures } from "../state/pictures.ts";
 import { FileCard } from "./FileCard.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
+import { SendingPicture, SEVERAL, SEVERAL_ON_PHONE } from "./Pictures.tsx";
 import { ThinkingLine } from "./ToolCalls.tsx";
 
 /** How long a delivered message may take to come back from its machine before it is no longer shown as sending. */
@@ -138,7 +139,7 @@ export function StartingLine({ step, words }: { step?: string | undefined; words
   return <ThinkingLine label={long && step ? step : words} />;
 }
 
-export function SendingBubble({ text, files, state }: { text: string; files: readonly PendingAttachment[]; state?: string | undefined }) {
+export function SendingBubble({ text, files, phone = false, state }: { text: string; files: readonly PendingAttachment[]; phone?: boolean; state?: string | undefined }) {
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setSlow(true), SLOW_MS);
@@ -146,18 +147,13 @@ export function SendingBubble({ text, files, state }: { text: string; files: rea
   }, []);
   const pictures = files.filter(file => file.kind === "image" && file.previewUrl);
   const others = files.filter(file => !pictures.includes(file));
+  const frame = pictures.length > 1 ? (phone ? SEVERAL_ON_PHONE : SEVERAL) : undefined;
   return (
-    <div className="msg--user" data-testid="sending-message" style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-      {text && (
-        <div className="user-bubble" style={{ fontSize: 14 }}>
-          <MarkdownBody markdown={text} typed />
-        </div>
-      )}
-      {pictures.length > 0 && (
-        <div className="pics" data-several={pictures.length > 1 || undefined}>{pictures.map(file => <span key={file.id} className="pic pic--sending"><img src={file.previewUrl} alt={file.name} /></span>)}</div>
-      )}
+    <div className="msg msg--user" data-testid="sending-message">
+      {pictures.length > 0 && <div className="pics">{pictures.map(file => <SendingPicture key={file.id} file={file} frame={frame} sending={!state} />)}</div>}
       {others.length > 0 && <div className="msg-chips">{others.map(file => <FileCard key={file.id} name={file.name} bytes={file.bytes} />)}</div>}
-      <span role="status" style={{ fontSize: 11, minHeight: "1.5em", color: "var(--helper)" }}>{state ?? (slow && "正在发送…")}</span>
+      {text && <div className="user-bubble"><MarkdownBody markdown={text} typed /></div>}
+      <div className="msg-footer"><span role="status" className="msg-time">{state ?? (slow && "正在发送…")}</span></div>
     </div>
   );
 }

@@ -5,12 +5,14 @@ import type { ReplyStatus } from "../artifact/bridge.ts";
 import { exportArtifact } from "../artifact/export.ts";
 import { openArtifactInSafeNewTab } from "../artifact/new-tab.ts";
 import { mobileShell } from "../mobile/shell.ts";
+import { forgetAnnotations } from "../state/annotations.ts";
 import { forgetKept } from "../state/artifact-storage.ts";
+import { AnnotatedFrame } from "./AnnotatedFrame.tsx";
 import { ArtifactFrame } from "./ArtifactFrame.tsx";
 import { PublishButton } from "./ArtifactPublish.tsx";
 import { CodeView } from "./FilePanel.tsx";
 import { Icon } from "./Icon.tsx";
-import { ActionButton, Bullets, Button, ErrorLine, Modal, Spinner } from "./kit.tsx";
+import { ActionButton, Bullets, Button, CopyButton, ErrorLine, Modal, Spinner } from "./kit.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { MoreMenu } from "./Menu.tsx";
 import { ARTIFACT_KIND_LABEL, artifactIcon } from "./TimelineCards.tsx";
@@ -134,6 +136,7 @@ export function ArtifactPreviewPane({
 
   const title = item?.title ?? fallbackTitle ?? "产物预览";
   const isActive = item?.state === "active";
+  const website = isActive ? item.website : undefined;
   const html = isActive && item.previewHtml?.trim() ? item.previewHtml : undefined;
   const text = isActive && html === undefined && item.previewText?.trim() ? item.previewText : undefined;
   const kept = threadId && item?.artifactKind === "site" ? source?.artifactSite?.(threadId, item.id) : undefined;
@@ -209,7 +212,7 @@ export function ArtifactPreviewPane({
           {item && <small className="truncate tabular" data-testid="artifact-pane-meta">{isActive ? headline(item) : "已删除"}</small>}
         </div>
         <div className="artifact-head__tools">
-          {!mobile && source?.websites && threadId && item && onOpenPublishSettings && publishOffered(item) && (
+          {!mobile && source?.websites && threadId && item && onOpenPublishSettings && !website && publishOffered(item) && (
             <PublishButton port={source.websites} threadId={threadId} item={item} onOpenSettings={onOpenPublishSettings} />
           )}
           {code !== undefined && (
@@ -248,6 +251,13 @@ export function ArtifactPreviewPane({
         </div>
       </div>
 
+      {website && (
+        <div className="artifact-website" data-testid="artifact-website" title="知道链接的人都能打开">
+          <Icon name="globe" size={13} />
+          <a className="truncate" href={website} target="_blank" rel="noopener noreferrer" data-testid="artifact-website-link">{website.replace(/^https:\/\/|\/$/g, "")}</a>
+          <CopyButton text={website} label="复制链接" />
+        </div>
+      )}
       {reply?.state === "sending" && <Banner testId="artifact-reply-status" dot={<Spinner size={13} />}>正在发送回复至原会话…</Banner>}
       {reply?.state === "sent" && (
         <Banner testId="artifact-reply-status" dot={<i className="artifact-banner__dot" />} onClose={() => setReply(undefined)}>
@@ -287,6 +297,11 @@ export function ArtifactPreviewPane({
           </div>
         ) : asSource && code !== undefined ? (
           <div className="artifact-source" data-testid="artifact-source"><CodeView path={sourceName!} text={code} /></div>
+        ) : html !== undefined && !mobile && source && threadId ? (
+          <AnnotatedFrame
+            key={`${threadId}:${item.id}`} item={item} html={html} theme={theme} site={site} source={source} threadId={threadId} reloads={reloads}
+            onReply={setReply} onNotice={setNotice} onBlocked={setBlocked}
+          />
         ) : html !== undefined ? (
           <div className="bosun-artifact-pane__frame-wrap">
             <ArtifactFrame
@@ -379,6 +394,7 @@ export function ArtifactPreviewPane({
           onDelete={async () => {
             await source!.deleteArtifact!(threadId!, item.id);
             forgetKept(item.id);
+            forgetAnnotations(threadId!, item.id);
           }}
           onClose={() => setDeleting(false)}
         />

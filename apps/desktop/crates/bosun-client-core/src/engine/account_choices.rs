@@ -5,13 +5,15 @@ use bosun_protocol::require_account_settings_write_key;
 
 use super::account_rows::{open, seal, Edit};
 use super::*;
-use crate::state::UsageLimitChoice;
+use crate::state::{UsageLimitChoice, WebsiteChoice};
 
 const ON_LIMIT: &str = "settings.chat.usageLimit.onLimit";
 /// Whether `ON_LIMIT` counts for subtasks too. It does when unset.
 const SUBTASKS: &str = "settings.chat.usageLimit.subtasks";
 pub(super) const OWN_STORAGE: &str = "settings.storage.s3";
-const FIELDS: [&str; 3] = [ON_LIMIT, SUBTASKS, OWN_STORAGE];
+/// `{ v: 1, auto, key? }`. Pages of agents go public when it is unset.
+const WEBSITE: &str = "settings.publish.web";
+const FIELDS: [&str; 4] = [ON_LIMIT, SUBTASKS, OWN_STORAGE, WEBSITE];
 const SETTING_REVISIONS: &str = "account_choice_revs.v0";
 /// A clock further ahead than this does not count yet.
 const MAX_SKEW_MS: u64 = 5 * 60_000;
@@ -57,9 +59,27 @@ impl AccountChoices {
     }
 }
 
+fn is_website_key(key: &str) -> bool {
+    (16..=256).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// What a newer version wrote counts as no.
+fn website(value: Option<&Value>) -> (bool, Option<String>) {
+    let Some(value) = value.filter(|value| !value.is_null()) else { return (true, None) };
+    let key = &value["key"];
+    match (value["v"].as_u64(), value["auto"].as_bool()) {
+        (Some(1), Some(auto)) if key.is_null() || key.as_str().is_some_and(is_website_key) => (auto, key.as_str().map(str::to_owned)),
+        _ => (false, None),
+    }
+}
+
 /// Puts the choices where the interface reads them.
 pub(super) fn show(d: &mut EngineData) {
     d.state.settings.usage_limit = d.device_list.as_ref().map(|list| d.account_choices.view(list));
+    d.state.settings.website = d.device_list.as_ref().map(|list| {
+        let (auto, key) = website(d.account_choices.value(list, WEBSITE));
+        WebsiteChoice { auto, own_key: key.is_some() }
+    });
     d.state.settings.storage = Some(user_storage::view(d));
 }
 
@@ -79,6 +99,22 @@ impl ClientEngine {
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn set_website_choice(&self, auto: Option<bool>, key: Option<String>) -> Result<(), EngineError> {
+        let (was_auto, was_key) = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            website(d.device_list.as_ref().and_then(|list| d.account_choices.value(list, WEBSITE)))
+        };
+        let key = key.map_or(was_key, |key| Some(key).filter(|key| !key.is_empty()));
+        if key.as_deref().is_some_and(|key| !is_website_key(key)) {
+            return Err(EngineError::InvalidInput("unsupported key".into()));
+        }
+        let mut value = json!({ "v": 1, "auto": auto.unwrap_or(was_auto) });
+        if let Some(key) = key {
+            value["key"] = json!(key);
+        }
+        self.publish_choice(WEBSITE, value).await
     }
 
     pub(super) async fn publish_choice(&self, field: &'static str, value: Value) -> Result<(), EngineError> {
@@ -119,6 +155,16 @@ impl ClientEngine {
 mod tests {
     use super::*;
     use bosun_protocol::create_local_identity_bundle;
+
+    #[test]
+    fn a_page_goes_public_unless_the_account_said_no() {
+        let key = "k".repeat(16);
+        assert_eq!(website(None), (true, None));
+        assert_eq!(website(Some(&json!({ "v": 1, "auto": false, "key": key }))), (false, Some(key)));
+        for unknown in [json!({ "v": 2, "auto": true }), json!({ "v": 1, "auto": true, "key": "short" })] {
+            assert_eq!(website(Some(&unknown)), (false, None));
+        }
+    }
 
     #[test]
     fn the_newest_change_of_an_active_client_counts() {

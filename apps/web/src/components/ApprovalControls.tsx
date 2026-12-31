@@ -193,7 +193,7 @@ export function ApprovalReviewControl({
     <>
       <div className="bosun-review-bar" data-testid="approval-review-bar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <ListChecks size={15} strokeWidth={1.8} style={{ color: "var(--warning-fg)", flexShrink: 0 }} />
+          <ListChecks size={16} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
           <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--title)" }}>
             当前共有 {items.length} 条待审批请求（含子任务）
           </span>

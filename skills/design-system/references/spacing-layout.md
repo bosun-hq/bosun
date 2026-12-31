@@ -53,15 +53,15 @@ Use `minmax(0, 1fr)` and `min-width: 0` on flex and grid children so long conten
 
 ## Two workspace families
 
-**Card-based workspace.** One large surface card sits in the shell: `surface` or `fill-weak`, `border-light`, default shadow, 24px radius. It may have a header row (tabs, filters or a custom title bar) and a body. The page provides the content; the card provides structure. Use it for tools and list pages.
+**Card-based workspace.** One large surface card sits in the shell: `surface` or `fill-weak`, `border-light`, no shadow, 24px radius. It may have a header row (tabs, filters or a custom title bar) and a body. The page provides the content; the card provides structure. Use it for tools and list pages.
 
 **Custom layout.** Content sits directly on `background` with its own composition (a landing page, a settings page with sections, an auth page). Use it when a single card would just be a frame around everything.
 
-Pick one per page. Do not remove the workspace card's border and shadow per page to fake a custom layout, and do not wrap a custom layout in a card for "polish".
+Pick one per page. Do not remove the workspace card's border per page to fake a custom layout, and do not wrap a custom layout in a card for "polish".
 
 ## Cards
 
-- Card: `surface`, 1px `border-light`, default shadow, 16px radius.
+- Card: `fill-weak` without a border, or `surface` with 1px `border-light`. 12–16px radius. No shadow.
 - Header min 48px, padding 14px 16px 0, title Head 5 (or 15/22), optional 16px icon in `text-description`, actions right-aligned.
 - Body padding 12px 16px 16px. Footer padding 10px 16px with a top `border-light`.
 - No cards inside cards. Inside a card, use a `fill-weak` panel (16px radius, 12px padding) or a divider.

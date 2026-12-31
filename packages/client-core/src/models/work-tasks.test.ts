@@ -287,7 +287,8 @@ describe("buildWorkTasks", () => {
       wakeJobs: demo.wakeJobs(),
     }).flatMap(t => t.requests.map(r => r.id));
     expect(new Set(requests).size).toBe(requests.length);
-    for (const item of demo.attentionItems()) expect(requests).toContain(item.id);
+    // A stage is asked for by the row of its subtask itself.
+    for (const item of demo.attentionItems().filter(({ kind }) => kind !== "stage")) expect(requests).toContain(item.id);
     demo.close();
   });
 });

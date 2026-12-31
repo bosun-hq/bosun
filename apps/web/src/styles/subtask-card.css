@@ -1,10 +1,28 @@
-/* A subtask in the conversation. The frame, the header and the badge are those of the other cards. */
-.subtask-card[data-ring="danger"] { border-color: var(--danger-border); }
-.subtask-card[data-beside] { border-color: var(--info-border); }
+/* A subtask in the conversation: two lines that open its session, and a block when it is unfolded. */
+.subtask-card { position: relative; }
+.subtask-card:not([data-open]) { background: none; }
+.subtask-card[data-beside]:not([data-open]), .subtask-card:not([data-open]):has(> .subtask-card__line:hover) { background: var(--fill-weak); }
+.subtask-card__line { position: relative; display: flex; align-items: flex-start; gap: 12px; padding: 8px; border-radius: 12px; }
+.subtask-card__line > svg { flex-shrink: 0; margin-top: 2px; }
+.subtask-card__text { flex: 1; min-width: 0; display: flex; flex-direction: column; text-align: left; }
+.subtask-card__text > strong { font-size: 14px; font-weight: 500; line-height: 20px; color: var(--title); }
+.subtask-card__text .ask__state { font-size: inherit; line-height: inherit; }
+/* The whole of the two lines is the button. */
+button.subtask-card__text::after { content: ""; position: absolute; inset: 0; border-radius: 12px; }
+button.subtask-card__text:focus-visible { outline: none; }
+button.subtask-card__text:focus-visible::after { outline: 2px solid var(--ring); outline-offset: -2px; }
+.subtask-card__line > time { flex-shrink: 0; font-size: 12px; line-height: 20px; color: var(--description); }
+.subtask-card__fold { position: relative; z-index: 1; flex-shrink: 0; width: 28px; height: 28px; margin: -4px 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; color: var(--description); }
+.subtask-card__fold:hover { background: var(--fill); color: var(--title); }
+.subtask-card__fold > svg { transition: transform 200ms ease-out; }
+.subtask-card__fold[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.subtask-card__whole { margin: 0; font-size: 13px; line-height: 20px; color: var(--subtitle); overflow-wrap: anywhere; }
 .subtask-card small { font-size: 12px; line-height: 16px; color: var(--description); }
-.subtask-card__title { font-size: 14px; font-weight: 500; line-height: 20px; color: var(--title); overflow-wrap: anywhere; text-align: left; display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-button.subtask-card__title:hover { text-decoration: underline; text-underline-offset: 2px; }
-.subtask-card__place { font-family: var(--font-mono); font-size: 12px; }
+.subtask-card > .ask__body { padding: 0 16px 12px 36px; }
+.subtask-card__meta { margin-bottom: 2px; }
+/* A button without a fill starts where the text does. */
+.subtask-card .ask__row > .kit-btn--tertiary:first-child { margin-left: -14px; }
+.subtask-card .ask__row > .kit-btn--compact.kit-btn--tertiary:first-child { margin-left: -12px; }
 .subtask-card__more { align-self: flex-start; }
 .subtask-card__beside { display: flex; align-items: center; gap: 6px; width: 100%; padding: 10px 12px; border-radius: 12px; background: var(--fill-weak); font-size: 13px; font-weight: 500; text-align: left; color: var(--title); }
 .subtask-card__beside:hover { background: var(--fill); }
@@ -12,13 +30,6 @@ button.subtask-card__title:hover { text-decoration: underline; text-underline-of
 .subtask-card__deps { display: flex; flex-direction: column; gap: 6px; }
 .subtask-card__deps > div { display: flex; align-items: center; gap: 8px; }
 .subtask-card__deps .truncate { flex: 1; min-width: 0; color: var(--body); }
-.subtask-card__prs { position: relative; padding-left: 28px; }
-.subtask-card__prs > .bosun-pr-connector { top: -6px; }
-.subtask-card__foot { display: flex; align-items: center; gap: 6px; width: 100%; height: 40px; padding: 0 16px; border-top: 1px solid var(--hairline); font-size: 13px; color: var(--subtitle); }
-.subtask-card__foot > span { flex: 1; min-width: 0; text-align: left; }
-.subtask-card__foot > svg { flex-shrink: 0; color: var(--description); }
-.subtask-card__foot:hover { background: var(--fill-weak); }
-.subtask-card[data-beside] .subtask-card__foot > :is(span, svg:first-child) { color: var(--info-fg); }
 .subtask-card .bosun-task-attempts { padding: 0; margin: 0 -4px; }
 
 .subtask-reply { display: flex; flex-direction: column; gap: 6px; }
@@ -34,10 +45,12 @@ button.subtask-card__title:hover { text-decoration: underline; text-underline-of
 .ask__inside { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .ask__inside + .ask__inside { padding-top: 10px; border-top: 1px solid var(--hairline); }
 
-.bosun-dispatched__item > .subtask-card { margin: 8px 0; }
+.bosun-dispatched__item > .subtask-card[data-open] { margin: 4px 0; }
 
 @media (max-width: 639px) {
-  .subtask-card__foot { height: 44px; font-size: 15px; }
+  .subtask-card__fold { width: 36px; height: 36px; margin: -8px 0; }
   .subtask-reply input { font-size: 16px; }
 }
-.bosun-dispatched__item > .bosun-dispatched__line:has(+ .subtask-card) { height: 28px; }
+/* The arc from the row above ends at the status icon. */
+.bosun-dispatched__item > .bosun-dispatched__line:has(+ .subtask-card) { width: 22px; height: 19px; }
+.bosun-dispatched__item > .bosun-dispatched__line:has(+ .subtask-card[data-open]) { width: 16px; }

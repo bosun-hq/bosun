@@ -7,7 +7,6 @@ import {
   type BosunDataSource,
   type PlanReviewItem,
   type StepListItem,
-  type SubtaskItem,
   type ThreadId,
   type ThreadSnapshot,
   type WorkTask,
@@ -20,12 +19,15 @@ import { askedOf, QaText } from "./Answered.tsx";
 import { InsideCard, MatterPlace } from "./cards/Card.tsx";
 import { MatterCard, takesAnswers } from "./cards/MatterCard.tsx";
 import { textOnly } from "./cards/QuestionCard.tsx";
+import { Steps } from "./cards/Steps.tsx";
 import { Icon } from "./Icon.tsx";
-import { Button, Spinner } from "./kit.tsx";
+import { Button } from "./kit.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
+import { latestLine, shortTitle } from "./Messages.tsx";
 import type { PanelViewProps } from "./panel-views.tsx";
 import { PullRequestLink, taskMeta, taskOpener, useWorkTasks } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { outputsOf, TaskTree } from "./TaskTree.tsx";
 import "../styles/plan-panel.css";
 
 const HIGHLIGHT_MS = 2400;
@@ -36,7 +38,7 @@ function Fold({ title, count, kept, start = false, testId, children }: { title: 
   return (
     <section className="plan-group" data-testid={testId}>
       <button type="button" className="plan-group__fold" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name="chevron-right" size={14} />{title} · {count}
+        {title} · {count}<Icon name="chevron-right" size={14} />
       </button>
       {open && children()}
     </section>
@@ -108,39 +110,48 @@ function CurrentPlan({ plan, threadId }: { plan: StepListItem | PlanReviewItem; 
       <h3>当前计划{known && <span className="tabular">{steps.filter(step => step.state === "done").length} / {steps.length}</span>}</h3>
       {plan.kind === "plan_review" && <p className="plan-title">{plan.title}</p>}
       {markdown && <MarkdownBody markdown={markdown} size="card" />}
-      {steps.length > 0 && (
-        <ol className="plan-steps">
-          {steps.map((step, index) => (
-            <li key={index} data-state={step.state}>
-              {step.state === "done" ? <Icon name="circle-check" size={16} /> : step.state === "running" && (plan.kind !== "step_list" || plan.active) ? <Spinner size={16} /> : <span className="plan-steps__number">{index + 1}</span>}
-              <span>{step.text}</span>
-            </li>
-          ))}
-        </ol>
-      )}
+      {steps.length > 0 && <Steps steps={steps} active={plan.kind !== "step_list" || plan.active === true} />}
       {showInChat && <Button label="在对话中查看" variant="tertiary" compact testId="show-plan-in-chat" onClick={() => showInChat(threadId, plan.id)} />}
     </section>
   );
 }
 
+/** What needs the person is first, and what did not start is last. */
+const GROUPS: readonly WorkTaskStatus[] = ["needs_you", "running", "review", "todo"];
 const STAGES: readonly WorkTaskStatus[] = ["todo", "running", "review", "done"];
 const isOver = ({ status }: WorkTask) => status === "done" || status === "ended";
 
-function TaskItem({ task, open, onToggle, onOpenSubtask }: { task: WorkTask; open: boolean; onToggle: () => void; onOpenSubtask?: ((parent: ThreadId, task: SubtaskItem) => void) | undefined }) {
+type TaskOpeners = Pick<PanelViewProps<"plan">, "onOpenSubtask" | "onOpenArtifact"> & {
+  /** Set in the list of subtasks: a press on one opens its session, and the ones that have a tab are marked. */
+  openTabs?: readonly string[];
+};
+
+function TaskItem({ task, source, open, onToggle, onOpenSubtask, onOpenArtifact, openTabs }: { task: WorkTask; source: BosunDataSource; open: boolean; onToggle: () => void } & TaskOpeners) {
   const { openThread } = usePanelOpeners();
-  const says = [WORK_TASK_STATUS_LABEL[task.status], task.note ?? task.latest].filter(Boolean).join(" · ");
+  const says = latestLine(task.note ?? task.latest ?? "") || WORK_TASK_STATUS_LABEL[task.status];
+  const session = task.subtask ? task.subtask.childThreadId : task.ticket || task.incoming ? undefined : task.threadId;
+  const { subtask } = task;
+  const beside = openTabs?.includes(`child:${subtask?.childThreadId}`);
+  const press = openTabs && subtask
+    ? { "data-testid": `split-subtask-open:${task.id}`, "aria-current": beside || undefined, onClick: () => onOpenSubtask?.(subtask.parentThreadId, subtask) }
+    : { "aria-expanded": open, onClick: onToggle };
   return (
     <div className="plan-task" data-open={open || undefined} data-testid={`plan-task:${task.id}`}>
-      <button type="button" className="plan-task__head" aria-expanded={open} onClick={onToggle}>
-        <TaskStatusIcon status={task.status} size={18} />
+      <button type="button" className="plan-task__head" {...press}>
+        <TaskStatusIcon status={task.status} size={16} />
         <span className="plan-task__what">
-          <strong>{task.title}</strong>
+          <strong title={task.title}>{shortTitle(task.title)}</strong>
           <small className="truncate">{says}</small>
         </span>
         <time className="tabular">{formatRelativeTime(task.updatedAt)}</time>
       </button>
+      <TaskTree
+        pullRequests={task.pullRequests} files={outputsOf(source, session)} threadId={task.threadId}
+        onOpenFile={onOpenArtifact && session ? id => onOpenArtifact(session, id) : undefined}
+      />
       {open && (
         <div className="plan-task__body">
+          {shortTitle(task.title) !== task.title && <p>{task.title}</p>}
           {STAGES.includes(task.status) && (
             <ol className="plan-stages" aria-label={`现在：${WORK_TASK_STATUS_LABEL[task.status]}`}>
               {STAGES.map(stage => <li key={stage} aria-current={stage === task.status ? "step" : undefined}>{WORK_TASK_STATUS_LABEL[stage]}</li>)}
@@ -148,7 +159,6 @@ function TaskItem({ task, open, onToggle, onOpenSubtask }: { task: WorkTask; ope
           )}
           {task.note && task.latest && <p>{task.latest}</p>}
           <p className="ask__small">{taskMeta(task, false, false)}</p>
-          {task.pullRequests.length > 0 && <div className="plan-prs">{task.pullRequests.map(pr => <PullRequestLink key={pr.url} pr={pr} threadId={task.threadId} />)}</div>}
           {openThread && !task.ticket && !task.incoming && <Button testId={`plan-task-open:${task.id}`} label="打开会话" variant="tertiary" compact onClick={taskOpener(task, openThread, onOpenSubtask)} />}
         </div>
       )}
@@ -156,16 +166,14 @@ function TaskItem({ task, open, onToggle, onOpenSubtask }: { task: WorkTask; ope
   );
 }
 
-function TaskGroup({ title, tasks, testId, onOpenSubtask }: { title?: string; tasks: readonly WorkTask[]; testId: string; onOpenSubtask?: ((parent: ThreadId, task: SubtaskItem) => void) | undefined }) {
+function TaskGroup({ tasks, ...openers }: { tasks: readonly WorkTask[]; source: BosunDataSource } & TaskOpeners) {
   const [open, setOpen] = useState<string>();
   const [shown, setShown] = useState(PAGE);
-  if (tasks.length === 0) return null;
   return (
-    <section className={title ? "plan-group" : undefined} data-testid={testId}>
-      {title && <h3>{title}<span className="tabular">{tasks.length}</span></h3>}
-      {tasks.slice(0, shown).map(task => <TaskItem key={task.id} task={task} open={open === task.id} onToggle={() => setOpen(open === task.id ? undefined : task.id)} onOpenSubtask={onOpenSubtask} />)}
+    <>
+      {tasks.slice(0, shown).map(task => <TaskItem key={task.id} task={task} open={open === task.id} onToggle={() => setOpen(open === task.id ? undefined : task.id)} {...openers} />)}
       {tasks.length > shown && <Button label={`再显示 ${Math.min(PAGE, tasks.length - shown)} 个`} variant="tertiary" compact onClick={() => setShown(shown + PAGE)} />}
-    </section>
+    </>
   );
 }
 
@@ -174,7 +182,7 @@ export function PlanPanel(props: PanelViewProps<"plan">) {
   return props.source ? <Plan {...props} source={props.source} /> : null;
 }
 
-function Plan({ source, snapshot, tab, onOpenSubtask }: PanelViewProps<"plan"> & { source: BosunDataSource }) {
+function Plan({ source, snapshot, tab, onOpenSubtask, onOpenArtifact }: PanelViewProps<"plan"> & { source: BosunDataSource }) {
   const { summary } = snapshot;
   const { open: waiting, handled } = mattersOf(snapshot.items);
   const [picked, setPicked] = useKept<Record<string, boolean>>(`plan-panel:${summary.id}`, {});
@@ -203,11 +211,14 @@ function Plan({ source, snapshot, tab, onOpenSubtask }: PanelViewProps<"plan"> &
     : source.threads().find(thread => thread.id === task.threadId)?.homeThreadId === summary.id);
   const active = mine.filter(task => !isOver(task));
   const over = mine.filter(isOver);
+  /** They stand above with what they ask. */
+  const listed = new Set(waiting.map(item => item.id));
   const plan = currentPlan(snapshot);
   const steps = planSteps(plan).filter(step => step.state);
   const total = steps.length + mine.length;
   const done = steps.filter(step => step.state === "done").length + over.length;
   const pullRequests = pullRequestsOpenedIn(snapshot);
+  const openers = { source, ...(onOpenSubtask ? { onOpenSubtask } : {}), ...(onOpenArtifact ? { onOpenArtifact } : {}) };
   const openOf = (item: Matter, start: boolean) => picked[item.id] ?? start;
   // One is open from the start: the one that was asked for, or the first.
   const lead = waiting.find(item => item.id === tab.itemId) ?? waiting[0];
@@ -233,8 +244,10 @@ function Plan({ source, snapshot, tab, onOpenSubtask }: PanelViewProps<"plan"> &
             </section>
           )}
           {plan && <CurrentPlan plan={plan} threadId={summary.id} />}
-          <TaskGroup title="任务" testId="plan-tasks" tasks={active.filter(task => !task.subtask)} onOpenSubtask={onOpenSubtask} />
-          <TaskGroup title="子智能体" testId="plan-agents" tasks={active.filter(task => task.subtask)} onOpenSubtask={onOpenSubtask} />
+          {GROUPS.map(status => {
+            const tasks = active.filter(task => task.status === status && !(listed.has(task.id) && task.pullRequests.length === 0));
+            return tasks.length > 0 && <Fold key={`${status}:${summary.id}`} title={WORK_TASK_STATUS_LABEL[status]} count={tasks.length} kept={`plan-${status}:${summary.id}`} start testId={`plan-tasks:${status}`}>{() => <TaskGroup tasks={tasks} {...openers} />}</Fold>;
+          })}
           {pullRequests.length > 0 && (
             <section className="plan-group" data-testid="plan-prs">
               <h3>PR<span className="tabular">{pullRequests.length}</span></h3>
@@ -244,11 +257,31 @@ function Plan({ source, snapshot, tab, onOpenSubtask }: PanelViewProps<"plan"> &
             </section>
           )}
           {handled.length > 0 && <Fold key={`decided:${summary.id}`} title="已决定" count={handled.length} kept={decidedKey} testId="plan-decided">{() => <Decided items={handled} row={item => row(item, false)} target={tab.itemId} />}</Fold>}
-          {over.length > 0 && <Fold key={`done:${summary.id}`} title="已结束" count={over.length} kept={`plan-done:${summary.id}`} testId="plan-done">{() => <TaskGroup testId="plan-done-list" tasks={over} onOpenSubtask={onOpenSubtask} />}</Fold>}
+          {over.length > 0 && <Fold key={`done:${summary.id}`} title="已结束" count={over.length} kept={`plan-done:${summary.id}`} testId="plan-done">{() => <TaskGroup tasks={over} {...openers} />}</Fold>}
           {empty && <p className="plan-panel__empty">这个会话还没有计划、任务或需要你处理的事项。</p>}
         </div>
       </InsideCard.Provider>
     </MatterPlace.Provider>
+  );
+}
+
+/** Only the subtasks of the thread, by state. */
+export function SubtasksPanel({ source, ...props }: PanelViewProps<"subtasks">) {
+  return source ? <Subtasks {...props} source={source} /> : null;
+}
+
+function Subtasks({ source, snapshot, openTabs, onOpenSubtask, onOpenArtifact }: PanelViewProps<"subtasks"> & { source: BosunDataSource }) {
+  const { id } = snapshot.summary;
+  const mine = useWorkTasks(source).filter(task => task.subtask?.parentThreadId === id);
+  const openers = { source, openTabs, ...(onOpenSubtask ? { onOpenSubtask } : {}), ...(onOpenArtifact ? { onOpenArtifact } : {}) };
+  return (
+    <div className="bosun-split-pane__body plan-panel" data-testid="subtasks-panel">
+      {[...GROUPS, "done", "ended"].map(status => {
+        const tasks = mine.filter(task => task.status === status);
+        return tasks.length > 0 && <Fold key={status} title={WORK_TASK_STATUS_LABEL[status as WorkTaskStatus]} count={tasks.length} kept={`subtasks-${status}:${id}`} start testId={`subtasks:${status}`}>{() => <TaskGroup tasks={tasks} {...openers} />}</Fold>;
+      })}
+      {mine.length === 0 && <p className="plan-panel__empty">这个会话还没有子任务。</p>}
+    </div>
   );
 }
 

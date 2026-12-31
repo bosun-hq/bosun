@@ -2,25 +2,17 @@ import { MATTER_FACE, matterTitle, type Matter } from "../state/matters.ts";
 import { Icon } from "./Icon.tsx";
 import "../styles/plan-panel.css";
 
-/** Everything in the thread that waits for the person, under its header. It stays in view and goes when nothing waits. */
+/** Everything in the thread that waits for the person, in the line under its header: how many, and the first of them. It stays in view and goes when nothing waits. */
 export function NeedsYouBar({ matters, onOpen }: { matters: readonly Matter[]; onOpen: (itemId: string) => void }) {
   const [first] = matters;
   if (!first) return null;
   return (
     <div className="needs-you" role="region" aria-label="需要你处理的事项" data-testid="needs-you">
-      <button type="button" className="needs-you__count" data-testid="needs-you-count" onClick={() => onOpen(first.id)}>
-        <span className="needs-you__dot" aria-hidden="true" />
-        <span role="status">需要你 · {matters.length}</span>
+      <button type="button" className="needs-you__open" data-testid={`needs-you:${first.id}`} title={matterTitle(first)} aria-label={`需要你处理 ${matters.length} 项，第一项是${MATTER_FACE[first.kind].label}：${matterTitle(first)}`} onClick={() => onOpen(first.id)}>
+        <span className="needs-you__count" role="status" data-testid="needs-you-count">需要你 · {matters.length}</span>
+        <span className="truncate">{matterTitle(first)}</span>
+        <Icon name="chevron-right" size={14} />
       </button>
-      <div className="needs-you__list">
-        {matters.map(item => (
-          <button key={item.id} type="button" className="needs-you__item" data-testid={`needs-you:${item.id}`} title={matterTitle(item)} aria-label={`${MATTER_FACE[item.kind].label}：${matterTitle(item)}`} onClick={() => onOpen(item.id)}>
-            <Icon name={MATTER_FACE[item.kind].icon} size={14} />
-            <span className="truncate">{matterTitle(item)}</span>
-            <Icon name="chevron-right" size={12} />
-          </button>
-        ))}
-      </div>
     </div>
   );
 }

@@ -602,6 +602,7 @@ pub async fn start_daemon(
         browser_shares: Arc::clone(&browser_shares),
         task_store: Arc::clone(&task_store),
         task_queue: Mutex::new(()),
+        integrations: Default::default(),
         peer_answers: Mutex::new(HashMap::new()),
         decision_outbox: Default::default(),
         commands: Arc::new(Commands::new(CommandLedger::open(&paths.commands_db)?)),
@@ -652,6 +653,8 @@ pub async fn start_daemon(
         account_joining: Mutex::new(None),
         identity_notify: Arc::new(Notify::new()),
         user_s3: Arc::clone(&user_s3),
+        websites: crate::websites::Websites::new(&paths.home),
+        websites_changed: Arc::default(),
         blob_backend: Mutex::new(None),
         s3_setting_hlc: Mutex::new(None),
         remote_relay: Mutex::new(None),
@@ -830,6 +833,7 @@ pub async fn start_daemon(
                     _ = shutdown.wait_for(|stop| *stop) => break,
                 }
                 crate::task_queue::advance(&shared, &Default::default());
+                shared.integrations.poke();
                 if let Some(orch) = shared.current_orchestrator().filter(|_| !shared.is_stopping()) {
                     crate::task_peers::deliver_waiting(&shared, &orch);
                     crate::task_watch::check_targets(&shared, &orch, &mut away);
@@ -838,6 +842,7 @@ pub async fn start_daemon(
             }
         });
     }
+    crate::task_integration::spawn(&shared, shutdown_rx.clone());
     {
         let shared = Arc::clone(&shared);
         let mut shutdown = shutdown_rx.clone();
@@ -897,6 +902,7 @@ pub async fn start_daemon(
             }
             *detach_shared.upgraded_account.lock().unwrap() = None;
             let _ = detach_shared.user_s3.set_config(None);
+            detach_shared.websites.forget_account();
             detach_shared.detach_notify.notify_one();
         }));
 
@@ -1562,6 +1568,7 @@ pub(crate) struct EngineShared {
     pub(crate) task_store: Arc<TaskStore>,
     /// Held while tasks move from waiting to sent.
     pub(crate) task_queue: Mutex<()>,
+    pub(crate) integrations: crate::task_integration::Integrations,
     /// Callers waiting for another machine's answer, by command id.
     pub(crate) peer_answers: Mutex<HashMap<String, crate::peer_commands::Waiter>>,
     pub(crate) decision_outbox: Arc<crate::decision_outbox::DecisionOutbox>,
@@ -1614,6 +1621,8 @@ pub(crate) struct EngineShared {
     account_joining: Mutex<Option<(Arc<LocalRelayBroker>, Arc<UpgradeContext>)>>,
     identity_notify: Arc<Notify>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
+    pub(crate) websites: crate::websites::Websites,
+    pub(crate) websites_changed: Arc<tokio::sync::Notify>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
     pub(crate) s3_setting_hlc: Mutex<Option<(u64, u64, String)>>,
     pub(crate) remote_relay: Mutex<Option<RemoteRelayHandle>>,
@@ -2617,7 +2626,7 @@ impl EngineShared {
             body["op"].as_str(),
             Some(
                 "task_ack" | "read_ref" | "project_threads" | "project_context" | "project_links" | "project_recall"
-                    | "project_decision"
+                    | "project_decision" | "task_commits" | "task_base"
             )
         );
         if is_sent_once {
@@ -3143,6 +3152,7 @@ impl EngineShared {
         }
         if body.kind == "artifact" && body.status == "cancelled" {
             self.remove_artifact_files(thread_id, &body.item);
+            self.websites_changed.notify_one();
         }
         Ok(env)
     }
@@ -4550,6 +4560,7 @@ impl Drop for ActiveRunGuard {
                 }
             }
         }
+        self.shared.integrations.turn_ended(&self.thread_id);
         crate::turn_attachments::release(&self.shared.steered_files, &self.run_id);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
@@ -4919,6 +4930,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
             && crate::thread_move::may_run(&self.shared, thread_id)
             && !self.shared.worktree_is_gone(thread_id)
             && !self.shared.is_checking_out(thread_id)
+            && !self.shared.integrations.holds(thread_id)
     }
 
     fn dispatch_turn<'a>(
@@ -5006,6 +5018,7 @@ impl EngineTurnDispatcher {
             if !crate::thread_move::may_run(&self.shared, thread_id)
                 || self.shared.worktree_is_gone(thread_id)
                 || self.shared.is_checking_out(thread_id)
+                || self.shared.integrations.holds(thread_id)
             {
                 return DispatchOutcome::RetryLater("thread_held".into());
             }
@@ -5328,6 +5341,10 @@ impl EngineTurnDispatcher {
                     }
                     // A checkout holds the folder first and looks for runs afterwards.
                     if self.shared.worktrees.checkouts.holds(st.workspace_root.as_ref().unwrap_or(&st.cwd)) {
+                        return DispatchOutcome::RetryLater("thread_held".into());
+                    }
+                    // So does a merge of a subtask.
+                    if self.shared.integrations.holds(thread_id) {
                         return DispatchOutcome::RetryLater("thread_held".into());
                     }
                     st.active_run = Some(run_id.clone());
@@ -8765,6 +8782,7 @@ async fn run_in_process_engine(
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
     crate::blob_uploads::spawn(&shared);
+    crate::websites::spawn(&shared);
     live_frames::spawn(&shared);
     crate::snapshots::spawn(&shared);
     crate::native_import::spawn(&shared);
@@ -9210,6 +9228,9 @@ async fn run_in_process_engine(
                                         "account": rs.account,
                                         "after": next,
                                     }));
+                                } else {
+                                    shared.websites.settings_read(&rs.account);
+                                    shared.websites_changed.notify_one();
                                 }
                             }
                             "mailbox_end" => remote_sync.mailbox_done = true,
@@ -9796,7 +9817,7 @@ fn apply_account_setting_envelope(
         return;
     };
     let Some(secret) = account_keys.get(&env.key) else {
-        return;
+        return shared.websites.setting_unread();
     };
     let Some(obj) = raw.as_object() else {
         return;
@@ -9825,7 +9846,8 @@ fn apply_account_setting_envelope(
     let Some(field) = body.get("field").and_then(Value::as_str) else {
         return;
     };
-    if field != USER_S3_SETTING_FIELD && !thread_limit::is_limit_setting(field) {
+    let is_website = field == crate::websites::SETTING_FIELD;
+    if field != USER_S3_SETTING_FIELD && !is_website && !thread_limit::is_limit_setting(field) {
         return;
     }
     // Verify slot binding (`slt_` + first 26 base32 chars of HMAC-SHA256(HKDF(secret, "bosun/acct-slot/v0", key), field)).
@@ -9850,6 +9872,10 @@ fn apply_account_setting_envelope(
         return;
     }
     let next_hlc = (wall, n, dev.to_owned());
+    if is_website {
+        shared.websites.apply_setting(&env.account, next_hlc, &body["value"]);
+        return shared.websites_changed.notify_one();
+    }
     if thread_limit::is_limit_setting(field) {
         return shared.limits.apply_setting(field, next_hlc, &body["value"]);
     }
@@ -11529,6 +11555,7 @@ fn build_discovery_inventory_with_extras(
         "taskUserRetry": true,
         "pauseActions": true,
         "taskRefCopies": true,
+        "taskIntegration": crate::task_integration::git_can_merge(),
         "threadFork": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
@@ -12125,6 +12152,7 @@ pub(crate) mod tests {
     mod codex_turns;
     mod repeats;
     mod split_work;
+    mod stages;
 
     use super::*;
     use crate::crypto::open_command;
@@ -13388,6 +13416,7 @@ pub(crate) mod tests {
             "threadDeletion",
             "taskOrchestrationV1",
             "taskProfileChildren",
+            "taskIntegration",
             "taskUserRetry",
             "pauseActions",
             "taskRefCopies",

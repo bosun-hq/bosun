@@ -111,9 +111,15 @@ describe("the servers of a thread", () => {
     return source;
   };
 
+  /** The row of a server, in the list that the number opens. */
+  const server = async () => {
+    fireEvent.click(await screen.findByTestId("thread-servers-toggle"));
+    return screen.getByTestId("thread-server:6006");
+  };
+
   it("lists each server, with a link that is only offered as what it is", async () => {
     show();
-    const row = await screen.findByTestId("thread-server:6006");
+    const row = await server();
     expect(row).toHaveTextContent(":6006tensorboard");
     expect(within(row).getByRole("link", { name: "打开" })).toHaveAttribute("href", "http://localhost:6006");
     expect(screen.getByTestId("thread-servers")).toHaveTextContent("“打开”只在“gpu-box-01”自己的浏览器里有用");
@@ -122,12 +128,12 @@ describe("the servers of a thread", () => {
   it("offers no localhost link on a phone", async () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148");
     show();
-    expect(within(await screen.findByTestId("thread-server:6006")).queryByRole("link")).toBeNull();
+    expect(within(await server()).queryByRole("link")).toBeNull();
   });
 
   it("previews the start page without running it", async () => {
     show();
-    fireEvent.click(within(await screen.findByTestId("thread-server:6006")).getByText("预览"));
+    fireEvent.click(within(await server()).getByText("预览"));
     const frame = await screen.findByTitle(":6006 的首页");
     expect(frame).toHaveAttribute("sandbox", "");
     expect(frame.getAttribute("srcdoc")).toContain("script-src 'none'");
@@ -137,14 +143,14 @@ describe("the servers of a thread", () => {
     show({}, source => {
       source.readDevelopmentServer = async () => ({ path: "/", status: 200, html: true, text: "<title>x</title><div id=root></div><script>go()</script>" });
     });
-    fireEvent.click(within(await screen.findByTestId("thread-server:6006")).getByText("预览"));
+    fireEvent.click(within(await server()).getByText("预览"));
     expect(await screen.findByText("这个页面的内容由脚本生成，这里看不到。")).toBeInTheDocument();
   });
 
   it("stops a server only after a second click, and only where the machine can", async () => {
     const source = show();
     const stop = vi.spyOn(source, "stopDevelopmentServer");
-    const row = await screen.findByTestId("thread-server:6006");
+    const row = await server();
     fireEvent.click(within(row).getByText("停止"));
     expect(stop).not.toHaveBeenCalled();
     fireEvent.click(within(row).getByText("停止"));
@@ -154,7 +160,7 @@ describe("the servers of a thread", () => {
 
   it("has no stop on macOS", async () => {
     show({ os: "macOS" });
-    expect(within(await screen.findByTestId("thread-server:6006")).queryByText("停止")).toBeNull();
+    expect(within(await server()).queryByText("停止")).toBeNull();
   });
 
   it("asks nothing while the machine has it turned off", () => {
@@ -162,7 +168,7 @@ describe("the servers of a thread", () => {
     show({ developmentPorts: { enabled: false } }, source => {
       source.developmentServers = async () => ((asked = true), []);
     });
-    expect(screen.queryByTestId("thread-servers")).toBeNull();
+    expect(screen.queryByTestId("thread-servers-toggle")).toBeNull();
     expect(asked).toBe(false);
   });
 });

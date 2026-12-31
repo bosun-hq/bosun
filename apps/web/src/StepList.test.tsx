@@ -8,7 +8,7 @@ const data = { steps: [{ text: "读代码", status: "completed" }, { text: "改�
 
 it("shows each step of the agent and how far it is", () => {
   render(<StepListCard item={stepListItem("p", "running", data, 1)!} />);
-  expect(screen.getByRole("region", { name: "任务清单" })).toHaveTextContent("1 / 3");
+  expect(screen.getByRole("region", { name: "任务清单，已完成 1 / 3" })).toBeInTheDocument();
   expect(screen.getAllByRole("listitem").map(step => step.dataset.state)).toEqual(["done", "running", "pending"]);
 });
 

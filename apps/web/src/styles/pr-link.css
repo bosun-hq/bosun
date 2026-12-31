@@ -20,3 +20,7 @@
 .pr-link-card__none { color: var(--description); font-size: 14px; line-height: 20px; }
 .pr-link-card__badges { display: flex; flex-wrap: wrap; gap: 6px; }
 .pr-link-card__open { align-self: flex-start; text-decoration: none; }
+.md-link__pr { display: inline-block; margin-right: 4px; vertical-align: -2px; color: var(--success); }
+.md-link__pr:is(.bosun-pr-row__icon--checks_failed) { color: var(--danger); }
+.md-link__pr:is(.bosun-pr-row__icon--merged) { color: var(--info-fg); }
+.md-link__pr:is(.bosun-pr-row__icon--closed) { color: var(--description); }

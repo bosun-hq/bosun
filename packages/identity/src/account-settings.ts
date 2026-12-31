@@ -40,9 +40,13 @@ const VALUES = {
   "settings.chat.defaultReplyTarget": ["thread", "subtask"],
 } as const;
 
+/** Whether the pages of agents get a public address, and the account's own key for here.now. */
+export const WEBSITE_SETTING_FIELD = "settings.publish.web";
+export interface WebsiteSetting { v: 1; auto: boolean; key?: string }
+
 export type ScalarAccountSettingField = keyof typeof VALUES;
-export type AccountSettingField = ScalarAccountSettingField | typeof USER_S3_SETTING_FIELD;
-export type AccountSettingValue = string | UserS3StorageConfig | null;
+export type AccountSettingField = ScalarAccountSettingField | typeof USER_S3_SETTING_FIELD | typeof WEBSITE_SETTING_FIELD;
+export type AccountSettingValue = string | UserS3StorageConfig | WebsiteSetting | null;
 export interface AccountSetting {
   field: AccountSettingField;
   value: AccountSettingValue;
@@ -91,6 +95,14 @@ function parseEnvelope(raw: unknown): AccountSettingEnvelope {
   return envelope;
 }
 
+function parseWebsiteSetting(value: unknown): WebsiteSetting | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { v, auto, key } = value as Record<string, unknown>;
+  if (v !== 1 || typeof auto !== "boolean") return undefined;
+  if (key === undefined) return { v, auto };
+  return typeof key === "string" && /^[A-Za-z0-9_-]{16,256}$/.test(key) ? { v, auto, key } : undefined;
+}
+
 function parseSetting(raw: unknown, author: string, reading = false): ReadSetting {
   const body = exactFields(raw, ["field", "value", "hlc"], "account setting");
   const field = str(body, "field");
@@ -100,6 +112,9 @@ function parseSetting(raw: unknown, author: string, reading = false): ReadSettin
     if (!reading && value !== null) {
       value = parseUserS3Config(value, { strict: true });
     }
+  } else if (field === WEBSITE_SETTING_FIELD) {
+    if (canonicalBytes(value).length > 16 * 1024) return fail("account setting value exceeds its size bound");
+    if (!reading && value !== null && !parseWebsiteSetting(value)) return fail("unsupported account setting value");
   } else {
     if (!Object.hasOwn(VALUES, field)) return fail("unknown account setting field", "unknown_setting");
     const allowed = VALUES[field as ScalarAccountSettingField] as readonly string[];
@@ -311,6 +326,12 @@ export function readUserS3StorageSetting(
   } catch {
     return { status: "unsupported" };
   }
+}
+
+/** Pages go public unless the account said no. What a newer version wrote counts as no. */
+export function readWebsiteSetting(settings: ReturnType<AccountSettingsProjection["snapshot"]>): WebsiteSetting {
+  const value = settings.get(WEBSITE_SETTING_FIELD)?.value ?? null;
+  return value === null ? { v: 1, auto: true } : parseWebsiteSetting(value) ?? { v: 1, auto: false };
 }
 
 /** One authenticated subscription, including paged catch-up and updates interleaved with pages. */

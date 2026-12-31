@@ -30,7 +30,7 @@ it("shows what the subtask's own session asks and answers it there", async () =>
 it("points to the right panel instead of asking twice", () => {
   const { card } = open();
   fireEvent.click(within(card).getByTestId("task-open:itm_sub_1"));
-  expect(within(card).getByTestId("task-open:itm_sub_1")).toHaveTextContent("正在右侧显示");
+  expect(card).toHaveTextContent("正在右侧显示");
   expect(within(card).getByTestId("subtask-approvals-in-split:itm_sub_1")).toHaveTextContent("1 条等你处理");
   expect(screen.getAllByTestId("approve-once:itm_sw_ap_1")).toHaveLength(1);
 });

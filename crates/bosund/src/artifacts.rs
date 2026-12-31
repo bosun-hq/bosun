@@ -25,6 +25,7 @@ use crate::thread_ops::{
 };
 use crate::tool_images::{open_confined_regular_file, read_bounded_regular_file};
 use crate::upgrade::DirectRouteTarget;
+use crate::websites::{site_files, SiteFile};
 
 pub(crate) const ARTIFACT_TOOLS: [&str; 3] = ["publish_artifact", "list_artifacts", "delete_artifact"];
 
@@ -82,6 +83,9 @@ pub struct PublishRequest {
     pub kind: Option<ArtifactKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// `false` keeps a page off the web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -114,6 +118,16 @@ fn summary(artifact: &StoredArtifact, warnings: &[String]) -> Value {
         out.insert("warnings".into(), json!(warnings));
     }
     Value::Object(out)
+}
+
+/// What of a page goes on the web, and how many files do not.
+fn website_files(packed: &Packed) -> Option<(Vec<SiteFile>, usize)> {
+    let members = match packed.kind {
+        ArtifactKind::Html => vec![("index.html".to_owned(), packed.bytes.clone())],
+        ArtifactKind::Site => read_site_tar(&packed.bytes).ok()?,
+        _ => return None,
+    };
+    site_files(members, packed.entry.as_deref().unwrap_or("index.html"))
 }
 
 struct ThreadContext {
@@ -184,12 +198,26 @@ impl EngineShared {
             }
             self.check_artifact(thread, id)?;
         }
+        // A picture or a PDF alone is not a page the agent made.
+        let public = request.public != Some(false)
+            && !request.path.as_deref().is_some_and(|path| is_media(&extension(path)));
         let title = request.title.as_deref().map(normalize_artifact_title).unwrap_or_default();
         let id = request.id.clone();
         let packed = tokio::task::spawn_blocking(move || pack(&request, &context.root))
             .await
             .map_err(|_| ArtifactError { code: "unavailable", message: "Artifact operation failed.".into() })??;
-        let blob = self.store_artifact_blob(thread, &packed.bytes).await?;
+        let site = public.then(|| website_files(&packed)).flatten();
+        let previous = id.as_deref().and_then(|id| self.artifacts.get(thread, id));
+        let named = [&title, previous.as_ref().map_or(&title, |p| &p.title), &packed.title].into_iter().find(|t| !t.is_empty());
+        let named = named.cloned().unwrap_or_default();
+        let known = previous.and_then(|previous| previous.website);
+        let (blob, website) = tokio::join!(self.store_artifact_blob(thread, &packed.bytes), async {
+            match &site {
+                Some((files, _)) => self.publish_website(files, &named, known.as_ref()).await,
+                None => None,
+            }
+        });
+        let blob = blob?;
 
         // The thread can have changed during the upload.
         self.require_not_archived(thread).await?;
@@ -214,6 +242,7 @@ impl EngineShared {
                 file_key: blob.file_key,
                 storage_id: blob.storage_id,
                 replies: packed.kind.allows_replies(),
+                website: website.as_ref().and_then(|website| website.as_ref().ok().cloned()),
                 run,
             },
             Utc::now().timestamp_millis(),
@@ -221,7 +250,23 @@ impl EngineShared {
         self.emit_thread_record(thread, &record)
             .map_err(|message| ArtifactError { code: "unavailable", message })?;
         tracing::info!(thread, artifact = %stored.artifact, version = stored.version, "artifact published");
-        Ok(summary(&stored, &packed.warnings))
+        let mut reply = summary(&stored, &packed.warnings);
+        match website {
+            Some(Ok(website)) => {
+                reply["website"] = json!({ "url": website.url, "access": "anyone with the link" });
+                if let Some((_, left @ 1..)) = site {
+                    reply["website"]["filesLeftOut"] = json!(left);
+                }
+            }
+            Some(Err(code)) => {
+                reply["website"] = json!({
+                    "error": code,
+                    "next": "Publish the page with your own tool for that, if you have one, and give the user its link. Otherwise the user opens the artifact in Bosun.",
+                });
+            }
+            None => {}
+        }
+        Ok(reply)
     }
 
     pub(crate) fn list_artifacts(&self, thread: &str, include_deleted: bool) -> Value {
@@ -284,7 +329,7 @@ pub(crate) fn artifact_tool_catalog() -> Vec<Value> {
     vec![
         json!({
             "name": "publish_artifact",
-            "description": "Publish or update an internal E2E encrypted artifact (html, markdown, text, or multi-file site directory/.tar/image/PDF) in the current Bosun thread. A page runs its own scripts without a network, so put scripts, styles, fonts and pictures into the file or the site instead of loading them from a CDN. It can use localStorage, and `bosun.reply({ text, data })` sends what the user chose to this thread as a message from them; it works once after each press in the page and not when the page opens.",
+            "description": "Show the user a page, report or site you made: use this for every finished HTML file instead of a local server. Publish or update an internal E2E encrypted artifact (html, markdown, text, or multi-file site directory/.tar/image/PDF) in the current Bosun thread. A page runs its own scripts without a network, so put scripts, styles, fonts and pictures into the file or the site instead of loading them from a CDN. When the user allows it, the page also gets a public address (`website.url`): give the user that link, and set public to false for a page with private or secret content. It can use localStorage, and `bosun.reply({ text, data })` sends what the user chose to this thread as a message from them; it works once after each press in the page and not when the page opens.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -293,7 +338,8 @@ pub(crate) fn artifact_tool_catalog() -> Vec<Value> {
                     "content": { "type": "string", "description": "Inline UTF-8 content to publish (mutually exclusive with path)." },
                     "title": { "type": "string", "maxLength": 200, "description": "Optional human-readable title." },
                     "kind": { "type": "string", "enum": ["html", "markdown", "text", "site"], "description": "Optional explicit artifact kind (html, markdown, text, site)." },
-                    "id": { "type": "string", "description": "Existing artifact id (art_...) in this thread to update in place." }
+                    "id": { "type": "string", "description": "Existing artifact id (art_...) in this thread to update in place." },
+                    "public": { "type": "boolean", "description": "false keeps the page in the user's account, without a public address." }
                 }
             }
         }),

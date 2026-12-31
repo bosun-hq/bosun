@@ -2,7 +2,7 @@
 // real account service. Build the daemon first with `cargo build` in crates/bosund.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, renameSync, rmdirSync } from "node:fs";
+import { mkdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { BlobTransfer } from "@bosun/crypto/blob-transfer";
@@ -10,7 +10,7 @@ import type { BlobReference } from "@bosun/crypto";
 import { fromB64u, type RecordBody } from "@bosun/protocol";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { relayUrl } from "../../apps/bosund/src/testing/e2e.ts";
-import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
+import { Daemon, hasRustDaemon, RUST_BOSUND, until } from "./rust-daemon/account-harness.ts";
 
 let daemon: Daemon;
 afterEach(async () => { await daemon?.cleanup(); });
@@ -209,6 +209,53 @@ describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
     await until(() => unsent() === 0, 20_000, "the upload");
     expect(Buffer.from(await fromStorage(client, thread, file)).equals(bytes)).toBe(true);
   }, 90_000);
+
+  for (const kind of ["before", "after"] as const) {
+    test(`an artifact of a thread from ${kind} the sign-in opens on every device, also one that never reached the storage`, async () => {
+      daemon = await Daemon.create({ paired: kind === "after", storage: true });
+      const { client } = daemon.fx;
+      daemon.start();
+      const { thread, original } = await threadOf(kind);
+      const page = "<!doctype html><h1>潮汐手记</h1>";
+      writeFileSync(join(daemon.project, "page.html"), page);
+      const cli = Bun.spawn([RUST_BOSUND, "artifact", "push", "page.html"],
+        { cwd: daemon.project, env: { ...daemon.env(), BOSUN_THREAD_ID: original }, stdout: "pipe", stderr: "pipe" });
+      expect(await new Response(cli.stderr).text()).toBe("");
+      const { item, data } = await client.waitFor(thread, body => body.kind === "artifact", "the artifact", 15_000);
+      const file = { size: data.bytes, blob: data.blob, fileKey: data.fileKey } as BlobReference;
+      await until(() => unsent() === 0, 10_000, "the upload");
+      const text = async () => Buffer.from(await fromStorage(client, thread, file)).toString();
+      expect(await text()).toBe(page);
+
+      // The machine that made it can hand it out as well.
+      const answer = await fromMachine(client, thread, `${item}/${item}`);
+      expect(answer.result).toMatchObject({ outcome: "accepted" });
+      expect(answer.bytes.toString()).toBe(page);
+      expect((await fromMachine(client, thread, `${item}/art_other`)).result).toMatchObject({ outcome: "rejected", reason: "not_found" });
+      expect(daemon.storage!.state.writes).toBe(1);
+      if (kind === "after") return;
+
+      // An earlier version forgot it instead of sending it. It is sent at the next start, whatever kind it has.
+      daemon.storage!.state.down = true;
+      writeFileSync(join(daemon.project, "notes.md"), "# 批注\n");
+      const again = Bun.spawn([RUST_BOSUND, "artifact", "push", "notes.md", "--id", item],
+        { cwd: daemon.project, env: { ...daemon.env(), BOSUN_THREAD_ID: original }, stdout: "pipe", stderr: "pipe" });
+      expect(await new Response(again.stderr).text()).toBe("");
+      const second = await client.waitFor(thread, body => body.kind === "artifact" && body.data.version === 2, "the second version", 15_000);
+      await daemon.stop();
+      {
+        using db = new Database(join(daemon.home, "eventlog.sqlite"));
+        expect(db.run("DELETE FROM unsent_blobs").changes).toBe(1);
+      }
+      daemon.storage!.state.down = false;
+      daemon.start();
+      const { bytes: size, blob, fileKey } = second.data;
+      await until(() => daemon.storage!.state.writes === 2, 20_000, "the upload after the start");
+      await until(() => unsent() === 0, 10_000, "nothing waits");
+      expect(Buffer.from(await fromStorage(client, thread, { size, blob, fileKey } as BlobReference)).toString()).toBe("# 批注\n");
+      expect((await fromMachine(client, thread, `${item}/${item}`)).bytes.toString()).toBe("# 批注\n");
+    }, 90_000);
+  }
 
   test("only the files of a message can be asked for", async () => {
     daemon = await Daemon.create({ storage: true });

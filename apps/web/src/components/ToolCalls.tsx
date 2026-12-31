@@ -49,13 +49,6 @@ export function StateMark({ state }: { state: CallState }) {
   );
 }
 
-function tileIcon(call: ToolCall): string | undefined {
-  if (call.thought) return undefined;
-  if (call.kind === "shell") return "terminal-prompt";
-  if (call.kind === "step") return call.app === "browser" ? "globe" : "monitor";
-  return undefined;
-}
-
 function CopyButton({ text, label }: { text: string; label: string }) {
   const [result, flash] = useFlash<"copied" | "failed">();
   const shown = result === "copied" ? "已复制" : result === "failed" ? "无法复制" : "复制";
@@ -118,7 +111,7 @@ function CallDetail({ call, state }: { call: ToolCall; state: CallState }) {
 
 const thoughtOf = (parts: readonly ThoughtPart[]): ThoughtRow => thoughtGroupRow(parts);
 
-function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn: boolean }) {
+function CallLine({ call, turn }: { call: ToolCall; turn: boolean }) {
   const [chosen, setChosen] = useState<boolean>();
   const thought = call.thought && thoughtOf(call.thought);
   const canOpen = !thought || opens(thought);
@@ -126,7 +119,6 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
   const state = callState(call, turn, thought?.mode === "streaming");
   const elapsed = useElapsed(state === "running" && !thought, call.startedAt);
   const exit = !call.noMatches && call.exitCode ? call.exitCode : undefined;
-  const icon = tileIcon(call);
   const { openFile, pictures } = useContext(MessageLinksContext);
   const file = openFile && call.path && call.kind !== "list" && call.kind !== "search" ? pathInProject(call.path, pictures?.projectRoot ?? "") : undefined;
   const line: ReactNode = thought
@@ -143,7 +135,6 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
   const row = (
     <>
       <StateMark state={state} />
-      {tiled && <span className="work-tile" data-empty={!icon || undefined}>{icon && <Icon name={icon} size={12} />}</span>}
       <span className="work-line__text">{line}</span>
       {call.noMatches && <span className="work-line__note">无匹配</span>}
       {exit && <span className="work-line__note work-line__note--bad">退出码 {exit}</span>}
@@ -244,7 +235,6 @@ function CallList({ calls, turn, auto = false, onClose }: { calls: readonly Tool
     const group = groups.get(call.id);
     return !group || group.id === call.id || groupOpen(group);
   });
-  const tiled = shown.some(tileIcon);
   const scrolls = listScrolls(visible.length);
 
   // The end is followed while the run goes on, unless the reader scrolled away from it.
@@ -281,7 +271,7 @@ function CallList({ calls, turn, auto = false, onClose }: { calls: readonly Tool
             <Chevron open={groupOpen(group)} />
           </button>
         )}
-        {(!group || groupOpen(group)) && <CallLine call={call} tiled={tiled} turn={turn} />}
+        {(!group || groupOpen(group)) && <CallLine call={call} turn={turn} />}
       </Fragment>
     );
   });
@@ -333,11 +323,9 @@ function Ticker({ calls }: { calls: readonly ToolCall[] }) {
   const call = work.find(c => c.id === state.shown) ?? work.at(-1);
   const elapsed = useElapsed(call !== undefined && callState(call, true) === "running", call?.startedAt);
   if (!call) return null;
-  const icon = tileIcon(call);
   return (
     <span className="work-ticker" key={call.id}>
       <StateMark state={callState(call, true)} />
-      {icon && <span className="work-tile"><Icon name={icon} size={12} /></span>}
       <span className="work-line__text">{callLabel(call)}</span>
       {elapsed && <span className="work-run__clock">{elapsed}</span>}
     </span>
@@ -431,6 +419,9 @@ export function useElapsed(active: boolean, from?: number): string {
   return active && elapsed >= 1000 ? thoughtDuration(elapsed) : "";
 }
 
+/** The mark of a run that goes on: four dots that take turns. */
+const Working = () => <span className="working" aria-hidden="true"><i /><i /><i /><i /></span>;
+
 /** Thinking after the calls of a run, in the line of the run. */
 function ThinkingNote({ label }: { label: string }) {
   const elapsed = useElapsed(true);
@@ -457,12 +448,13 @@ export function ThoughtLine({ row, live }: { row: Extract<WorkRow, { kind: "thou
   if (thought.mode === "none") return null;
   const clock = elapsed && <span className="work-run__clock">{elapsed}</span>;
   if (!opens(thought)) {
-    return <div className="work"><div className="work-run" data-thinking={streaming || undefined}><span className="work-run__sentence">{thought.label}</span>{clock}</div></div>;
+    return <div className="work"><div className="work-run" data-thinking={streaming || undefined}>{streaming && <Working />}<span className="work-run__sentence">{thought.label}</span>{clock}</div></div>;
   }
   const preview = streaming && !open ? liveThoughtPreview(thought.text) : undefined;
   return (
     <div className="work" data-testid={`thought:${row.id}`}>
       <button type="button" className="work-run" data-thinking={streaming || undefined} aria-expanded={open} onClick={() => setOpen(!open)}>
+        {streaming && <Working />}
         <span className="work-run__sentence">{thought.label}</span>
         {preview && <span className="work-run__preview">· {preview}</span>}
         {clock}
@@ -478,6 +470,7 @@ export function ThinkingLine({ label = "思考中" }: { label?: string }) {
   const elapsed = useElapsed(true);
   return (
     <div className="work-run" data-thinking="true" data-testid="thread-running-indicator">
+      <Working />
       <span className="work-run__sentence">{label}</span>
       {elapsed && <span className="work-run__clock">{elapsed}</span>}
     </div>

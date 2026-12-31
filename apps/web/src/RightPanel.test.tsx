@@ -151,6 +151,7 @@ describe("浏览器", () => {
 
   it("shows the page of a server from the list, and of another one", async () => {
     await show();
+    fireEvent.click(await screen.findByTestId("thread-servers-toggle"));
     fireEvent.click(within(await screen.findByTestId("thread-server:6006")).getByText("预览"));
     expect(await within(pane()).findByTitle(":6006 的首页")).toHaveAttribute("sandbox", "");
     fireEvent.change(within(pane()).getByLabelText("服务"), { target: { value: "8000" } });

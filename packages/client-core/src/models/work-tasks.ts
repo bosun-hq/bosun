@@ -20,6 +20,7 @@ import { incomingTaskTitle, type IncomingTask } from "./incoming-tasks.ts";
 import { currentMachines } from "./machine-roster.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
+import { STAGE_ASK_LABEL, stageAsks } from "./stages.ts";
 import { isNotStarted } from "./task-marks.ts";
 import { openTickets, type ProjectTicket } from "./thread-brief.ts";
 
@@ -216,7 +217,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   for (const item of input.attentionItems) {
     // A waiting subtask has its own row, which also holds the way to answer it.
     // So does a task another machine sent.
-    if (subtaskIds.has(item.itemId) || item.kind === "task_request") continue;
+    if (subtaskIds.has(item.itemId) || item.kind === "task_request" || item.kind === "stage") continue;
     push(attentionByThread, item.threadId, {
       id: item.id,
       label: REQUEST_LABEL[item.kind],
@@ -327,7 +328,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const failed = subtask.state === "failed" || subtask.state === "not_started";
     const settled = failed && parent !== undefined && parent.updatedAt > subtask.updatedAt;
     const said = child?.workStatus;
-    const itself = subtaskWorkStatus(subtask.state);
+    const asks = stageAsks(subtask);
+    const itself = asks ? "needs_you" : subtaskWorkStatus(subtask.state);
     const over = itself === "done" || itself === "ended";
     const own: WorkTaskStatus = said?.value === "done" && (failed || itself === "ended")
       ? "done"
@@ -341,7 +343,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       const owner = parent?.id ?? subtask.parentThreadId;
       openSubtasksByParent.set(owner, (openSubtasksByParent.get(owner) ?? 0) + 1);
     }
-    const note = SUBTASK_NOTE[subtask.state];
+    const note = asks ? STAGE_ASK_LABEL[asks] : SUBTASK_NOTE[subtask.state];
     const group = (child && groupOf(child)) ?? (parent && groupOf(parent));
     const latest = (failed ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary;
     const attempts = (earlierAttempts.get(subtask.id) ?? [])

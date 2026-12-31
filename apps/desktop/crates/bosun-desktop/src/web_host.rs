@@ -1217,6 +1217,7 @@ enum DesktopBridgeAction {
         #[serde(rename = "threadId")]
         thread_id: String,
         path: Option<String>,
+        base: Option<String>,
     },
     ReadProjectFile {
         #[serde(rename = "threadId")]
@@ -1461,6 +1462,13 @@ enum DesktopBridgeAction {
         on_limit: Option<String>,
         #[serde(default)]
         subtasks: Option<bool>,
+    },
+    SetWebsiteChoice {
+        #[serde(default)]
+        auto: Option<bool>,
+        /// An empty key removes it.
+        #[serde(default)]
+        key: Option<String>,
     },
     ReplaceMachines {
         changes: bosun_client_core::Replacements,
@@ -2015,8 +2023,8 @@ async fn handle_bridge_action(
         DesktopBridgeAction::GitHubCommand { thread_id, command } => {
             ClientAction::GitHubCommand { thread_id, command }
         }
-        DesktopBridgeAction::ReadWorkspace { thread_id, path } => {
-            ClientAction::ReadWorkspace { thread_id, path }
+        DesktopBridgeAction::ReadWorkspace { thread_id, path, base } => {
+            ClientAction::ReadWorkspace { thread_id, path, base }
         }
         DesktopBridgeAction::ReadProjectFile { thread_id, path, list, whole } => {
             ClientAction::ReadProjectFile { thread_id, path, list, whole }
@@ -2277,6 +2285,7 @@ async fn handle_bridge_action(
         DesktopBridgeAction::LeaveAccountForLocalUse => ClientAction::LeaveAccountForLocalUse,
         DesktopBridgeAction::UnlockEarlierSignIn => ClientAction::UnlockEarlierSignIn,
         DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
+        DesktopBridgeAction::SetWebsiteChoice { auto, key } => ClientAction::SetWebsiteChoice { auto, key },
         DesktopBridgeAction::ReplaceMachines { changes } => ClientAction::ReplaceMachines(changes),
         DesktopBridgeAction::TestStorage { draft, rotate_only } => ClientAction::TestStorage { draft, rotate_only },
         DesktopBridgeAction::SaveStorage { draft, rotate_only } => ClientAction::SaveStorage { draft, rotate_only },

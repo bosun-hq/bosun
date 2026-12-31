@@ -309,10 +309,12 @@ describe("records, approvals and commands use the list", () => {
     const user = { ...attempt, thread: "thr_parent", origin: "user" };
     const cancel = { op: "task_cancel", ...user };
     const reopen = { op: "task_reopen", ...user, chain: "chain_1" };
+    const merge = { op: "task_integrate", ...user, action: "merge", head: "a".repeat(40), target: "refs/heads/main" };
+    const stages = { op: "task_stages_set", thread: "thr_parent", level: "auto", origin: "user" };
     const machine = { op: "task_cancel", ...attempt, reason: "requested" };
     const build = (from: DeviceIdentity, body: { op: string }) =>
       buildCommand({ list, from, to: mini.device, id: "cmd_1", body });
-    for (const body of [cancel, reopen]) {
+    for (const body of [cancel, reopen, merge, stages]) {
       expect(openCommand(build(mac, body), { list, me: mini }).body).toMatchObject(body);
       expect(code(() => openCommand(build(vm, body), { list, me: mini }))).toBe("not_client");
       expect(code(() => openCommand(build(mac, body), { list: behind, me: mini }))).toBe("list_behind");

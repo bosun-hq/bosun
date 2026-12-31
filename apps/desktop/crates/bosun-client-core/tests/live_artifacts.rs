@@ -712,6 +712,7 @@ async fn artifact_cards_follow_verified_records_and_only_move_forward() {
             version: 1,
             deleted: false,
             replies: false,
+            website: None,
             ts_ms: 1_765_000_100_001,
         }]
     );

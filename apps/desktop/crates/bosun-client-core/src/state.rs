@@ -276,6 +276,9 @@ pub struct ThreadProjectView {
     /// The ticket that this thread was started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_id: Option<String>,
+    /// When its machine asks about the stages of its subtasks: `each`, `merge` or `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages: Option<String>,
     /// On a main chat: each `project_ticket` as recorded, with the time in `ts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tickets: Vec<serde_json::Value>,
@@ -796,6 +799,9 @@ pub enum TimelineItemView {
         /// Its page may send messages to the thread.
         #[serde(default)]
         replies: bool,
+        /// The public address of this version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        website: Option<String>,
         ts_ms: i64,
     },
     Notice {
@@ -1200,6 +1206,9 @@ pub struct SettingsView {
     /// Absent until the settings of the account were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<UsageLimitChoice>,
+    /// Absent until the settings of the account were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<WebsiteChoice>,
     /// Which old enrollments of a computer a newer one replaced.
     #[serde(default, skip_serializing_if = "Replacements::is_empty")]
     pub machine_replacements: Replacements,
@@ -1254,6 +1263,15 @@ pub struct StorageConfigView {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_rotated_at: Option<u64>,
+}
+
+/// Whether the pages that agents make get a public address by themselves, and with whose key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebsiteChoice {
+    pub auto: bool,
+    /// The account has its own key for here.now. The key stays in the engine.
+    pub own_key: bool,
 }
 
 /// What the account wants to happen when work reaches a usage limit.

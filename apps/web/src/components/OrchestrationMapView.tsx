@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Monitor, Plus, Server } from "lucide-react";
 import {
+  stageAsks,
   formatRelativeTime,
   canReopenSubtask,
   canRetrySubtask,
@@ -18,6 +19,7 @@ import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ActionButton, Button } from "./kit.tsx";
 import { ReplyField } from "./SubtaskCard.tsx";
 import { SubtaskRetryDialog } from "./SubtaskRetryDialog.tsx";
+import { stageLook, SubtaskStage } from "./SubtaskStages.tsx";
 
 export const TILE_W = 220;
 const TILE_MARGIN = 24;
@@ -75,6 +77,16 @@ export function subtaskStateLabel(state: SubtaskState): string {
       return "已取消";
   }
 }
+
+/** The state of its commits, once they are what the subtask waits for. */
+const stageDotTone = (task: SubtaskItem): TaskDotTone | undefined => {
+  switch (stageLook(task)?.tone) {
+    case "warning": return "attention";
+    case "danger": return "failed";
+    case "info": return "progress";
+    default: return undefined;
+  }
+};
 
 export function dotBgColor(tone: TaskDotTone): string {
   switch (tone) {
@@ -427,7 +439,7 @@ function buildOrchestrationGraphs(
         const nodeId = taskNodeId(st);
         if (taskNodes.has(nodeId)) continue;
         const m = (st.machineId ? machineById.get(st.machineId) : undefined) ?? machineByName.get(st.machine);
-        const needsYou = st.state === "waiting_approval" || st.state === "waiting_input";
+        const needsYou = st.state === "waiting_approval" || st.state === "waiting_input" || stageAsks(st) !== undefined;
         const node: TaskMapNode = {
           kind: "task",
           id: nodeId,
@@ -440,8 +452,8 @@ function buildOrchestrationGraphs(
           runtime: st.runtime,
           needsYou,
           running: st.state === "running",
-          dot: subtaskDotTone(st.state),
-          stateLabel: subtaskStateLabel(st.state),
+          dot: stageDotTone(st) ?? subtaskDotTone(st.state),
+          stateLabel: stageLook(st)?.label ?? subtaskStateLabel(st.state),
           task: st,
           dispatcher,
           after: [],
@@ -1105,6 +1117,16 @@ export function OrchestrationMapView({
                     "派出",
                     graph.edges.filter(e => e.from === selectedNode.id && e.kind === "dispatch").map(e => e.to),
                   )
+                )}
+
+                {selectedNode.kind === "task" && (
+                  <SubtaskStage
+                    key={selectedNode.task.id}
+                    task={selectedNode.task}
+                    siblings={subtasks.filter(other => other.parentThreadId === selectedNode.task.parentThreadId)}
+                    source={source}
+                    inPanel
+                  />
                 )}
 
                 <div data-testid="task-map-actions" style={{ display: "flex", flexDirection: "column", gap: 10 }}>

@@ -1,11 +1,10 @@
 import React, { useState } from "react";
 import type { PendingAttachment } from "@bosun/client-core";
 import { cancelUpload, startUpload, useAttachmentUploads, type UploadAttachment, type UploadState } from "../state/attachment-uploads.ts";
-import type { Picture } from "../state/pictures.ts";
+import { noteSize, type Picture } from "../state/pictures.ts";
 import { FileTile } from "./FileCard.tsx";
 import { formatFileSize } from "./file-kind.ts";
 import { Icon } from "./Icon.tsx";
-import { Spinner } from "./kit.tsx";
 import { Lightbox } from "./Lightbox.tsx";
 
 export type SendState = "idle" | "sending" | "failed";
@@ -39,9 +38,10 @@ function AttachmentChip({ attachment, state, upload, onRetry, onRemove }: {
       role="group"
       data-testid={`attachment-chip:${name}`}
       data-upload={upload?.phase}
+      data-busy={busy || undefined}
       aria-label={`${name}，${status}`}
       title={name}
-      className={`bosun-attachment${failed || state === "failed" || attachment.lost ? " bosun-attachment--failed" : ""}`}
+      className={`bosun-attachment${picture ? " bosun-attachment--picture" : ""}${failed || state === "failed" || attachment.lost ? " bosun-attachment--failed" : ""}`}
     >
       {picture ? (
         <button
@@ -51,14 +51,13 @@ function AttachmentChip({ attachment, state, upload, onRetry, onRemove }: {
             setOpen({ url: previewUrl, blob: blob!, width: image.naturalWidth, height: image.naturalHeight });
           }}
         >
-          <img className="bosun-attachment__thumb" src={previewUrl} alt="" onError={() => setBroken(true)} />
+          <img className="bosun-attachment__thumb" src={previewUrl} alt="" onError={() => setBroken(true)} onLoad={({ currentTarget }) => noteSize(attachment.id, currentTarget.naturalWidth, currentTarget.naturalHeight)} />
         </button>
       ) : <FileTile name={name} />}
       <span className="bosun-attachment__text">
         <span className="bosun-attachment__name">{name}</span>
         <span className="bosun-attachment__status">{status}</span>
       </span>
-      {busy && <Spinner size={14} />}
       {failed && (
         <button type="button" className="bosun-attachment__retry" aria-label={`重新上传 ${name}`} title="重新上传" onClick={onRetry}>
           <Icon name="refresh" size={14} />
