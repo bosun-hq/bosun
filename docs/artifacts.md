@@ -252,7 +252,7 @@ NSH <WebView src="http://127.0.0.1:<port>/s/<token>/shell" incognito>
    - 自动注入 `--background`、`--surface`、`--border`、`--text-title`、`--text-body`、`--text-subtitle`、`--text-description`、`--primary`、`--success`、`--warning`、`--danger`、`--info` 以及 `--font-sans`、`--font-mono`、`color-scheme`，让 Agent 编写的 HTML 页面无需手写样式即可融入 Bosun 浅色/深色视觉体系。
 5. **批注（仅桌面宽度的 React 界面）**：运行中的 `html`/`site` 产物右下角有「批注列表」和「添加批注」。
    - 进入批注模式后可以点击元素、划选文字或拖动框选；按住 ⌘/Ctrl 点击可以给同一条批注再选几处，最多 20 处。悬停时元素高亮，名称跟着鼠标走。
-   - 工具条可以暂停动画、隐藏标记、复制未解决的批注、清空当前版本的批注（可撤销）。暂停对 CSS 动画、过渡、视频和用 `requestAnimationFrame` 画的内容有效，对 `setInterval`/`setTimeout` 无效；退出批注模式会自动恢复播放。
+   - 工具条可以暂停动画、隐藏标记、复制未解决的批注、清空当前版本的批注（可撤销）。暂停对 CSS 动画、过渡、视频，以及用 `requestAnimationFrame`、`setInterval`、`setTimeout` 驱动的内容有效：到期的 `setTimeout` 等恢复后再执行，`setInterval` 跳过暂停期间的次数。页面里其他用途的定时器也会一起暂停。GIF 图片不会停。退出批注模式会自动恢复播放。
    - 选点、框选、选字和标记定位由注入页面的 `page-script.js` 完成，界面在 `AnnotatedFrame.tsx`，消息校验在 `artifact/annotation.ts`。页面消息必须来自当前 iframe、带有本次运行的 `pass`，且坐标、长度和类型都合法。
    - 位置保存为选择器加元素内的比例；文字保存为所在元素、原文（最多 300 字）和起始位置。都不保存屏幕坐标。找不到时显示「原位置已失效」，不会自动挪到别的元素上。
    - 「评论」只保存。「发给 Agent」用既有的 `artifact_reply` 发一次到产物所属线程，`data.kind` 为 `artifact_annotation`；页面自己的 `bosun.reply` 不能使用这个 `kind`。

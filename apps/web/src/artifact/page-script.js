@@ -6,6 +6,7 @@
   const clock = performance.now.bind(performance);
   const nextFrame = window.requestAnimationFrame.bind(window);
   const dropFrame = window.cancelAnimationFrame.bind(window);
+  const later = window.setTimeout.bind(window);
   const send = message => { if (hosted) app.postMessage(message, "*"); };
   const failure = (code, text) => Object.assign(new Error(text), { code });
 
@@ -198,8 +199,9 @@
     return undefined;
   };
 
-  // --- Standing still, so that a part that moves can be pointed at: animations, videos, and what is drawn frame by frame.
-  const still = { on: false, frames: new Map(), animations: new Set(), videos: new Set() };
+  // --- Standing still, so that a part that moves can be pointed at: animations, videos, and what is drawn frame by frame or
+  // from a timer. Only the page's own timers wait, never those of this script.
+  const still = { on: false, frames: new Map(), timers: new Map(), animations: new Set(), videos: new Set() };
   if (hosted) {
     window.requestAnimationFrame = callback => {
       if (typeof callback !== "function") return nextFrame(callback);
@@ -210,6 +212,24 @@
       still.frames.delete(id);
       dropFrame(id);
     };
+    // A timeout that comes due runs afterwards. An interval leaves its turns out, or they would all come at once.
+    const repeat = window.setInterval.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+      if (typeof callback !== "function") return later(callback, delay, ...args);
+      const run = () => callback.apply(window, args);
+      const id = later(() => { if (still.on) still.timers.set(id, run); else run(); }, delay);
+      return id;
+    };
+    window.setInterval = (callback, delay, ...args) =>
+      typeof callback === "function" ? repeat(() => { if (!still.on) callback.apply(window, args); }, delay) : repeat(callback, delay, ...args);
+    // Either one ends both kinds, as in any page.
+    for (const name of ["clearTimeout", "clearInterval"]) {
+      const end = window[name].bind(window);
+      window[name] = id => {
+        still.timers.delete(Number(id));
+        end(id);
+      };
+    }
   }
   const freeze = () => {
     if (!still.on) return;
@@ -234,10 +254,12 @@
     still.videos.clear();
     nextFrame(time => {
       if (still.on) return;
-      for (const [id, callback] of [...still.frames]) {
-        // One that ran before may have cancelled it.
-        if (!still.frames.delete(id)) continue;
-        try { callback(time); } catch (error) { reportError(error); }
+      for (const held of [still.timers, still.frames]) {
+        for (const [id, callback] of [...held]) {
+          // One that ran before may have cancelled it.
+          if (!held.delete(id)) continue;
+          try { callback(time); } catch (error) { reportError(error); }
+        }
       }
     });
   };
@@ -291,7 +313,7 @@
       const rect = anchor.type === "region" ? { x, y, w: anchor.w * r.width, h: anchor.h * r.height } : box(r);
       return { id, state: visible(target, x, y, Boolean(range)) ? "shown" : "hidden", x, y, rect, ...(range && { lines: linesOf(range) }) };
     });
-    if (missing) setTimeout(moved, SEARCH_MS);
+    if (missing) later(moved, SEARCH_MS);
     const said = JSON.stringify(places);
     if (said !== annotate.told) tell("places", { places });
     annotate.told = said;
