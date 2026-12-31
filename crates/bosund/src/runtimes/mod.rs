@@ -1101,8 +1101,13 @@ fn surplus_claude(sessions: &HashMap<String, ManagedSession>) -> Vec<Arc<dyn Run
     idle.iter().skip(KEPT_CLAUDE).map(|s| Arc::clone(&s.adapter)).collect()
 }
 
+/// How many threads keep their process for longer, and how many times longer. The next message of a
+/// conversation that goes on does not wait for a start then.
+const KEPT_RECENT: usize = 4;
+const RECENT_FACTOR: u32 = 6;
+
 /// Supervises active per-thread runtime subprocesses and releases idle ones after `idle_timeout`
-/// (default 5 minutes), preserving each thread's `native_session_id` for seamless `--resume` /
+/// (default 5 minutes, and 30 for the threads used last), preserving each thread's `native_session_id` for seamless `--resume` /
 /// `thread/resume` / `session/resume` on the next message.
 pub struct IdleSupervisor {
     idle_timeout: Duration,
@@ -1192,15 +1197,18 @@ impl IdleSupervisor {
         map.len()
     }
 
-    /// Shuts down every idle subprocess that has been inactive longer than `idle_timeout`
+    /// Shuts down every idle subprocess that has been inactive for too long
     /// while NOT currently executing a turn. Returns the released `(thread_id, native_session_id)` pairs.
     pub async fn reap_idle(&self) -> Vec<(String, RuntimeId, Option<String>)> {
         let now = Instant::now();
         let mut to_release = Vec::new();
         {
             let map = self.sessions.lock().await;
-            for (tid, session) in map.iter() {
-                if !session.in_turn && now.duration_since(session.last_activity) >= self.idle_timeout {
+            let mut idle: Vec<_> = map.iter().filter(|(_, session)| !session.in_turn).collect();
+            idle.sort_by_key(|(_, session)| std::cmp::Reverse(session.last_activity));
+            for (place, (tid, session)) in idle.into_iter().enumerate() {
+                let limit = if place < KEPT_RECENT { self.idle_timeout * RECENT_FACTOR } else { self.idle_timeout };
+                if now.duration_since(session.last_activity) >= limit {
                     to_release.push((
                         tid.clone(),
                         session.runtime,
@@ -1371,7 +1379,7 @@ mod tests {
             .await;
         sup.mark_turn_started("thr_busy").await;
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(260)).await;
         let released = sup.reap_idle().await;
 
         assert_eq!(released.len(), 1);
@@ -1386,6 +1394,17 @@ mod tests {
             sup.remembered_native_session("thr_idle").await.as_deref(),
             Some("claude_sess_42")
         );
+    }
+
+    #[tokio::test]
+    async fn the_threads_used_last_keep_their_process_for_longer() {
+        let sup = IdleSupervisor::new(Duration::from_millis(100));
+        for n in 0..=KEPT_RECENT {
+            sup.register(format!("thr_{n}"), FakeAdapter::new(RuntimeId::Codex, "codex"), None).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let released: Vec<String> = sup.reap_idle().await.into_iter().map(|(thread, ..)| thread).collect();
+        assert_eq!(released, ["thr_0"]);
     }
 
     #[test]

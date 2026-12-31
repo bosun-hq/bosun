@@ -72,23 +72,19 @@ describe.skipIf(!canRunReplicas)("failures of a replica, Redis or PostgreSQL", (
     await until(() => both.row()?.online, 10_000, "the machine online");
   }, 90_000);
 
-  test("PostgreSQL goes away: the replicas end, and restarted ones wait for it and take over", async () => {
-    const { cluster, both, thread, web, machine, routes } = await setup();
+  test("PostgreSQL goes away: the replicas stay but take no traffic, a new one waits, and all go on when it is back", async () => {
+    const { cluster, both, thread, routes } = await setup();
     delete routes.web.replica;
     delete routes.machine.replica;
     cluster.postgres.cut();
-    // Without its lease a replica cannot know whether it may still write.
-    expect(await Promise.all([web.exited, machine.exited])).toEqual([1, 1]);
-    for (const { name } of [web, machine]) cluster.api.remove(name);
-    // The platform starts them again.
-    const restarted = await Promise.all([cluster.start("api", { waitReady: false }), cluster.start("api", { waitReady: false })]);
-    await until(() => restarted.every(({ logs }) => logs.some(line => line.includes("waiting_for_postgres"))), 10_000, "both waiting");
-    for (const { port } of restarted) expect((await fetch(`http://127.0.0.1:${port}/health/live`)).status).toBe(200);
-    expect(cluster.api.ready()).toEqual([]);
+    const added = await cluster.start("api", { waitReady: false });
+    await until(() => added.logs.some(line => line.includes("waiting_for_postgres")), 20_000, "the new one waiting");
+    await until(() => cluster.api.ready().length === 0, 15_000, "no replica ready");
+    for (const { port } of cluster.replicas("api")) expect((await fetch(`http://127.0.0.1:${port}/health/live`)).status).toBe(200);
     const pending = sendUntilTaken(both, thread, "written meanwhile");
     cluster.postgres.heal();
     const at = performance.now();
-    await until(() => cluster.api.ready().length === 2, 10_000, "both ready");
+    await until(() => cluster.api.ready().length === 3, 10_000, "all ready");
     expect(performance.now() - at).toBeLessThan(5000);
     await pending;
     await until(() => both.answers(thread).length === 2, 20_000, "the answer");

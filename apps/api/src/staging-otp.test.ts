@@ -160,7 +160,7 @@ async function checkTesterClaims(databaseUrl?: string) {
   }));
   const options = { dbPath: ":memory:", hostname: "127.0.0.1", pairIpHeader: "x-fixture-ip", now: () => clockMs,
     accountAuth: { ...accountAuth, rateLimit: true, stagingFixedOtp: true, testerOtp: cfg } };
-  const relay = databaseUrl ? await startPostgresAccount(options, databaseUrl, () => {}) : startRelay(options);
+  const relay = databaseUrl ? await startPostgresAccount(options, databaseUrl) : startRelay(options);
   try {
     await relay.ready;
     let ip = 0;

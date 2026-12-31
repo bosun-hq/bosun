@@ -15,7 +15,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { emailOTP } from "better-auth/plugins";
 import { Store } from "./store.ts";
 import type { PgStore } from "./pg-store.ts";
-import { pgAccountDb, pgRelayAccount } from "./pg-account-db.ts";
+import { pgAccountDb } from "./pg-account-db.ts";
 import { sqliteAuthSchema } from "./sqlite-accounts-schema.ts";
 import { pgAuthAdapter } from "./pg-auth-adapter.ts";
 import { RECOVERY_ROTATE_ABORT_PATH, RECOVERY_ROTATE_PATH, recoveryError } from "./recovery-admission.ts";
@@ -148,7 +148,7 @@ const iso = (at: number | undefined) => at === undefined || at > 8.64e15 ? "—"
 export function relayAccount(store: Store, account: string): RelayAccount | null;
 export function relayAccount(store: Store | PgStore, account: string): Awaitable<RelayAccount | null>;
 export function relayAccount(store: Store | PgStore, account: string): Awaitable<RelayAccount | null> {
-  if (!(store instanceof Store)) return pgRelayAccount(store.db, account);
+  if (!(store instanceof Store)) return store.relayAccount(account);
   return store.db.query<RelayAccount, [string]>("SELECT * FROM relay_accounts WHERE accountId = ?").get(account);
 }
 
@@ -417,7 +417,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     ],
   });
 
-  const ready = (async () => {
+  const prepare = async () => {
     if (pg) return pg.init();
     const { db } = sqlite!;
     // Keep the original SQLite table creation and upgrades for existing development databases.
@@ -460,7 +460,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         WHEN EXISTS (SELECT 1 FROM relay_accounts WHERE userId = NEW.userId AND disabled = 1)
         BEGIN SELECT RAISE(ABORT, 'Account disabled'); END`);
     })();
-  })();
+  };
+  let ready = prepare();
+  ready.catch(() => {});
+  /** Prepares the database again: another API may have changed the policy that is stored there, or the first try failed. */
+  const prepareAgain = () => ready = prepare();
 
   async function smallJson(req: Request, contentType = "application/json", limit = MAX_GENESIS): Promise<{ text: string } | "too_large" | "invalid"> {
     if (req.headers.get("Content-Type")?.split(";")[0] !== contentType || !req.body) return "invalid";
@@ -1721,5 +1725,5 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return reject("not_found", 404);
   }
 
-  return { fetch, ready, pruneVaults };
+  return { fetch, get ready() { return ready; }, prepareAgain, pruneVaults };
 }

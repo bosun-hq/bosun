@@ -1298,6 +1298,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       message?: { target: string; threadId: ThreadId; text: string; files: number; answers?: QuestionReply };
       /** The relay keeps the command for its target. */
       stored?: boolean;
+      onStored?: () => void;
       /** Set for a file read, whose content arrives in frames beside the result. */
       file?: FileResultCollector;
     }
@@ -2643,7 +2644,10 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     if ((type === "queued" || type === "cmd_ack") && typeof msg.id === "string") {
       await this.localStore.acknowledge(msg.id);
       const command = this.pendingCommands.get(msg.id);
-      if (command) command.stored = true;
+      if (command && !command.stored) {
+        command.stored = true;
+        command.onStored?.();
+      }
       await this.parkMessage(msg.id);
       return;
     }
@@ -4921,7 +4925,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     target: string,
     body: { op: string; [k: string]: unknown },
     threadId?: string,
-    options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest; onSent?: () => void },
+    options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest; onSent?: () => void; onStored?: () => void },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.online) {
@@ -4950,7 +4954,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       const message = body.op === "send" && threadId && typeof body.text === "string"
         ? { target, threadId, text: body.text, files: Array.isArray(body.attachments) ? body.attachments.length : 0, ...(body.answers ? { answers: body.answers as QuestionReply } : {}) }
         : undefined;
-      this.pendingCommands.set(id, { resolve, reject, timer, durable: persistOutbox, ...(message ? { message } : {}), ...(options?.file ? { file: new FileResultCollector(envelope, options.file) } : {}) });
+      this.pendingCommands.set(id, { resolve, reject, timer, durable: persistOutbox, ...(message ? { message } : {}), ...(options?.onStored ? { onStored: options.onStored } : {}), ...(options?.file ? { file: new FileResultCollector(envelope, options.file) } : {}) });
     });
     if (persistOutbox) {
       await this.localStore.enqueue({
@@ -5044,7 +5048,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     return run;
   }
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply, onStored?: () => void): Promise<void> {
     await this.mover.deliver(threadId, async target => {
       await this.signDispatchAndAwaitAck(this.writerOf(target), {
         op: "send",
@@ -5055,11 +5059,11 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         ...(answers && target === threadId ? { answers } : {}),
         ...await this.uploadAttachments(target, attachments),
         ...this.projectContexts.forMessage(target),
-      }, target);
+      }, target, { ...(onStored && { onStored }) });
     });
   }
 
-  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply, onStored?: () => void): Promise<void> {
     await this.mover.deliver(threadId, async (target, moved) => {
       // The run this was meant for ended with the move.
       const delivery = moved ? { delivery: "new" } : { delivery: "steer", expectedRun: this.activeRunOf(target) };
@@ -5071,11 +5075,11 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         ...(answers && target === threadId ? { answers } : {}),
         ...await this.uploadAttachments(target, attachments),
         ...this.projectContexts.forMessage(target),
-      }, target);
+      }, target, { ...(onStored && { onStored }) });
     });
   }
 
-  async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+  async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], onStored?: () => void): Promise<void> {
     await this.mover.deliver(threadId, async target => {
       await this.signDispatchAndAwaitAck(this.writerOf(target), {
         op: "send",
@@ -5084,7 +5088,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         text,
         ...await this.uploadAttachments(target, attachments),
         ...this.projectContexts.forMessage(target),
-      }, target);
+      }, target, { ...(onStored && { onStored }) });
     });
   }
 

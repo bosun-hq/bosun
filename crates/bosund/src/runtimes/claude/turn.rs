@@ -46,6 +46,7 @@ pub(super) struct Turn {
     open_text: Option<String>,
     text: String,
     tools: HashMap<String, (String, Option<String>)>,
+    writing: writing::Writing,
     hidden_calls: HashSet<String>,
     /// Calls that change the step list, until their result arrives.
     plan_calls: HashMap<String, (String, Value)>,
@@ -83,6 +84,7 @@ impl Turn {
             open_text: None,
             text: String::new(),
             tools: HashMap::new(),
+            writing: writing::Writing::default(),
             hidden_calls: HashSet::new(),
             plan_calls: HashMap::new(),
             plan: plan::Plan::default(),
@@ -149,6 +151,9 @@ impl Turn {
         if message["type"] == "rate_limit_event" {
             // The last word counts: Claude can go on after a window was full.
             self.ending.rejected = Rejected::read(&message["rate_limit_info"]);
+        }
+        if message["type"] == "user" || message["event"]["type"] == "message_start" {
+            self.abandon_writing();
         }
         if message["type"] == "user" {
             self.tool_results(message);
@@ -228,6 +233,12 @@ impl Turn {
                         native: None,
                         images: Vec::new(),
                     });
+                }
+                ClaudeStreamLine::FileCallStart { index, call_id, name } => self.writing.start(index, call_id, name),
+                ClaudeStreamLine::FileCallInput { index, json } => {
+                    if let Some(piece) = self.writing.add(index, &json) {
+                        self.file_call(piece.call_id, piece.name, &piece.input, piece.first);
+                    }
                 }
                 ClaudeStreamLine::ToolUse { call_id, name, input } => self.tool_use(call_id, name, input),
                 ClaudeStreamLine::RateLimit { window, remaining, reset_at, limited } => {
@@ -315,11 +326,32 @@ impl Turn {
         }
     }
 
-    fn tool_use(&mut self, call_id: String, name: String, input: Value) {
+    fn acts(&mut self) {
         self.end_thinking();
         self.open_text = None;
         self.auth_retries = 0;
         self.ending.executed = true;
+    }
+
+    fn file_call(&mut self, call_id: String, name: String, input: &Value, first: bool) {
+        self.acts();
+        let mut input = file_change_input(&name, input, &self.cwd);
+        self.send(if first {
+            TurnEvent::ToolCallStarted { call_id, name, kind: "file_change".to_owned(), input }
+        } else {
+            TurnEvent::FileChangeUpdated { call_id, changes: input["changes"].take() }
+        });
+    }
+
+    /// The stream broke off, and Claude Code asks again with another call.
+    fn abandon_writing(&mut self) {
+        for (call_id, name) in self.writing.abandon() {
+            self.send(TurnEvent::ToolCallCompleted { call_id, name, output: Value::Null, is_error: true, diff: None });
+        }
+    }
+
+    fn tool_use(&mut self, call_id: String, name: String, input: Value) {
+        self.acts();
         let kind = classify_claude_tool(&name);
         match kind {
             "plan" => {
@@ -334,10 +366,14 @@ impl Turn {
                     self.send(event);
                 }
             }
-            _ => {
+            "file_change" => {
+                let first = !self.writing.finish(&call_id);
+                self.file_call(call_id.clone(), name.clone(), &input, first);
                 let diff = compute_claude_file_diff(&name, &input, &self.cwd);
+                self.tools.insert(call_id, (name, diff));
+            }
+            _ => {
                 let (kind, shown, input) = match kind {
-                    "file_change" => (kind, name.as_str(), file_change_input(&name, &input, &self.cwd)),
                     "command" => (kind, name.as_str(), input),
                     _ => {
                         let (server, tool) = split_claude_tool_name(&name);
@@ -351,7 +387,7 @@ impl Turn {
                     input,
                 };
                 self.send(event);
-                self.tools.insert(call_id, (name, diff));
+                self.tools.insert(call_id, (name, None));
             }
         }
     }

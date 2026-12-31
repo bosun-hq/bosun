@@ -5368,6 +5368,17 @@ impl EngineTurnDispatcher {
                 let _ = self.shared.emit_thread_record(thread_id, &running);
             }
 
+            // Other machines can take seconds to answer, so they are asked while the runtime starts.
+            let refreshed = {
+                let (shared, thread) = (Arc::clone(&self.shared), thread_id.to_owned());
+                tokio::spawn(async move {
+                    tokio::join!(
+                        crate::project_context::refresh(&shared, &thread),
+                        crate::thread_links::refresh(&shared, &thread),
+                    );
+                })
+            };
+            let start = std::time::Instant::now();
             let continued = crate::native_fork::before_turn(&self.shared, thread_id).await;
             let (adapter, saved_sid) = match self.shared.supervisor.get_adapter(thread_id).await {
                 Some((existing, sid)) if existing.runtime_id() == runtime && handoff.is_none() => (existing, sid),
@@ -5616,10 +5627,9 @@ impl EngineTurnDispatcher {
             let results = Arc::new(results);
             let stream_results = Arc::clone(&results);
             let native_session = adapter.native_session_id().await;
-            tokio::join!(
-                crate::project_context::refresh(&self.shared, thread_id),
-                crate::thread_links::refresh(&self.shared, thread_id),
-            );
+            let started_ms = start.elapsed().as_millis();
+            let _ = refreshed.await;
+            info!(thread = %thread_id, %runtime, cold, started_ms, ready_ms = start.elapsed().as_millis(), "turn is ready");
             let mut project_context = crate::project_context::for_turn(
                 &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
             );

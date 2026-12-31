@@ -108,11 +108,49 @@ const mailboxBytes = sql<number>`coalesce(sum(case when current_setting('server_
 const undelivered = (account: string, recipient: string, now: number) => and(eq(mailbox.account, account),
   eq(mailbox.recipient, recipient), gt(mailbox.expiresAt, now), isNull(mailbox.ackedAt), isNull(mailbox.revokedAt));
 
+/**
+ * The reads that every connection and every message needs. Building a statement costs more CPU than anything else in
+ * them, and one core carries everybody, most of all when all clients reconnect at the same moment.
+ */
+function hotReads(db: BunSQLDatabase) {
+  const account = sql.placeholder("account"), thread = sql.placeholder("thread"), id = sql.placeholder("id");
+  const after = sql.placeholder("after"), now = sql.placeholder("now");
+  return {
+    account: db.select().from(relayAccounts).where(eq(relayAccounts.accountId, account)).limit(1).prepare("relay_account"),
+    head: db.select().from(heads).where(and(eq(heads.account, account), eq(heads.thread, thread))).limit(1).prepare("record_head"),
+    deletion: db.select().from(threadDeletionJournal)
+      .where(and(eq(threadDeletionJournal.account, account), eq(threadDeletionJournal.thread, thread))).limit(1).prepare("thread_deletion"),
+    checkpoint: db.select({ frame: metaCheckpoints.frame }).from(metaCheckpoints)
+      .where(and(eq(metaCheckpoints.account, account), eq(metaCheckpoints.thread, thread))).prepare("meta_checkpoint"),
+    writer: db.select({ writer: sql<string>`${grants.envelope}::jsonb ->> 'writer'` }).from(grants)
+      .where(and(eq(grants.scope, thread), eq(grants.account, account), sql`jsonb_typeof(${grants.envelope}::jsonb -> 'writer') = 'string'`))
+      .orderBy(asc(grants.n)).limit(1).prepare("thread_writer"),
+    pending: db.select({ n: mailbox.n, id: mailbox.id, sender: mailbox.sender, envelope: mailbox.envelope })
+      .from(mailbox).where(and(eq(mailbox.account, account), eq(mailbox.recipient, id), gt(mailbox.n, after),
+        isNull(mailbox.ackedAt), isNull(mailbox.revokedAt), gt(mailbox.expiresAt, now))).orderBy(asc(mailbox.n))
+      .limit(sql.placeholder("limit")).prepare("mailbox_pending"),
+  };
+}
+
 export class PgStore {
-  constructor(readonly db: BunSQLDatabase, readonly close = async () => {}) {}
+  private readonly hot: ReturnType<typeof hotReads>;
+
+  /** `serving` is the owner that writes outside of a transaction require. The transactions of `db` check it themselves. */
+  constructor(readonly db: BunSQLDatabase, readonly close = async () => {}, private readonly serving?: string) {
+    this.hot = hotReads(db);
+  }
+
+  async relayAccount(account: string) {
+    return (await this.hot.account.execute({ account }))[0] ?? null;
+  }
+
+  /** For a single statement on the way of a command. PostgreSQL evaluates it once, before the first row changes. */
+  private get owned() {
+    return this.serving === undefined ? undefined : sql`(SELECT bosun_assert_serving(${this.serving}))`;
+  }
 
   readonly deletions = {
-    lookup: (account: string, thread: string) => deletionRow(this.db, account, thread),
+    lookup: async (account: string, thread: string) => (await this.hot.deletion.execute({ account, thread }))[0],
 
     install: async (account: string, device: string, raw: unknown, text: string): Promise<DeletionAdmission> => {
       const submitted = verifyDeletionSender(account, device, raw, text);
@@ -162,8 +200,7 @@ export class PgStore {
     head: (account: string, thread: string) => metaHead(this.db, account, thread),
 
     checkpoint: async (account: string, thread: string) => {
-      const [row] = await this.db.select({ frame: metaCheckpoints.frame }).from(metaCheckpoints)
-        .where(and(eq(metaCheckpoints.account, account), eq(metaCheckpoints.thread, thread)));
+      const [row] = await this.hot.checkpoint.execute({ account, thread });
       return row && parseMetaCheckpoint(JSON.parse(row.frame));
     },
 
@@ -188,9 +225,10 @@ export class PgStore {
   };
 
   async setLastSeen(account: string, device: string, at: number) {
-    await this.db.insert(relayPresence).values({ account, device, lastSeen: at }).onConflictDoUpdate({
-      target: [relayPresence.account, relayPresence.device], set: { lastSeen: sql`greatest(${relayPresence.lastSeen}, excluded.last_seen)` },
-    });
+    // One statement instead of a transaction, because each connection does this at least once.
+    await this.db.execute(sql`INSERT INTO relay_presence (account, device, last_seen)
+      SELECT ${account}, ${device}, ${at}::bigint WHERE ${this.owned ?? sql`true`}
+      ON CONFLICT (account, device) DO UPDATE SET last_seen = greatest(relay_presence.last_seen, excluded.last_seen)`);
   }
 
   async lastSeen(account: string) {
@@ -206,17 +244,18 @@ export class PgStore {
   }
 
   async burnPair(rv: string, until: number) {
-    await this.db.insert(pairBurns).values({ rv, until }).onConflictDoUpdate({
+    await this.db.transaction(tx => tx.insert(pairBurns).values({ rv, until }).onConflictDoUpdate({
       target: pairBurns.rv, set: { until },
-    });
+    }));
   }
 
   async prunePairBurns(now: number) {
-    await this.db.delete(pairBurns).where(lte(pairBurns.until, now));
+    await this.db.transaction(tx => tx.delete(pairBurns).where(lte(pairBurns.until, now)));
   }
 
-  head(thread: string, account = "") {
-    return recordHead(this.db, account, thread);
+  async head(thread: string, account = "") {
+    const [row] = await this.hot.head.execute({ account, thread });
+    return row && { ...row, hash: new Uint8Array(row.hash) };
   }
 
   recordHashAt(thread: string, epoch: number, seq: number, account: string) {
@@ -263,7 +302,8 @@ export class PgStore {
       const [created] = await this.db.execute<{ n: number }>(sql`
         INSERT INTO ${mailbox} (account, id, recipient, sender, envelope, created_at, expires_at)
         SELECT ${account}, ${id}, ${recipient}, ${sender}, ${envelope}, ${now}::bigint, ${now + ttlMs}::bigint
-        WHERE (SELECT count(*) < ${MAILBOX_MAX_COUNT} AND ${mailboxBytes} + ${Buffer.byteLength(envelope)} <= ${MAILBOX_MAX_BYTES}
+        WHERE ${this.owned ?? sql`true`}
+          AND (SELECT count(*) < ${MAILBOX_MAX_COUNT} AND ${mailboxBytes} + ${Buffer.byteLength(envelope)} <= ${MAILBOX_MAX_BYTES}
           FROM ${mailbox} WHERE ${undelivered(account, recipient, now)})
         ON CONFLICT DO NOTHING RETURNING n`);
       if (created) return { result: "queued", n: Number(created.n) };
@@ -288,16 +328,16 @@ export class PgStore {
   }
 
   pending(recipient: string, now: number, account = "", afterN = 0, limit = -1) {
-    const query = this.db.select({ n: mailbox.n, id: mailbox.id, sender: mailbox.sender, envelope: mailbox.envelope })
+    if (limit >= 0) return this.hot.pending.execute({ account, id: recipient, after: afterN, now, limit });
+    return this.db.select({ n: mailbox.n, id: mailbox.id, sender: mailbox.sender, envelope: mailbox.envelope })
       .from(mailbox).where(and(eq(mailbox.account, account), eq(mailbox.recipient, recipient), gt(mailbox.n, afterN),
         isNull(mailbox.ackedAt), isNull(mailbox.revokedAt), gt(mailbox.expiresAt, now))).orderBy(asc(mailbox.n));
-    return limit < 0 ? query : query.limit(limit);
   }
 
   async markDelivered(rows: readonly number[], now: number) {
     if (!rows.length) return new Set<number>();
     const delivered = await this.db.update(mailbox).set({ deliveredAt: sql`coalesce(${mailbox.deliveredAt}, ${now})` })
-      .where(and(inArray(mailbox.n, rows), isNull(mailbox.revokedAt), isNull(mailbox.ackedAt), gt(mailbox.expiresAt, now)))
+      .where(and(inArray(mailbox.n, rows), isNull(mailbox.revokedAt), isNull(mailbox.ackedAt), gt(mailbox.expiresAt, now), this.owned))
       .returning({ n: mailbox.n });
     return new Set(delivered.map(row => row.n));
   }
@@ -306,7 +346,7 @@ export class PgStore {
     const [row] = await this.db.update(mailbox).set({ ackedAt: now, envelope: "" })
       .where(and(eq(mailbox.account, account), eq(mailbox.id, id), eq(mailbox.recipient, recipient),
         sender === null ? undefined : eq(mailbox.sender, sender), isNull(mailbox.ackedAt), isNull(mailbox.revokedAt),
-        isNotNull(mailbox.deliveredAt))).returning({ n: mailbox.n });
+        isNotNull(mailbox.deliveredAt), this.owned)).returning({ n: mailbox.n });
     return !!row;
   }
 
@@ -325,14 +365,15 @@ export class PgStore {
   }
 
   expireDevice(account: string, device: string, now: number) {
-    return expireDevice(this.db, account, device, now);
+    return this.db.transaction(tx => expireDevice(tx, account, device, now));
   }
 
   async expired(now: number) {
-    const rows = await this.db.delete(mailbox).where(lte(mailbox.expiresAt, now)).returning({
+    // In a transaction, because only the API that serves can tell the senders.
+    const rows = await this.db.transaction(tx => tx.delete(mailbox).where(lte(mailbox.expiresAt, now)).returning({
       account: mailbox.account, id: mailbox.id, sender: mailbox.sender, recipient: mailbox.recipient,
       ackedAt: mailbox.ackedAt, revokedAt: mailbox.revokedAt,
-    });
+    }));
     return rows.filter(row => row.ackedAt === null && row.revokedAt === null)
       .map(({ account, id, sender, recipient }) => ({ account, id, sender, recipient }));
   }
@@ -478,10 +519,10 @@ export class PgStore {
   }
 
   async discPut(account: string, author: string, seq: number, envelope: string, now: number) {
-    const [row] = await this.db.insert(discovery).values({ account, author, seq, envelope, receivedAt: now }).onConflictDoUpdate({
+    const [row] = await this.db.transaction(tx => tx.insert(discovery).values({ account, author, seq, envelope, receivedAt: now }).onConflictDoUpdate({
       target: [discovery.account, discovery.author], set: { seq, envelope, receivedAt: now },
       setWhere: sql`${discovery.seq} < excluded.seq`,
-    }).returning({ seq: discovery.seq });
+    }).returning({ seq: discovery.seq }));
     return !!row;
   }
 
@@ -494,9 +535,7 @@ export class PgStore {
   }
 
   async threadGrantWriter(account: string, thread: string) {
-    const [row] = await this.db.select({ writer: sql<string>`${grants.envelope}::jsonb ->> 'writer'` }).from(grants)
-      .where(and(eq(grants.scope, thread), eq(grants.account, account), sql`jsonb_typeof(${grants.envelope}::jsonb -> 'writer') = 'string'`))
-      .orderBy(asc(grants.n)).limit(1);
+    const [row] = await this.hot.writer.execute({ account, thread });
     return row?.writer;
   }
 

@@ -2,9 +2,46 @@
 
 `bosun-api` and `bosun-relay` can each run as two or more replicas behind an ordinary load balancer. Replicas can be updated one at a time without interrupting the service. Sticky sessions are not needed, and clients need no change.
 
-Several replicas need one Redis in addition to PostgreSQL. Without a Redis setting a service works as it always has, as a single process. [`deploy/replicas`](../deploy/replicas) has a complete Docker Compose example.
+Several replicas need one Redis in addition to PostgreSQL. Without a Redis setting a service works as a single process. [`deploy/replicas`](../deploy/replicas) has a complete Docker Compose example.
 
-> The change **from v0.1.4-rc.10 or older to this release cannot be a rolling update**. Read [First change from a single instance](#first-change-from-a-single-instance) before you deploy.
+> The first deployment over a release that holds a PostgreSQL lock for as long as it runs (0.1.17 and older) has one short interruption. Read [First deployment over an older release](#first-deployment-over-an-older-release).
+
+## One API without Redis
+
+Without Redis, device lists, the order of work and live delivery are kept in the memory of one process, so one API works at a time. Two may *run* at a time, as in a blue-green deployment. A row in PostgreSQL (`relay_serving`) names the one that works:
+
+- An API writes the row **once**, when it takes over. Nothing is renewed, and no connection, lock or transaction is kept.
+- Every write transaction checks the row under a shared lock that ends with the transaction. Writes of different accounts do not wait for each other. A takeover waits for the writes under way, and every later write of the previous API is refused.
+- Sign-in data (users, sessions, codes) is not covered by this check, except where it changes together with an account. No API remembers it, so the order of two of them does not matter.
+- Every 2 seconds the API that works checks the row with one short query. When another one has taken over, it closes its WebSockets with `1012`. The clients reconnect to the new one and resume from their cursors in PostgreSQL. For up to these 2 seconds a connection to the previous API can still read what was there before the takeover. It cannot write, and gets nothing newer.
+
+**A new API takes over with the first request it gets, not when it starts.** `/health`, `/health/ready`, `/health/live`, `/` and `/metrics` do not count as requests. So with Berth's `bluegreen` strategy:
+
+1. The new version starts beside the old one, applies migrations and reports ready. The old one still works.
+2. If it does not get ready, Berth removes it. The old one never noticed. An API that fails later, while it takes over, gives the work back, reports that it is not ready and tries again by itself, but not while another one works.
+3. Berth moves all traffic at once. The first request makes the new version take over, and both sides of a conversation are connected to it about a second later.
+4. Berth stops the old version after `drain_seconds`.
+5. If the traffic goes back to the old version, that one takes over again: at once if the new one has stopped, otherwise 15 seconds after it was replaced. The delay keeps the two from taking turns while load balancers still disagree.
+
+Do not use `canary`, or more than one replica, without Redis: both versions would get requests and take the work from each other every 15 seconds. That loses no data, but it disconnects everyone.
+
+### How many people one API carries
+
+There is no fixed number of people. One API uses one CPU core for almost all of its work, so what counts is how much they do, and how many connect at the same moment. [`load.ts`](../apps/api/scripts/load.ts) measures it. Each person has three connections (machine, web page, phone). "Busy" is a record every two seconds, a live frame every second and a command every ten seconds, without a break, which is far more than people do on average.
+
+Without a deployment, on a 4-core container that also ran PostgreSQL, PgBouncer and the load:
+
+| People | Connections | Per second | CPU of the API | Record stored, median / 95th percentile |
+| --- | --- | --- | --- | --- |
+| 500 | 1500 | 100 records, up to 5000 live frames | 27 % | 2 ms / 4 ms |
+| 2000, busy | 6000 | 1000 records, 2000 live frames | 65–79 % | 4 ms / 0.5 s |
+
+**A deployment is the hard moment**, because everybody reconnects at once and each connection has to be checked and brought up to date. Then it took 2.3 s until 95 % of 1000 busy people (3000 connections) were back, and 5 s for 2500 quiet ones (7500 connections). On a Google Cloud `e2-standard-8`, whose cores are slower, and before the reads of a connection were made cheaper, all of 300 busy people were back after 1.8 s, 1000 after 5.7 s and 2000 after 11 s, and the 2000 did not catch up within the 15 seconds that were measured. Late is not lost: whenever the test waited long enough, everybody had everything once and in order.
+
+- **The defaults leave the limit to the CPU**: 10,000 connections and 30,000 messages per second. With them, 2000 busy people (6000 connections) and 3300 quiet ones (9900 connections, 100 records per second) came through a deployment without being refused. 95 % were back after 3.7 s and 5.8 s, and everything arrived. The API and the proxy before it each need as many open files as connections.
+- Above that, add replicas first. `BOSUN_API_MAX_CONNECTIONS` and `BOSUN_API_MESSAGES_PER_SECOND` belong together: when everybody comes back at once and the messages exceed the limit, connections are closed with `1013`, come back again, and the API does not recover by itself.
+- **The live relay is separate.** It carries terminals and development servers (protocol §11.12). Records, commands and the live text of a thread go through the API, and live text is the cheapest of them.
+- **Use replicas with Redis** when the CPU of the API stays above about 60 % of one core, or when a deployment must not interrupt anybody.
 
 ## How it works
 
@@ -27,7 +64,9 @@ Several replicas need one Redis in addition to PostgreSQL. Without a Redis setti
 - **Background work runs once.** Push, cleanup, deletion and upload expiry are claimed in Redis or PostgreSQL before they run.
 - **End-to-end encryption, signatures and permissions are unchanged.** Every replica makes the same checks from the same data.
 
-The API used to hold an exclusive PostgreSQL lock for its whole life. With Redis configured, replicas hold the same lock *shared*. It still keeps out everything that must be alone: an API without Redis, any release up to rc.10, the SQLite importer and a restore.
+Replicas write `replicas` into the row that [names the API that works](#one-api-without-redis), and all of them may write. An API without Redis that takes over ends that for all of them, and the other way round.
+
+The importer and an export of the deletion journal need the database for themselves. They refuse to run while an API works, and so does a restore. If the last API was not stopped with SIGTERM, they first watch the database for five seconds, to see that none does.
 
 ## Settings
 
@@ -38,9 +77,9 @@ New for the API:
 | `BOSUN_API_REDIS_URL_FILE` | | File with the Redis URL, `redis://` or `rediss://`. Turns on replicas. Needs PostgreSQL. |
 | `BOSUN_API_REDIS_URL` | | The URL itself, when a file is not possible. |
 | `BOSUN_API_REDIS_PREFIX` | `bosun:api:` | Start of every key. Change it when several deployments share a Redis. |
-| `BOSUN_API_PG_LEASE_URL_FILE` | | Optional mounted file with a direct PostgreSQL primary URL for the serving lease while `BOSUN_API_DATABASE_URL_FILE` uses PgBouncer in transaction mode. |
 | `BOSUN_API_SHUTDOWN_DELAY_SECONDS` | `5` with Redis, else `0` | How long a stopping replica keeps serving after it reports that it is not ready. |
-| `BOSUN_API_MAX_CONNECTIONS` | `128` | WebSocket connections **per replica**. |
+| `BOSUN_API_MAX_CONNECTIONS` | `10000` | WebSocket connections **per replica**. |
+| `BOSUN_API_MESSAGES_PER_SECOND` | `30000` | WebSocket messages of all accounts together, **per replica**. Twice as many may arrive at once. Beyond that, connections are closed with `1013`. |
 
 New for the relay: `BOSUN_RELAY_REDIS_URL_FILE`, `BOSUN_RELAY_REDIS_URL` (set only one), `BOSUN_RELAY_REDIS_PREFIX` (default `bosun:relay:`) and `BOSUN_RELAY_SHUTDOWN_DELAY_SECONDS`, with the same meaning.
 
@@ -48,24 +87,11 @@ All replicas of a service must have the same Redis, prefix, database, `BETTER_AU
 
 ### PostgreSQL and PgBouncer
 
-Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode, and mount `BOSUN_API_PG_LEASE_URL_FILE` pointing **directly to the same PostgreSQL primary** (bypassing PgBouncer). Business traffic stays on the transaction pooler (`BOSUN_API_DATABASE_URL_FILE`) while each replica keeps one lightweight direct connection (`idle` outside startup) to hold the session-level PostgreSQL advisory lease.
+Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode. `BOSUN_API_DATABASE_URL_FILE` is the only database URL. There is no direct connection beside it, and `BOSUN_API_PG_LEASE_URL_FILE` of earlier versions is ignored.
 
-At startup, `bosun-api` verifies that `BOSUN_API_PG_LEASE_URL_FILE` is a direct session to the exact same writable PostgreSQL database as `BOSUN_API_DATABASE_URL_FILE`, and fails closed (`postgres_startup_failed` with `reason`) if pointed at a pooler in any mode, a read replica, or a different database. To recognize a pooler it sends the startup parameter `bosun.lease_session`, so do not add that name to PgBouncer's `track_extra_parameters`. Because the lease no longer keeps an open transaction on PgBouncer:
-
-- PostgreSQL sees no long-lived `idle in transaction` session from `bosun-api`. While a replica starts and migrates, its lease connection has one open transaction.
-- PgBouncer `PAUSE` and PostgreSQL maintenance pre-checks that wait for open transactions to drain complete immediately.
-- `idle_transaction_timeout` in PgBouncer and `idle_in_transaction_session_timeout` in PostgreSQL can stay enabled. The startup transaction of the lease connection turns the PostgreSQL limit off for itself.
-- Single-instance exclusivity, multi-replica shared access, migration/import/restore exclusion, and fail-closed shutdown on lease loss all remain enforced on the same PostgreSQL advisory lock key.
-
-Deployment coordination for `BOSUN_API_PG_LEASE_URL_FILE`:
-
-- Allow network reachability from `bosun-api` directly to the PostgreSQL primary (not through PgBouncer in either transaction or session mode, since a PgBouncer session-mode connection still pins a server backend during `PAUSE`).
-- The URL must always lead to the **current** primary: a DNS name, virtual address or TCP proxy that follows it. With the address of one fixed member, the API does not start after a switchover (`lease_in_recovery`) until the file is changed.
-- Every 5 seconds each replica checks that both URLs still lead to the same server, and exits when they do not, for example after `PAUSE`, a new primary in PgBouncer and `RESUME` while the old primary still runs. That takes up to about 10 seconds, also when a connection to the old address hangs. Until then the lease on the old primary does not keep another instance out of the new one, so stop or fence the old primary before `RESUME`.
-- Budget `max_connections` in PostgreSQL for 1 direct lease connection per `bosun-api` replica (plus 1 extra during rolling updates) in addition to PgBouncer's server pool.
+- PgBouncer `PAUSE`, and maintenance that waits for open transactions, end as soon as the queries under way have.
+- `idle_transaction_timeout` in PgBouncer and `idle_in_transaction_session_timeout` in PostgreSQL can be on.
 - Set `server_login_retry` to 1 or 2 in PgBouncer: with the default, PgBouncer refuses connections for 15 seconds after it found PostgreSQL down.
-
-**Limitation when no direct PostgreSQL connection is available:** If `BOSUN_API_PG_POOL_MODE=transaction` is used without `BOSUN_API_PG_LEASE_URL_FILE`, `bosun-api` cannot safely take a session advisory lock on the transaction pooler and will not weaken or drop the lease. Instead, it logs `postgres_lease_transaction_fallback` and falls back to holding a transaction-scoped advisory lock inside one permanent `READ COMMITTED READ ONLY` transaction per replica (with no XID or pinned snapshot). In that fallback mode, each replica keeps one `idle in transaction` backend on PgBouncer for its entire lifetime, which blocks PgBouncer `PAUSE` and maintenance pre-checks that wait for `idle in transaction` sessions to clear; you must also budget `default_pool_size` and `max_connections` for one replica more than you run, and leave `idle_transaction_timeout` in PgBouncer and `idle_in_transaction_session_timeout` in PostgreSQL disabled for this user.
 
 Keep PostgreSQL and Redis close to the services, below 10 ms for a round trip. With a database 50 ms away, tests showed the first text of a reply after 0.4 seconds in an open conversation and after 3 to 5 seconds in a new one. Later parts followed without a growing delay.
 
@@ -119,36 +145,26 @@ The shutdown delay has to be longer than the time the load balancer needs to not
 | Redis restarts, or is away for a few seconds | Affected sockets close with `1012` and resume. Requests that need Redis get `503` or `1013` and are retried by clients. |
 | Redis is away for longer than about 7 seconds | Every replica closes its sockets and reports not ready, because it can no longer know whether another one has taken over. They recover by themselves. |
 | Redis loses its data | As above. Pushes that were waiting are dropped, and pairing starts again. No message is lost. |
-| PostgreSQL restarts or is away | Every API replica loses its lease and exits, because it can no longer know whether it may write. The platform has to restart it. It then waits for PostgreSQL, alive but not ready, and logs `waiting_for_postgres`. In the test with containers, requests failed for 2.6 seconds when PgBouncer restarted (in transaction fallback mode) and for 5.4 seconds when PostgreSQL did. Clients resume by themselves. A command sent in that moment can end as "not confirmed", and the person decides whether to send it again. The relay is not affected. |
-| PgBouncer pauses or reloads (with `BOSUN_API_PG_LEASE_URL_FILE`) | Because the lease is held directly on PostgreSQL as an `idle` session rather than an open transaction on PgBouncer, `PAUSE` completes as soon as in-flight queries finish and the direct lease stays held across `PAUSE`/`RESUME`. Without `BOSUN_API_PG_LEASE_URL_FILE`, the fallback lease keeps one open transaction per replica and blocks `PAUSE` until replicas stop. |
+| PostgreSQL restarts or is away | Every API replica stays alive, reports not ready within about 10 seconds, and works again when PostgreSQL does. It then closes its sockets with `1012`, because what it remembers can be ahead of the database, and clients resume. A replica that starts meanwhile waits and logs `waiting_for_postgres`. A command sent in that moment can end as "not confirmed", and the person decides whether to send it again. The relay is not affected. |
+| PgBouncer pauses or reloads | Queries wait until it goes on. After 10 seconds without an answer the API reports not ready. |
 | Redis is not there at startup | The replica exits. The platform has to restart it. |
 | One replica is cut off from Redis | It stops serving after about 7 seconds. Until then a replaced relay connection can still reach devices on the same replica. |
 
-## First change from a single instance
+## First deployment over an older release
 
-rc.10 holds the exclusive lock and knows nothing of Redis. A new replica started beside it logs `waiting_for_exclusive_instance`, stays *not ready*, and takes over as soon as the old one has stopped. A rolling update would therefore wait forever: the platform keeps the old replica until the new one is ready.
+Releases up to 0.1.17 hold a PostgreSQL lock for as long as they run. A new API started beside one reports ready but cannot take over until the old one has stopped. Requests get `503` in the meantime, and clients reconnect by themselves. No data is at risk.
 
-There is one short interruption, once:
+**With one API and Berth's `bluegreen` strategy**, the interruption lasts from the switch of the traffic until the old version has stopped, which is `drain_seconds` (30 by default). To shorten it:
 
-1. Back up PostgreSQL. Set up Redis. The release has no new database migration.
-2. Add the Redis setting and the new health checks to both services, and set the strategy to **recreate** (stop the old one first).
-3. Deploy the API with the new image and `replicas: 2`. In the test, requests failed for 0.2 seconds and clients were connected again after 1.2 seconds. On a platform, add the time it takes to stop the old container and to start the new ones.
-4. Deploy the relay in the same way. An old and a new relay do not see each other's devices, so they must not run side by side either.
-5. Check that all replicas are ready and log `"listening"` with `"replicas":true`.
-6. Set `strategy: rolling`. Later updates have no interruption.
+1. Set `drain_seconds` to 1 for this deployment.
+2. Deploy. In the test, both sides were connected again 1 second after the old version had stopped.
+3. Set `drain_seconds` back. Later deployments do not have the interruption.
 
-To shorten the gap where the platform allows it, start the new API replicas by hand beside the old one, wait for `waiting_for_exclusive_instance`, and stop the old one.
+**To change to several replicas at the same time**, set up Redis, add its setting and the health checks to both services, use the strategy *recreate* and deploy with `replicas: 2`. Check that all replicas are ready and log `"listening"` with `"replicas":true`, and set `strategy: rolling`. An old and a new relay do not see each other's devices, so they must not run side by side.
 
-### Going back to rc.10
+### Going back
 
-1. Set the strategy to recreate and `replicas: 1`.
-2. Stop **all** new API replicas. rc.10 refuses to start beside them, which protects the data.
-3. Start rc.10 with its previous settings. It ignores the Redis ones.
-4. Do the same for the relay.
-
-Data, sessions and devices stay valid, because the database schema is the same. No backup has to be restored. In the test this took 1.8 seconds.
-
-Go back when, after the change, replicas do not get ready within 2 minutes, sign-in fails, or machines stay offline although their daemon runs.
+Deploy the previous image in the same way. An older release takes the lock between two writes, and the new version then stops working. Stop every new replica. Data, sessions and devices stay valid. v0.1.4-rc.10 and older refuse a database that a later release has migrated.
 
 ## Later releases
 
@@ -162,13 +178,13 @@ To go back one release after a rolling update, roll the previous image out in th
 ## What to watch
 
 - `/health/ready` per replica. Fewer than two ready ones for more than a minute needs attention.
-- Container restarts, and the log events `waiting_for_exclusive_instance` (only expected in the first change), `waiting_for_postgres`, `postgres_account_lease_lost`, `postgres_lease_transaction_fallback`, `postgres_startup_failed`, `redis_startup_failed` and `shutdown_failed`.
+- Container restarts, and the log events `serving_started` and `serving_taken_over` (without Redis once per deployment, more often means that two versions get requests), `waiting_for_postgres`, `postgres_startup_failed`, `redis_startup_failed` and `shutdown_failed`.
 - WebSocket closes by code. A wave of `1012` belongs to an update or a Redis outage. A steady stream of `1012`, `1013` or `4409` does not.
 - HTTP `503` at the load balancer.
 - Redis: memory against `maxmemory`, `evicted_keys` (must be 0), `rejected_connections`, latency.
 - PostgreSQL connections and the PgBouncer wait queue.
 
-Stop an update and go back when a new replica is not ready after 2 minutes, when `503` stays above its usual level for 5 minutes, or when lease losses repeat.
+Stop an update and go back when a new replica is not ready after 2 minutes, when `503` stays above its usual level for 5 minutes.
 
 ## Limits
 
@@ -199,8 +215,8 @@ export BOSUN_TEST_REDIS_URL=redis://127.0.0.1:56379/0
 bun test packages/cluster tests/integration/replicas --timeout 60000
 
 # The change from an older release and back:
-git worktree add /tmp/bosun-rc10 a6ecc18 && (cd /tmp/bosun-rc10 && bun install --frozen-lockfile)
-BOSUN_TEST_PREVIOUS_SOURCE=/tmp/bosun-rc10 bun test tests/integration/replicas/upgrade.test.ts --timeout 120000
+git worktree add /tmp/bosun-previous 5bb30a4 && (cd /tmp/bosun-previous && bun install --frozen-lockfile)
+BOSUN_TEST_PREVIOUS_SOURCE=/tmp/bosun-previous bun test tests/integration/replicas/upgrade.test.ts tests/integration/replicas/blue-green.test.ts --timeout 120000
 ```
 
 CI runs them in the `replica-tests` job, except for the change from an older release.

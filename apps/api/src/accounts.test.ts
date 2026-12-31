@@ -451,7 +451,7 @@ test.skipIf(!testPostgresUrl)("BOSUN_API_BOOTSTRAP_EMAIL restricts initial admin
         bootstrapEmail,
         github: { clientId: "fixture", clientSecret: "fixture" },
       },
-    }, database.url, () => {}, undefined, { poolMode: "transaction" }));
+    }, database.url, undefined, { poolMode: "transaction" }));
   } finally {
     await database.close();
   }

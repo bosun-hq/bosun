@@ -75,7 +75,7 @@ import { ThreadBriefBar } from "../components/ThreadBrief.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
 import { DiffNotesBar } from "../components/DiffNotesBar.tsx";
-import { SendingBubble, usePreparing, useSendingMessages } from "../components/SendingMessages.tsx";
+import { SendingBubble, sendingState, StartingLine, usePreparing, useSendingMessages } from "../components/SendingMessages.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
@@ -655,6 +655,20 @@ export function ThreadScreen({
     (lastRow?.kind === "files" && lastRow.files.some(file => file.status === "running"))
   );
 
+  // From the moment the service has the message something says that the agent is on it, in one place until it answers.
+  const starting = !summary.running && !offline && !findNeedle && limits.held === null &&
+    (preparing || sending.some(message => message.stored || message.delivered));
+  const startsBelow = !summary.running ||
+    (placed.waiting.length === 0 && queued.length === 0 && sending.length === 0 && lastRow?.kind === "user");
+  const runLine = (thinking || (starting && !thinksIn)) && (
+    <div data-row="work">
+      <StartingLine
+        words={!thinking || stage === "starting" ? "思考中" : stage === "thinking" || awaitsImage ? thinkingWords : runStageText(stage, summary.location.runtime)}
+        step={!thinking ? "正在准备" : stage === "starting" ? runStageText(stage, summary.location.runtime) : undefined}
+      />
+    </div>
+  );
+
   const dispatchedGroups = groupDispatched(visibleItems);
 
   const workspaceLabel =
@@ -769,10 +783,10 @@ export function ThreadScreen({
   const noteParent = source.threads().find(t => t.id === summary.parentThreadId)?.id;
   const notesTo = noteParent ? (pickedNotesTo?.threadId === threadId ? pickedNotesTo.to : chat.subtaskReplies) : "child";
   /** Sends with the notes on the diff, and shows the message until the thread has it. */
-  const deliver = (text: string, attachments: PendingAttachment[], send: (full: string) => Promise<void>) => {
+  const deliver = (text: string, attachments: PendingAttachment[], send: (full: string, onStored: () => void) => Promise<void>) => {
     const post = (full: string) =>
-      track(full, attachments, async () => {
-        await sendKept(threadId, full, attachments.map(a => a.name), () => send(full));
+      track(full, attachments, async onStored => {
+        await sendKept(threadId, full, attachments.map(a => a.name), () => send(full, onStored));
         // The mark was about the work before this message.
         if (summary.workStatus) void source.setThreadWorkStatus?.(threadId, null).catch(() => {});
       });
@@ -1085,9 +1099,7 @@ export function ThreadScreen({
             );
           })}
 
-          {(thinking || (preparing && !thinksIn)) && (
-            <div data-row="work"><ThinkingLine label={!thinking ? "已送达，正在准备" : awaitsImage ? thinkingWords : stage === "thinking" ? thinkingWords : runStageText(stage, summary.location.runtime)} /></div>
-          )}
+          {!startsBelow && runLine}
 
           {lastWords && !awaitsImage && !offline && (
             <SilentLine key={`${lastWords.id}:${lastWords.md.length}`} />
@@ -1111,8 +1123,9 @@ export function ThreadScreen({
             onRemove={id => source.removeQueued(threadId, id)}
           />
           {sending.map(message => (
-            <SendingBubble key={message.id} text={message.text} files={message.files} {...(message.delivered ? { state: "已送达" } : {})} />
+            <SendingBubble key={message.id} text={message.text} files={message.files} state={sendingState(message)} />
           ))}
+          {startsBelow && runLine}
 
           {/* After the requests: above the composer it would push them up under the pointer. */}
           {pendingApprovals.length >= 2 && (
@@ -1258,10 +1271,10 @@ export function ThreadScreen({
         replyTo={replyTask && { runtime: replyTask.runtime, label: `回复子任务 · ${replyTask.machine} · ${replyTask.runtime}`, onRemove: () => setReplyTo(undefined) }}
         onSend={(text, attachments) => {
           if (reply) return reply(text, attachments);
-          return say(text, attachments, full => source.sendMessage(threadId, full, attachments));
+          return say(text, attachments, (full, onStored) => source.sendMessage(threadId, full, attachments, undefined, onStored));
         }}
-        onSteer={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, full => source.steer(threadId, full, attachments))}
-        onQueue={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, full => source.queueMessage(threadId, full, attachments))}
+        onSteer={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, (full, onStored) => source.steer(threadId, full, attachments, undefined, onStored))}
+        onQueue={(text, attachments) => reply ? reply(text, attachments) : say(text, attachments, (full, onStored) => source.queueMessage(threadId, full, attachments, onStored))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal, terminalHistoryOnly: withoutProject(summary) } : {})}

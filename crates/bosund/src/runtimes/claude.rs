@@ -11,6 +11,7 @@ mod subagents;
 #[cfg(unix)]
 pub(crate) mod terminal;
 mod turn;
+mod writing;
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -587,6 +588,16 @@ pub enum ClaudeStreamLine {
     ContentBlockStop {
         index: usize,
     },
+    /// The model starts to write the input of a file call.
+    FileCallStart {
+        index: usize,
+        call_id: String,
+        name: String,
+    },
+    FileCallInput {
+        index: usize,
+        json: String,
+    },
     ReasoningDelta(String),
     RedactedThinking,
     Compaction,
@@ -696,6 +707,14 @@ fn parse_claude_message(v: &Value) -> Vec<ClaudeStreamLine> {
                         .and_then(Value::as_str);
                     if matches!(block_type, Some("thinking" | "redacted_thinking")) {
                         vec![ClaudeStreamLine::ThinkingStart { index }]
+                    } else if block_type == Some("tool_use") {
+                        let block = &event["content_block"];
+                        match (block["id"].as_str(), block["name"].as_str()) {
+                            (Some(id), Some(name)) if classify_claude_tool(name) == "file_change" => {
+                                vec![ClaudeStreamLine::FileCallStart { index, call_id: id.into(), name: name.into() }]
+                            }
+                            _ => vec![ClaudeStreamLine::Ignored],
+                        }
                     } else {
                         vec![ClaudeStreamLine::Ignored]
                     }
@@ -719,6 +738,11 @@ fn parse_claude_message(v: &Value) -> Vec<ClaudeStreamLine> {
                             .and_then(Value::as_str)
                             .map(|t| vec![ClaudeStreamLine::ReasoningDelta(t.to_owned())])
                             .unwrap_or_else(|| vec![ClaudeStreamLine::Ignored]),
+                        Some("input_json_delta") => {
+                            let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let json = delta["partial_json"].as_str().unwrap_or("").to_owned();
+                            vec![ClaudeStreamLine::FileCallInput { index, json }]
+                        }
                         _ => vec![ClaudeStreamLine::Ignored],
                     }
                 }
@@ -2231,6 +2255,10 @@ impl ClaudeAdapter {
         let mut env = claude_launch_env_with_extra(&extras.extra_env);
         if self.chosen_billing().is_some_and(|(_, mode)| mode == RuntimeBillingMode::ApiKey) {
             env.extend(api_key().map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
+        }
+        // Without this the text of a file can arrive all at once, after the model has written it. A gateway may refuse it.
+        if !uses_gateway(&self.config_dir, &config.cwd) {
+            env.insert("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING".to_owned(), "1".to_owned());
         }
         Ok(kept::Launch { binary, file, args, env, cwd: config.cwd, account: signed_in_account() })
     }

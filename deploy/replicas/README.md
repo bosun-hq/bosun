@@ -27,8 +27,6 @@ export BOSUN_RELAY_IMAGE=ghcr.io/bosun-hq/bosun-relay:<new version>
 ./update.sh relay
 ```
 
-If `secrets/database-lease-url` does not exist yet, run `./prepare.sh` once more before the update. It keeps the files that exist, but makes all of them readable for every user of the host again. The API does not start without the new file.
-
 The script starts one extra replica, waits until it is healthy, and then stops an old one, until all are replaced. When a new replica does not get healthy within two minutes, it stops and leaves the old ones running. `docker compose up -d` alone replaces all replicas at once.
 
 Use `docker compose up -d --no-recreate --scale api=3 api` to change the number of replicas.
