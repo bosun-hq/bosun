@@ -94,6 +94,32 @@ export function createPostgres(url: string, options?: PostgresClientOptions): SQ
 }
 
 /**
+ * A client whose connections can be replaced. After a failover, or when a firewall dropped them, open connections can be
+ * dead without a sign. Their queries end only when TCP gives up, which takes many minutes.
+ */
+export function renewablePostgres(url: string, options?: PostgresClientOptions, answerMs = 5_000) {
+  let current = createPostgres(url, options);
+  const client = new Proxy(current, {
+    apply: (_, __, args) => Reflect.apply(current, undefined, args),
+    get(_, key) {
+      const value = Reflect.get(current, key);
+      return typeof value === "function" ? value.bind(current) : value;
+    },
+  });
+  return {
+    client,
+    /** Does nothing unless a new connection gets the answer that the open ones do not. Their queries fail then. */
+    async renew(): Promise<void> {
+      const next = createPostgres(url, options);
+      const answer = next`SELECT 1`.then(() => true, () => false);
+      const old = await Promise.race([answer, Bun.sleep(answerMs)]) ? current : next;
+      if (old === current) current = next;
+      void old.close({ timeout: 0 }).catch(() => {});
+    },
+  };
+}
+
+/**
  * Brings the schema up to date. Replicas can call this at the same time, and while others serve.
  *
  * A database can be ahead of this release: during a rolling update a replica of the old release can restart after the

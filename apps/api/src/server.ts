@@ -185,7 +185,8 @@ function blobMember(ws: WS) {
 }
 
 const PAGE = 200;
-const DATABASE_ANSWER_MS = 10_000;
+const DATABASE_ANSWER_MS = 5_000;
+class NoAnswer extends Error {}
 /** What a health check or a browser asks for on its own is not work, so it must not make a waiting API take over. */
 const isWork = (req: Request, path: string) => req.method !== "OPTIONS" && path !== "/v0/capabilities" && path !== VAPID_PUBLIC_KEY_PATH &&
   (path === "/ws" || path === "/admin" || /^\/(api|v0|v1|m|admin)\//.test(path));
@@ -214,6 +215,8 @@ export interface RelayServing {
   claim(options?: { vacant?: boolean }): Promise<boolean>;
   check(): Promise<"serving" | "restarted" | "lost">;
   release(): Promise<void>;
+  /** Replaces connections that do not answer any more. */
+  renew(): Promise<void>;
   /** True once the API that took over has stopped in an orderly way. */
   vacant(): Promise<boolean>;
   onChange?(serving: boolean): void;
@@ -370,6 +373,10 @@ export function serveRelay(
   let activation: Promise<boolean> | undefined;
   let yieldUntil = 0;
   let databaseAnswers = true;
+  /** True after this API failed to start working. It is not ready until it could, or until another API works. */
+  let broken = false;
+  let failures = 0;
+  let retryAt = 0;
   let closingStore = false;
   let authenticated = 0;
   let devConnections = 0;
@@ -432,7 +439,8 @@ export function serveRelay(
   const isOpen = (ws: WS) => ws.readyState === 1 && !ws.data.closing;
   const canRead = (ws: WS) => accepting && serving && isOpen(ws);
   const blobs = opts.blobs && new BlobService(store.db, {
-    ...opts.blobs, now, managed: threadDeletion, replicated: cluster !== undefined,
+    ...opts.blobs, now, managed: threadDeletion, // Also without Redis two processes overlap during a deployment, and the new one must not reset an upload of the old one.
+    replicated: cluster !== undefined || ownership !== undefined,
     async active({ account, device }) {
       return accepting && (await relayAccount(store, account))?.disabled === 0 && (await listOf(account)).isActive(device);
     },
@@ -1970,7 +1978,8 @@ export function serveRelay(
       try { updated.append(entry); } catch (error) { return recoveryError(errorCode(error), 400); }
       let outcome;
       try { outcome = await rotation.commit(entry, hash, envelope, at); }
-      catch {
+      catch (error) {
+        if (isNotServing(error)) throw error;
         // The independent witness can be ahead after an ambiguous database commit.
         // Prevent further operations until both copies are verified again.
         // With several replicas the witness itself refuses any other rotation of this account.
@@ -2013,7 +2022,8 @@ export function serveRelay(
       }
       let outcome;
       try { outcome = await rotation.abort(entry, hash, envelope, now()); }
-      catch {
+      catch (error) {
+        if (isNotServing(error)) throw error;
         // The independent witness can be ahead after an ambiguous database write.
         // Prevent further operations until both copies are verified again.
         // With several replicas the witness itself refuses any other rotation of this account.
@@ -2095,8 +2105,11 @@ export function serveRelay(
   let initialized = false;
 
   async function initialize() {
-    accounts ??= createAccounts();
-    await accounts?.ready;
+    if (accounts) await accounts.prepareAgain();
+    else {
+      accounts = createAccounts();
+      await accounts?.ready;
+    }
     await rotation.verify();
     await purge.reconcile();
     // A request can be waiting for this. The object store is slower than the database, and nothing depends on it.
@@ -2545,7 +2558,7 @@ export function serveRelay(
     // Liveness only says that the process answers. A restart does not help while a dependency is down.
     if (path === "/health/live") return new Response("ok", { headers: { "Cache-Control": "no-store" } });
     // An API that has not taken over yet is ready: requests make it take over. See `activate`.
-    if (!initialized || !accepting || draining || !coordinated() || !databaseAnswers || performance.now() < yieldUntil) return unavailable();
+    if (!initialized || !accepting || draining || !coordinated() || !databaseAnswers || broken || performance.now() < yieldUntil) return unavailable();
     return new Response("ok", opts.accountAuth?.stagingFixedOtp ? {
       headers: { [stagingOtpHeader]: "1", "Cache-Control": "no-store",
         ...(opts.accountAuth.testerOtp && { [stagingTestersHeader]: "2" }),
@@ -2773,7 +2786,12 @@ export function serveRelay(
     await ownership.prepare(() => !accepting);
     if (await activate(true)) return;
     // Another API works, or one crashed. A blue-green deployment sends requests here once this reports ready, so find
-    // out now what would keep it from working. The other API can still change what is compared, so this is repeated.
+    // out now what would keep it from working.
+    await rehearse();
+  }
+
+  /** The API that works can still change what is compared here, so taking over repeats it. */
+  async function rehearse() {
     try { await rotation.verify(); } catch (error) { if (!isNotServing(error)) throw error; } finally { rotation.close(); }
   }
 
@@ -2784,8 +2802,10 @@ export function serveRelay(
   function activate(starting = false): Promise<boolean> {
     if (serving) return Promise.resolve(true);
     if (!ownership || !accepting) return Promise.resolve(false);
+    if (performance.now() < retryAt) return Promise.resolve(false);
     return activation ??= (async () => {
-      const vacant = starting || performance.now() < yieldUntil;
+      // One that has just failed must not take the work from an API that can do it.
+      const vacant = starting || broken || performance.now() < yieldUntil;
       if (!await ownership.claim({ vacant })) return false;
       // The other API may have changed everything since this one last worked.
       forgetAll();
@@ -2796,17 +2816,24 @@ export function serveRelay(
         if (await ownership.check() === "lost") return false;
       } catch (error) {
         if (!isNotServing(error)) {
-          yieldUntil = performance.now() + yieldMs;
+          failed();
           await ownership.release().catch(() => {});
         }
         throw error;
       }
       yieldUntil = 0;
+      broken = false;
+      failures = 0;
       serving = true;
       ownership.onChange?.(true);
       if (accepting) schedulePurge();
       return true;
     })().finally(() => { activation = undefined; });
+  }
+
+  function failed() {
+    broken = true;
+    retryAt = performance.now() + Math.min(30_000, 500 * 2 ** failures++);
   }
 
   function forgetAll() {
@@ -2827,8 +2854,10 @@ export function serveRelay(
   }
 
   function pauseForRecovery() {
-    if (ownership) suspend(0);
-    else void stop().catch(() => {});
+    if (ownership) {
+      broken = true;
+      suspend(0);
+    } else void stop().catch(() => {});
   }
 
   let checking = false;
@@ -2838,13 +2867,14 @@ export function serveRelay(
     if (!serving) {
       // After a rollback this one is needed at once, not when it has waited long enough.
       if (performance.now() < yieldUntil && await ownership.vacant().catch(() => false)) yieldUntil = 0;
+      if (broken && initialized && accepting && performance.now() >= retryAt) await recover().catch(() => {});
       return;
     }
     checking = true;
-    const slow = setTimeout(() => { databaseAnswers = false; }, DATABASE_ANSWER_MS);
     try {
       // A pooled connection can have ended while it was idle. Only a second failure in a row says something.
-      const result = await ownership.check().catch(() => ownership.check());
+      const result = await answered().catch(() => answered());
+      if (!serving) return;
       databaseAnswers = true;
       if (result === "lost") return suspend();
       if (result === "restarted" || unanswered) {
@@ -2853,14 +2883,35 @@ export function serveRelay(
         for (const ws of connections) closeSocket(ws, 1012, "database restarted");
       }
       unanswered = false;
-    } catch {
+    } catch (error) {
+      if (!serving) return;
       databaseAnswers = false;
       unanswered = true;
+      if (error instanceof NoAnswer) await ownership.renew();
     } finally {
-      clearTimeout(slow);
       checking = false;
     }
   }, ownership.checkIntervalMs ?? 2_000);
+
+  async function answered() {
+    const check = ownership!.check();
+    check.catch(() => {});
+    let timer: Timer | undefined;
+    try {
+      return await Promise.race([check, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new NoAnswer("PostgreSQL does not answer")), DATABASE_ANSWER_MS);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+
+  /** Nothing sends requests to an API that is not ready, so it finds out itself when it can work again. */
+  async function recover() {
+    if (await activate() || !broken || activation) return;
+    // Takes the place of an activation, because the two must not use the witness at the same time.
+    activation = rehearse().then(() => { broken = false; return false; }, () => { failed(); return false; })
+      .finally(() => { activation = undefined; });
+    await activation;
+  }
 
   const heartbeat = setInterval(() => {
     const at = performance.now();

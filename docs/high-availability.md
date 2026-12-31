@@ -12,12 +12,13 @@ Without Redis, device lists, the order of work and live delivery are kept in the
 
 - An API writes the row **once**, when it takes over. Nothing is renewed, and no connection, lock or transaction is kept.
 - Every write transaction checks the row under a shared lock that ends with the transaction. Writes of different accounts do not wait for each other. A takeover waits for the writes under way, and every later write of the previous API is refused.
+- Sign-in data (users, sessions, codes) is not covered by this check, except where it changes together with an account. No API remembers it, so the order of two of them does not matter.
 - Every 2 seconds the API that works checks the row with one short query. When another one has taken over, it closes its WebSockets with `1012`. The clients reconnect to the new one and resume from their cursors in PostgreSQL. For up to these 2 seconds a connection to the previous API can still read what was there before the takeover. It cannot write, and gets nothing newer.
 
 **A new API takes over with the first request it gets, not when it starts.** `/health`, `/health/ready`, `/health/live`, `/` and `/metrics` do not count as requests. So with Berth's `bluegreen` strategy:
 
 1. The new version starts beside the old one, applies migrations and reports ready. The old one still works.
-2. If it does not get ready, Berth removes it. The old one never noticed.
+2. If it does not get ready, Berth removes it. The old one never noticed. An API that fails later, while it takes over, gives the work back, reports that it is not ready and tries again by itself, but not while another one works.
 3. Berth moves all traffic at once. The first request makes the new version take over, and both sides of a conversation are connected to it about a second later.
 4. Berth stops the old version after `drain_seconds`.
 5. If the traffic goes back to the old version, that one takes over again: at once if the new one has stopped, otherwise 15 seconds after it was replaced. The delay keeps the two from taking turns while load balancers still disagree.
@@ -47,7 +48,7 @@ Do not use `canary`, or more than one replica, without Redis: both versions woul
 
 Replicas write `replicas` into the row that [names the API that works](#one-api-without-redis), and all of them may write. An API without Redis that takes over ends that for all of them, and the other way round.
 
-The importer and an export of the deletion journal need the database for themselves. They refuse to run unless the last API was stopped with SIGTERM. After a crash, start the API and stop it again.
+The importer and an export of the deletion journal need the database for themselves. They refuse to run while an API works, and so does a restore. If the last API was not stopped with SIGTERM, they first watch the database for five seconds, to see that none does.
 
 ## Settings
 

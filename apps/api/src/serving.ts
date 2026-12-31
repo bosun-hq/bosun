@@ -92,8 +92,11 @@ export class PostgresServing {
    */
   async check(): Promise<"serving" | "restarted" | "lost"> {
     try {
-      const [row] = await this.client<{ server: string }[]>`SELECT extract(epoch FROM pg_postmaster_start_time())::text AS server
+      const [row] = await this.client<{ server: string; standby: boolean }[]>`
+        SELECT extract(epoch FROM pg_postmaster_start_time())::text AS server, pg_is_in_recovery() AS standby
         WHERE bosun_assert_serving(${this.owner})`;
+      // During a failover the URL can lead to a server that only answers questions.
+      if (row!.standby) throw new Error("PostgreSQL does not accept writes yet");
       const before = this.server;
       this.server = row!.server;
       return before === undefined || before === this.server ? "serving" : "restarted";
@@ -140,13 +143,38 @@ export class PostgresServing {
   }
 }
 
-/** For tools that need the database for themselves. They hold the lock alone in `tx`. */
-export async function requireStoppedApi(tx: SQL | Bun.TransactionSQL): Promise<boolean> {
+/** An API that works asks every 2 seconds. This is long enough to see two of these questions. */
+const WATCH_MS = 5_000;
+
+/**
+ * The owner that a crash or a backup left in the row, or `undefined` if that API still works. The row alone cannot tell,
+ * because nothing renews it, but PostgreSQL shows which queries its sessions run. Call it before a transaction: it takes
+ * seconds, and must not keep the lock meanwhile.
+ */
+export async function abandonedOwner(client: SQL): Promise<string | undefined> {
+  const owner = await currentOwner(client);
+  if (owner === NOBODY) return owner;
+  const [begin] = await client<{ at: string }[]>`SELECT clock_timestamp()::text AS at`;
+  for (const end = performance.now() + WATCH_MS; performance.now() < end; await Bun.sleep(50)) {
+    const [seen] = await client`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+      AND query_start > ${begin!.at}::timestamptz AND query LIKE '%bosun_assert_serving%' LIMIT 1`;
+    if (seen) return undefined;
+  }
+  return await currentOwner(client) === owner ? owner : undefined;
+}
+
+async function currentOwner(client: SQL | Bun.TransactionSQL): Promise<string> {
+  const [table] = await client<{ present: boolean }[]>`SELECT to_regclass('relay_serving') IS NOT NULL AS present`;
+  if (!table?.present) return NOBODY;
+  const [row] = await client<{ owner: string }[]>`SELECT owner FROM relay_serving`;
+  return row?.owner ?? NOBODY;
+}
+
+/** For tools that need the database for themselves. They hold the lock alone in `tx`. `abandoned` is from `abandonedOwner`. */
+export async function requireStoppedApi(tx: SQL | Bun.TransactionSQL, abandoned: string | undefined): Promise<boolean> {
+  if (abandoned === undefined) return false;
   const [guard] = await tx<{ acquired: boolean }[]>`
     SELECT pg_try_advisory_xact_lock(${POSTGRES_LOCK_NAMESPACE}::int, ${POSTGRES_SERVING_LOCK_KEY}::int) AS acquired`;
   if (!guard?.acquired) return false;
-  const [table] = await tx<{ present: boolean }[]>`SELECT to_regclass('relay_serving') IS NOT NULL AS present`;
-  if (!table?.present) return true;
-  const [row] = await tx<{ owner: string }[]>`SELECT owner FROM relay_serving`;
-  return row === undefined || row.owner === NOBODY;
+  return [NOBODY, abandoned].includes(await currentOwner(tx));
 }

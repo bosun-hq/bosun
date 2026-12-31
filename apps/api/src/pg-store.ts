@@ -112,6 +112,11 @@ export class PgStore {
   /** `serving` is the owner that writes outside of a transaction require. The transactions of `db` check it themselves. */
   constructor(readonly db: BunSQLDatabase, readonly close = async () => {}, private readonly serving?: string) {}
 
+  /** For a single statement on the way of a command. PostgreSQL evaluates it once, before the first row changes. */
+  private get owned() {
+    return this.serving === undefined ? undefined : sql`(SELECT bosun_assert_serving(${this.serving}))`;
+  }
+
   readonly deletions = {
     lookup: (account: string, thread: string) => deletionRow(this.db, account, thread),
 
@@ -189,9 +194,9 @@ export class PgStore {
   };
 
   async setLastSeen(account: string, device: string, at: number) {
-    await this.db.insert(relayPresence).values({ account, device, lastSeen: at }).onConflictDoUpdate({
+    await this.db.transaction(tx => tx.insert(relayPresence).values({ account, device, lastSeen: at }).onConflictDoUpdate({
       target: [relayPresence.account, relayPresence.device], set: { lastSeen: sql`greatest(${relayPresence.lastSeen}, excluded.last_seen)` },
-    });
+    }));
   }
 
   async lastSeen(account: string) {
@@ -207,13 +212,13 @@ export class PgStore {
   }
 
   async burnPair(rv: string, until: number) {
-    await this.db.insert(pairBurns).values({ rv, until }).onConflictDoUpdate({
+    await this.db.transaction(tx => tx.insert(pairBurns).values({ rv, until }).onConflictDoUpdate({
       target: pairBurns.rv, set: { until },
-    });
+    }));
   }
 
   async prunePairBurns(now: number) {
-    await this.db.delete(pairBurns).where(lte(pairBurns.until, now));
+    await this.db.transaction(tx => tx.delete(pairBurns).where(lte(pairBurns.until, now)));
   }
 
   head(thread: string, account = "") {
@@ -264,7 +269,7 @@ export class PgStore {
       const [created] = await this.db.execute<{ n: number }>(sql`
         INSERT INTO ${mailbox} (account, id, recipient, sender, envelope, created_at, expires_at)
         SELECT ${account}, ${id}, ${recipient}, ${sender}, ${envelope}, ${now}::bigint, ${now + ttlMs}::bigint
-        WHERE ${this.serving === undefined ? sql`true` : sql`bosun_assert_serving(${this.serving})`}
+        WHERE ${this.owned ?? sql`true`}
           AND (SELECT count(*) < ${MAILBOX_MAX_COUNT} AND ${mailboxBytes} + ${Buffer.byteLength(envelope)} <= ${MAILBOX_MAX_BYTES}
           FROM ${mailbox} WHERE ${undelivered(account, recipient, now)})
         ON CONFLICT DO NOTHING RETURNING n`);
@@ -299,7 +304,7 @@ export class PgStore {
   async markDelivered(rows: readonly number[], now: number) {
     if (!rows.length) return new Set<number>();
     const delivered = await this.db.update(mailbox).set({ deliveredAt: sql`coalesce(${mailbox.deliveredAt}, ${now})` })
-      .where(and(inArray(mailbox.n, rows), isNull(mailbox.revokedAt), isNull(mailbox.ackedAt), gt(mailbox.expiresAt, now)))
+      .where(and(inArray(mailbox.n, rows), isNull(mailbox.revokedAt), isNull(mailbox.ackedAt), gt(mailbox.expiresAt, now), this.owned))
       .returning({ n: mailbox.n });
     return new Set(delivered.map(row => row.n));
   }
@@ -308,7 +313,7 @@ export class PgStore {
     const [row] = await this.db.update(mailbox).set({ ackedAt: now, envelope: "" })
       .where(and(eq(mailbox.account, account), eq(mailbox.id, id), eq(mailbox.recipient, recipient),
         sender === null ? undefined : eq(mailbox.sender, sender), isNull(mailbox.ackedAt), isNull(mailbox.revokedAt),
-        isNotNull(mailbox.deliveredAt))).returning({ n: mailbox.n });
+        isNotNull(mailbox.deliveredAt), this.owned)).returning({ n: mailbox.n });
     return !!row;
   }
 

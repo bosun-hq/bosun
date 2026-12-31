@@ -1,8 +1,14 @@
 import { expect, test } from "bun:test";
-import { connect } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pgAccountDb } from "./pg-account-db.ts";
 import type { PgStore } from "./pg-store.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
+import type { RelayOptions } from "./server.ts";
 import { exportPostgresDeletionJournal } from "./postgres-deletion-restore.ts";
+import { initializeRecoveryCheckpointLedger } from "./recovery-checkpoints.ts";
 import { createPostgres } from "./postgres.ts";
 import { isNotServing, PostgresServing, REPLICAS_OWNER } from "./serving.ts";
 import { testPostgresDatabase, testPostgresUrl } from "./test-postgres.ts";
@@ -77,6 +83,8 @@ async function runPgBouncerAdminCommand(adminUrl: string, query: string, timeout
 type Api = Awaited<ReturnType<typeof startPostgresAccount>>;
 const YIELD_MS = 600;
 
+const auth = (registration: "open" | "closed") => ({ origin: "https://api.test", secret: "s".repeat(40), registration, sendEmail: async () => {} });
+
 async function setup(pooled = false) {
   const database = await testPostgresDatabase(testPostgresUrl!);
   const admin = createPostgres(database.url);
@@ -85,8 +93,8 @@ async function setup(pooled = false) {
   const events: string[] = [];
   return {
     admin, url, events, name: new URL(database.url).pathname.slice(1),
-    async start(name: string, wait = true) {
-      const api = await startPostgresAccount({ hostname: "127.0.0.1", dbPath: ":memory:" }, url, undefined, {
+    async start(name: string, wait = true, options: Partial<RelayOptions> = {}, through = url) {
+      const api = await startPostgresAccount({ hostname: "127.0.0.1", dbPath: ":memory:", ...options }, through, undefined, {
         ...(pooled && { poolMode: "transaction" as const }), servingCheckMs: 100, servingYieldMs: YIELD_MS,
         onServingChange(serving) { events.push(`${name} ${serving ? "serves" : "stopped"}`); },
       });
@@ -310,8 +318,115 @@ test.skipIf(!testPostgresUrl)("an export needs an API that has stopped", async (
     await api.stop();
     expect(await world.owner()).toBe("");
     expect((await exportPostgresDeletionJournal(world.admin)).version).toBe(2);
+    // A crash leaves the owner. Nobody works, so there is nothing to stop.
+    await world.admin`UPDATE relay_serving SET owner = 'an API that crashed'`;
+    expect((await exportPostgresDeletionJournal(world.admin)).version).toBe(2);
+  } finally { await world.close(); }
+}, 20_000);
+
+test.skipIf(!testPostgresUrl)("a restore refuses the database of an API that works", async () => {
+  const world = await setup();
+  const dir = await mkdtemp(join(tmpdir(), "bosun-serving-"));
+  try {
+    const api = await world.start("a");
+    const owner = await world.owner();
+    const journal = JSON.stringify({ version: 2, journal: [], objects: [], charges: [] });
+    const path = join(dir, "journal.json"), recoveryCheckpointPath = join(dir, "witness");
+    await Bun.write(path, journal);
+    initializeRecoveryCheckpointLedger(recoveryCheckpointPath);
+    await expect(startPostgresAccount({ hostname: "127.0.0.1", dbPath: ":memory:", recoveryCheckpointPath }, world.url,
+      { path, sha256: new Bun.CryptoHasher("sha256").update(journal).digest("hex") })).rejects.toThrow("Stop the PostgreSQL account service");
+    expect(await world.owner()).toBe(owner!);
+    await write(api, "one");
+  } finally {
+    await world.close();
+    await rm(dir, { recursive: true });
+  }
+}, 20_000);
+
+test.skipIf(!testPostgresUrl)("an API that was replaced cannot change anything outside of a transaction either", async () => {
+  const world = await setup();
+  try {
+    const old = await world.start("old");
+    const next = await world.start("new");
+    const at = Date.now();
+    const { n } = await storeOf(old).enqueue("one", "cmd", "to", "from", "{}", at, 60_000);
+    await storeOf(old).markDelivered([n!], at);
+    await world.request(next);
+    const store = storeOf(old), accounts = pgAccountDb(store.db, "open");
+    expect(await Promise.all([
+      store.markDelivered([n!], at), store.ack("one", "cmd", "to", "from", at), store.setLastSeen("one", "dev", at),
+      store.burnPair("rv", at), store.prunePairBurns(at), accounts.addInvite("a@b.test"), accounts.deleteVault("one"),
+      accounts.deleteVault("one", "slot"), accounts.pruneVaults("one", 1),
+    ].map(refused))).toEqual(Array(9).fill("refused"));
+    expect(await storeOf(next).ack("one", "cmd", "to", "from", at)).toBe(true);
   } finally { await world.close(); }
 });
+
+test.skipIf(!testPostgresUrl)("after a rollback the registration policy is that of the API that works", async () => {
+  const world = await setup();
+  const policy = async () => (await world.admin`SELECT registration FROM relay_auth_policy`)[0].registration;
+  try {
+    const old = await world.start("old", true, { accountAuth: auth("open") });
+    const next = await world.start("new", true, { accountAuth: auth("closed") });
+    expect(await world.request(next)).toBe(200);
+    expect(await policy()).toBe("closed");
+    await next.stop();
+    await until(async () => await world.health(old) === 200 && world.events.includes("old stopped"));
+    expect(await world.request(old)).toBe(200);
+    expect(await policy()).toBe("open");
+  } finally { await world.close(); }
+});
+
+test.skipIf(!testPostgresUrl)("an API that fails to take over gives the work back, is not ready, and recovers by itself", async () => {
+  const world = await setup();
+  try {
+    const old = await world.start("old");
+    const next = await world.start("new", true, { accountAuth: auth("open") });
+    await world.admin`ALTER TABLE relay_auth_policy RENAME TO hidden`;
+    expect(await world.request(next)).toBe(500);
+    expect(await world.owner()).toBe("");
+    await until(() => world.events.includes("old stopped"));
+    // The one that still can takes the work back, and the broken one does not take it again.
+    expect(await world.request(old)).toBe(200);
+    expect(await world.request(next)).toBe(503);
+    await write(old, "one");
+    await old.stop();
+    await Bun.sleep(1000);
+    expect(await world.health(next)).toBe(503);
+
+    await world.admin`ALTER TABLE hidden RENAME TO relay_auth_policy`;
+    await until(async () => await world.health(next) === 200, 10_000);
+    expect(world.events.at(-1)).toBe("new serves");
+    await write(next, "one", 2);
+  } finally { await world.close(); }
+}, 20_000);
+
+test.skipIf(!testPostgresUrl)("a connection that was cut without a word does not keep the API from noticing a takeover", async () => {
+  const world = await setup();
+  const target = new URL(world.url);
+  const pairs: [Socket, Socket][] = [];
+  const proxy = createServer(near => {
+    const far = connect(Number(target.port), target.hostname);
+    pairs.push([near, far]);
+    near.on("error", () => far.destroy()).pipe(far);
+    far.on("error", () => near.destroy()).pipe(near);
+  });
+  await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  try {
+    const through = Object.assign(new URL(world.url), { port: String((proxy.address() as { port: number }).port) }).href;
+    const api = await world.start("a", true, {}, through);
+    for (const [near, far] of pairs.splice(0)) { near.unpipe(far); far.unpipe(near); near.pause(); far.pause(); }
+    await until(async () => await world.health(api) === 503, 15_000);
+    await until(async () => await world.health(api) === 200, 25_000);
+    await world.admin`UPDATE relay_serving SET owner = 'another API'`;
+    await until(() => world.events.includes("a stopped"), 15_000);
+    for (const pair of pairs) for (const socket of pair) socket.destroy();
+  } finally {
+    proxy.close();
+    await world.close();
+  }
+}, 60_000);
 
 test.skipIf(!testPostgresUrl)("the API stays when its connections end, and works again when PostgreSQL does", async () => {
   const world = await setup();

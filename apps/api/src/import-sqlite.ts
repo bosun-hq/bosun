@@ -1,6 +1,6 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createPostgres, migratePostgres, parsePostgresPoolMax, parsePostgresPoolMode } from "./postgres.ts";
-import { requireStoppedApi } from "./serving.ts";
+import { abandonedOwner, requireStoppedApi } from "./serving.ts";
 import { STORE_FORMAT } from "./store.ts";
 import { restoredDeletionRows, restoredPurgeObjects, sqlitePurgeCharges } from "./thread-deletion-restore.ts";
 import { envSetting, readSecretSetting } from "./config-env.ts";
@@ -172,8 +172,9 @@ async function run() {
     }
     const client = createPostgres(url, { poolMode, max });
     try {
+      const abandoned = await abandonedOwner(client);
       const imported = await client.begin(async tx => {
-        if (!await requireStoppedApi(tx)) throw new ImportError("Stop the PostgreSQL relay before importing.");
+        if (!await requireStoppedApi(tx, abandoned)) throw new ImportError("Stop the PostgreSQL relay before importing.");
         await migratePostgres(client);
         await tx.unsafe(`LOCK TABLE ${[...tables, "relay_sqlite_import"].map(relation).join(", ")} IN ACCESS EXCLUSIVE MODE`);
         const [prior] = await tx`SELECT fingerprint FROM public.relay_sqlite_import`;

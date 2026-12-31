@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the PostgreSQL and replica tests and the load test on a throw-away Ubuntu VM, as its startup script. BRANCH in the
-# instance metadata chooses what to test. Everything it reports goes to
-# the serial console between BOSUN-BEGIN and BOSUN-END. The VM switches itself off half an hour later.
+# instance metadata chooses what to test. Everything it reports goes to the serial console between BOSUN-BEGIN and
+# BOSUN-END. It never switches the VM off: give the VM a maximum run duration that deletes it.
 exec > >(tee /var/log/bosun-test.log > /dev/console) 2>&1
 [ -e /var/bosun-done ] && exit 0
 touch /var/bosun-done
@@ -51,6 +51,3 @@ load USERS=3500 SECONDS=30 WORKERS=5 RECORDS=0.1 FRAMES=0.2 COMMANDS=0.02
 load USERS=1000 SECONDS=30 WORKERS=5 RECORDS=2 FRAMES=4 COMMANDS=0.2
 load USERS=1000 SECONDS=30 WORKERS=5 RECORDS=2 FRAMES=4 COMMANDS=0.2 POOL=20
 echo BOSUN-END
-# Time to read the serial console.
-sleep 1800
-poweroff

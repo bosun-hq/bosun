@@ -3,7 +3,7 @@ import { drizzle } from "drizzle-orm/bun-sql";
 import { DeviceList } from "@bosun/identity";
 import { pgOperation } from "./meta-retention.ts";
 import { PgStore } from "./pg-store.ts";
-import { requireStoppedApi } from "./serving.ts";
+import { abandonedOwner, requireStoppedApi } from "./serving.ts";
 import {
   capturedCheckpointCharges, capturedPurgeCharges, mergeRestoredPurgeObjects, purgeBlobCharges, purgeCheckpointCharges,
   reconciledDeletionRows, savedPurgeCharges, verifiedPurgeCharges, verifyRestoredDeletion,
@@ -37,9 +37,10 @@ async function purgeRows(tx: TransactionSQL) {
   return rows.map(row => ({ ...row, retry_at: Number(row.retry_at) }));
 }
 
-export function exportPostgresDeletionJournal(client: SQL): Promise<Extract<JournalSnapshot, { version: 2 }>> {
+export async function exportPostgresDeletionJournal(client: SQL): Promise<Extract<JournalSnapshot, { version: 2 }>> {
+  const abandoned = await abandonedOwner(client);
   return client.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
-    if (!await requireStoppedApi(tx)) throw new Error("Stop the PostgreSQL account service before exporting");
+    if (!await requireStoppedApi(tx, abandoned)) throw new Error("Stop the PostgreSQL account service before exporting");
     const journal = [...reconciledDeletionRows(await journalRows(tx))];
     const objects = [...mergeRestoredPurgeObjects(await purgeRows(tx))];
     const [schema] = await tx`SELECT to_regclass('thread_purge_charges') IS NOT NULL AS migrated`;

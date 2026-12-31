@@ -1,10 +1,10 @@
 import { connectCluster } from "@bosun/cluster";
 import { drizzle } from "drizzle-orm/bun-sql";
 import { PgStore } from "./pg-store.ts";
-import { createPostgres, isPostgresUnavailable, migratePostgres, type PostgresPoolMode } from "./postgres.ts";
+import { isPostgresUnavailable, migratePostgres, renewablePostgres, type PostgresPoolMode } from "./postgres.ts";
 import { loadPostgresDeletionJournal, restorePostgresDeletions, type PostgresDeletionRestore } from "./postgres-deletion-restore.ts";
 import { RotationPersistence } from "./recovery-checkpoints.ts";
-import { PostgresServing, REPLICAS_OWNER } from "./serving.ts";
+import { abandonedOwner, PostgresServing, REPLICAS_OWNER } from "./serving.ts";
 import { serveRelay, type RelayCluster, type RelayOptions } from "./server.ts";
 
 export interface ClusterSettings {
@@ -53,7 +53,7 @@ export async function startPostgresAccount(
   }
   if (restore && postgres.cluster) throw new Error("PostgreSQL restore runs in a single process without Redis");
   const snapshot = restore && await loadPostgresDeletionJournal(restore);
-  const client = createPostgres(url, {
+  const { client, renew } = renewablePostgres(url, {
     ...(postgres.poolMode !== undefined && { poolMode: postgres.poolMode }),
     ...(postgres.poolMax !== undefined && { max: postgres.poolMax }),
   });
@@ -73,8 +73,9 @@ export async function startPostgresAccount(
       // A restored listener must never bind while the target can still contain
       // readable ciphertext or an uncommitted terminal fence.
       await migratePostgres(client);
-      // The restored row names the API that ran when the backup was made.
-      if (!await ownership.claim()) throw new Error("Stop the PostgreSQL account service before restoring");
+      // The restored row names the API that ran when the backup was made. One that still works is not replaced: the URL
+      // can be that of the wrong database.
+      if (await abandonedOwner(client) === undefined || !await ownership.claim()) throw new Error("Stop the PostgreSQL account service before restoring");
       const recovery = new RotationPersistence(store, options.recoveryCheckpointPath);
       try { await recovery.verify(); } finally { recovery.close(); }
       await client.begin(async tx => {
@@ -98,6 +99,7 @@ export async function startPostgresAccount(
       claim: claimOptions => ownership.claim(claimOptions),
       check: () => ownership.check(),
       vacant: () => ownership.vacant(),
+      renew,
       async release() {
         // The others still work. When two stop at the same moment, the row stays, which is harmless.
         if (cluster && await cluster.others() > 0) return;
@@ -110,6 +112,7 @@ export async function startPostgresAccount(
     void account.ready.catch(() => account.stop()).catch(() => {});
     return account;
   } catch (error) {
+    await ownership.release().catch(() => {});
     await close(0).catch(() => {});
     throw error;
   }
