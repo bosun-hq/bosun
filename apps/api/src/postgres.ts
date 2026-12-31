@@ -407,12 +407,13 @@ function watchBusinessDatabase(businessUrl: string, leasePid: number, leaseServe
         if (waiting.delete(client)) void drop(client);
       });
     },
-    async stop() {
+    /** Does not wait: Bun 1.4.3 never finishes closing a connection whose query hangs, and the lease has to be released. */
+    stop() {
       stopped = true;
       const clients = [...waiting, ...(idle ? [idle] : [])];
       waiting.clear();
       idle = undefined;
-      await Promise.all(clients.map(drop));
+      for (const client of clients) void drop(client);
     },
   };
 }
@@ -463,7 +464,7 @@ async function acquireDirectPostgresRelayLease(
           : release`SELECT pg_advisory_unlock(1819504042, 2)`);
       } finally {
         clearTimeout(timeout);
-        await business?.stop();
+        business?.stop();
         reserved?.release();
         reserved = undefined;
         await client.close({ timeout: 0 });
