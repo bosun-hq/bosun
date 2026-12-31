@@ -40,50 +40,62 @@ a[href] {
 }
 
 /* Sleek, low-contrast, pill scrollbars with a 10px drag hit zone (4px visual thumb at rest -> 6px on hover/drag)
-   and transparent track even when macOS "Show scroll bars: Always" is enabled. */
-*::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
+   and transparent track even when macOS "Show scroll bars: Always" is enabled. They take 10px from the content, so
+   touch screens keep their own, which lie over it. */
+:root { --scroll-gutter: 0px; }
 
-*::-webkit-scrollbar-track,
-*::-webkit-scrollbar-corner {
-  background: transparent;
-}
+@media (hover: hover) and (pointer: fine) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
 
-*::-webkit-scrollbar-thumb {
-  min-width: 32px;
-  min-height: 32px;
-  border-radius: 999px;
-  border: 3px solid transparent;
-  background-clip: padding-box;
-  background-color: var(--scrollbar-thumb);
-}
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
 
-*::-webkit-scrollbar-thumb:hover {
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  background-color: var(--scrollbar-thumb-hover);
-}
+  *::-webkit-scrollbar-thumb {
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: padding-box;
+    background-color: var(--scrollbar-thumb);
+  }
 
-*::-webkit-scrollbar-thumb:active {
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  background-color: var(--scrollbar-thumb-active);
+  *::-webkit-scrollbar-thumb:hover {
+    border: 2px solid transparent;
+    background-clip: padding-box;
+    background-color: var(--scrollbar-thumb-hover);
+  }
+
+  *::-webkit-scrollbar-thumb:active {
+    border: 2px solid transparent;
+    background-clip: padding-box;
+    background-color: var(--scrollbar-thumb-active);
+  }
+
+  /* WebKit before 18.2 does not know scrollbar-width, which hides the bar of these elsewhere. */
+  :is(.ask-tabs, .panel-tabs, .usage-heat__weeks, .usage-phone__filters, .bosun-thread-links ul, .bosun-attachments__list)::-webkit-scrollbar {
+    display: none;
+  }
+
+  .scroll-body,
+  .bosun-sidebar-scroll,
+  .bosun-split-pane__body {
+    scrollbar-gutter: stable;
+  }
+
+  @supports selector(::-webkit-scrollbar) {
+    :root { --scroll-gutter: 10px; }
+  }
 }
 
 @supports not selector(::-webkit-scrollbar) {
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--scrollbar-thumb) transparent;
-  }
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .scroll-body,
-  .bosun-sidebar-scroll,
-  .bosun-split-pane__body {
-    scrollbar-gutter: stable;
   }
 }
 
@@ -1560,6 +1572,8 @@ a:focus-visible,
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  /* The scrollbar lies in the sidebar's own padding. */
+  margin-right: calc(-1 * var(--scroll-gutter));
   padding: 0 0 8px;
   display: flex;
   flex-direction: column;
@@ -4685,13 +4699,15 @@ button.status-list__line:hover,
 }
 
 /* Timeline (808px centered on desktop) */
+/* The gutters on both sides come out of the padding, so the messages keep the edges of the composer. */
 .timeline--desktop {
-  max-width: 808px;
-  padding: 20px 24px 16px;
+  max-width: calc(808px - 2 * var(--scroll-gutter));
+  padding: 20px calc(24px - var(--scroll-gutter)) 16px;
 }
 
 /* A short thread stands right above the composer. */
 .scroll-body:has(> .timeline--desktop) {
+  scrollbar-gutter: stable both-edges;
   display: flex;
   flex-direction: column;
 }

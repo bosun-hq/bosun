@@ -52,6 +52,8 @@ import {
   isArchivedSection,
   isSidebarGroupMode,
   isStringArray,
+  hiddenProjectIds,
+  isHiddenProject,
   groupSummaryBadges,
   shortBranchLabel,
   shownArchivedThreads,
@@ -386,25 +388,17 @@ export function DesktopSidebar({
   );
 
   const hiddenProjectSet = useMemo(() => new Set(hiddenProjects), [hiddenProjects]);
-  const hideProject = (key: string) =>
-    setHiddenProjects(prev => (prev.includes(key) ? prev : [...prev, key]));
-  const unhideProject = (key: string) =>
-    setHiddenProjects(prev => prev.filter(item => item !== key));
-  const isProjectHiddenInSidebar = (key: string, groupThreads: readonly ThreadSummary[] = []) => {
-    if (!hiddenProjectSet.has(key)) return false;
-    // Search always finds hidden projects, and an active project or selected thread stays visible.
-    if (filterText.trim() || activeProjectKey === key) return false;
-    if (activeRoute === "threads" && activeThreadId && groupThreads.some(t => t.id === activeThreadId)) return false;
-    return true;
+  const hideProject = (home: ProjectHome) =>
+    setHiddenProjects(prev => [...new Set([...prev, ...hiddenProjectIds(home)])]);
+  const unhideProject = (home: ProjectHome) => {
+    const ids = hiddenProjectIds(home);
+    setHiddenProjects(prev => prev.filter(item => !ids.includes(item)));
   };
-  const visibleGroups = useMemo(
-    () => groups.filter(g => !(g.kind === "project" && g.home && isProjectHiddenInSidebar(g.key, g.threads))),
-    [groups, hiddenProjectSet, filterText, activeProjectKey, activeRoute, activeThreadId],
-  );
-  const hiddenProjectGroups = useMemo(
-    () => groups.filter(g => g.kind === "project" && g.home && isProjectHiddenInSidebar(g.key, g.threads)),
-    [groups, hiddenProjectSet, filterText, activeProjectKey, activeRoute, activeThreadId],
-  );
+  // Any filter also finds what is in hidden projects, and the project that is open stays visible.
+  const openProjectKey = activeProjectKey ?? (activeRoute === "threads" && activeThreadId ? homes.ofThread(activeThreadId)?.key : undefined);
+  const staysHidden = (home: ProjectHome) => !hasActiveFilter && home.key !== openProjectKey && isHiddenProject(home, hiddenProjectSet);
+  const visibleGroups = groups.filter(g => !(g.kind === "project" && g.home && staysHidden(g.home)));
+  const hiddenProjectHomes = homes.list.filter(staysHidden);
 
   const selectedMachineName = machineFilter
     ? machineMap.get(machineFilter)?.name ?? machineFilter
@@ -418,11 +412,7 @@ export function DesktopSidebar({
   const shownProjects =
     machineFilter !== null || statusFilter !== "all"
       ? []
-      : homes.list.filter(h => h.name.toLowerCase().includes(projectQuery) && !isProjectHiddenInSidebar(h.key));
-  const hiddenProjectHomes =
-    machineFilter !== null || statusFilter !== "all" || filterText.trim()
-      ? []
-      : homes.list.filter(h => isProjectHiddenInSidebar(h.key));
+      : homes.list.filter(h => h.name.toLowerCase().includes(projectQuery) && !staysHidden(h));
   const renderProjectRow = (home: ProjectHome) => (
     <ProjectRow
       key={home.key}
@@ -496,7 +486,7 @@ export function DesktopSidebar({
                   </span>
                 </button>
                 {group.kind === "project" && group.home && (
-                  hiddenProjectSet.has(group.key) ? (
+                  isHiddenProject(group.home, hiddenProjectSet) ? (
                     <button
                       type="button"
                       data-testid={`unhide-project:${group.key}`}
@@ -505,7 +495,7 @@ export function DesktopSidebar({
                       title="在侧栏恢复显示"
                       onClick={e => {
                         e.stopPropagation();
-                        unhideProject(group.key);
+                        unhideProject(group.home!);
                       }}
                     >
                       <Eye size={13} strokeWidth={1.8} />
@@ -519,7 +509,7 @@ export function DesktopSidebar({
                       title="在侧栏隐藏（不删除目录或任务）"
                       onClick={e => {
                         e.stopPropagation();
-                        hideProject(group.key);
+                        hideProject(group.home!);
                       }}
                     >
                       <EyeOff size={13} strokeWidth={1.8} />
@@ -1144,7 +1134,7 @@ export function DesktopSidebar({
         )}
 
         {/* Hidden projects collapsible section (safe, local UI hide; never removes or unregisters projects) */}
-        {!filterText.trim() && statusFilter === "all" && (groupBy === "project" ? hiddenProjectGroups.length > 0 : hiddenProjectHomes.length > 0) && (
+        {hiddenProjectHomes.length > 0 && (
           <div className="bosun-sidebar-group" style={{ marginTop: 8 }} data-testid="hidden-projects-section">
             <button
               type="button"
@@ -1153,11 +1143,11 @@ export function DesktopSidebar({
               className="bosun-sidebar-archived-head"
               onClick={() => setHiddenSectionOpen(open => !open)}
             >
-              <span>已隐藏项目 · {groupBy === "project" ? hiddenProjectGroups.length : hiddenProjectHomes.length}</span>
+              <span>已隐藏项目 · {hiddenProjectHomes.length}</span>
               {hiddenSectionOpen ? <Icon name="chevron-down" size={12} /> : <Icon name="chevron-right" size={12} />}
             </button>
             {hiddenSectionOpen &&
-              (groupBy === "project" ? hiddenProjectGroups.map(g => g.home!) : hiddenProjectHomes).map(home => (
+              hiddenProjectHomes.map(home => (
                 <div key={home.key} className="bosun-sidebar-hidden-project" data-testid={`hidden-project-row:${home.key}`}>
                   <button
                     type="button"
@@ -1173,7 +1163,7 @@ export function DesktopSidebar({
                     className="bosun-sidebar-hidden-project__restore"
                     aria-label={`在侧栏恢复显示项目 ${home.name}`}
                     title="在侧栏恢复显示"
-                    onClick={() => unhideProject(home.key)}
+                    onClick={() => unhideProject(home)}
                   >
                     <Eye size={13} strokeWidth={1.8} />
                     <span>显示</span>

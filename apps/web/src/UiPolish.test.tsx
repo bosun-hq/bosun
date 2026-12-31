@@ -3,11 +3,11 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { DemoDataSource, type Machine, type ThreadId } from "@bosun/client-core";
+import { buildProjectHomes, DemoDataSource, type Machine, type ThreadId } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { MarkdownBody } from "./components/MarkdownBody.tsx";
 import { AssistantMessage } from "./components/Messages.tsx";
-import { buildSidebarGroups } from "./components/sidebar-model.ts";
+import { buildSidebarGroups, hiddenProjectIds, isHiddenProject } from "./components/sidebar-model.ts";
 import { MessageLinksContext } from "./markdown/context.ts";
 
 function setViewport(width: number) {
@@ -121,6 +121,39 @@ describe("sidebar project hiding and extra checkout indicator", () => {
     fireEvent.click(within(hiddenRow).getByTestId(`unhide-project:${key}`));
     expect(screen.getByTestId(`thread-group:${key}`)).toBeInTheDocument();
     expect(screen.queryByTestId("toggle-hidden-projects")).not.toBeInTheDocument();
+  });
+});
+
+describe("what stays hidden", () => {
+  const machine = (id: string, projects: Machine["projects"]): Machine => ({ ...demo.machines()[0]!, id, projects });
+  const dir = (id: string, name: string, remote?: string) => ({ id, name, path: `/dev/${id}`, ...(remote ? { remote } : {}) });
+  const homesOf = (...machines: Machine[]) => buildProjectHomes(machines, []).list;
+  const remote = "github.com/acme/app";
+
+  it("keeps a project hidden when a worktree of its repository appears and changes the project's key", () => {
+    const [before] = homesOf(machine("a", [dir("p1", "app", remote)]));
+    const hidden = new Set(hiddenProjectIds(before!));
+    const after = homesOf(machine("a", [dir("p1", "app", remote), dir("p2", "app-wt", remote)]));
+    expect(after.find(h => h.name === "app")!.key).not.toBe(before!.key);
+    expect(after.filter(h => isHiddenProject(h, hidden)).map(h => h.name)).toEqual(["app"]);
+  });
+
+  it("does not hide another directory that later gets the same key", () => {
+    const [before] = homesOf(machine("a", [dir("p1", "tmp")]));
+    const hidden = new Set(hiddenProjectIds(before!));
+    const [other] = homesOf(machine("b", [dir("p9", "tmp")]));
+    expect(other!.key).toBe(before!.key);
+    expect(isHiddenProject(other!, hidden)).toBe(false);
+  });
+
+  it("shows the sessions of a hidden project under a state filter", () => {
+    setViewport(1440);
+    render(<App initialSource={demo} />);
+    const key = "project:inference-engine";
+    fireEvent.click(screen.getByTestId(`hide-project:${key}`));
+    expect(screen.queryByTestId(`thread-group:${key}`)).not.toBeInTheDocument();
+    fireEvent.click(within(screen.getByTestId("sidebar-status-rail")).getByText("待跟进"));
+    expect(screen.getByTestId(`thread-group:${key}`)).toBeInTheDocument();
   });
 });
 
