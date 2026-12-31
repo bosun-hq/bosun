@@ -48,6 +48,8 @@ pub struct ActiveArtifact {
     pub files: Option<u64>,
     /// Its page may send messages to the thread.
     pub replies: bool,
+    /// The public address of this version.
+    pub website: Option<String>,
     pub updated_at: i64,
 }
 
@@ -133,6 +135,14 @@ fn artifact_kind(value: Option<&Value>) -> Option<ArtifactKind> {
     }
 }
 
+/// An address that a person may open. Another one is left out, and the artifact still counts.
+fn is_website_address(raw: &str) -> bool {
+    raw.len() <= 2_048
+        && url::Url::parse(raw).is_ok_and(|url| {
+            url.scheme() == "https" && url.has_host() && url.username().is_empty() && url.password().is_none()
+        })
+}
+
 /// Validates an `artifact` record body. Anything that does not satisfy the protocol is dropped
 /// (`None`): a card is never shown for metadata the client could not safely act on.
 pub fn parse_artifact_record(body: &Value) -> Option<ArtifactRecord> {
@@ -199,6 +209,7 @@ pub fn parse_artifact_record(body: &Value) -> Option<ArtifactRecord> {
                 entry,
                 files: d.get("files").and_then(Value::as_u64),
                 replies,
+                website: d.get("website").and_then(Value::as_str).filter(|url| is_website_address(url)).map(str::to_owned),
                 updated_at,
             }))
         }
@@ -426,6 +437,22 @@ mod tests {
         assert_eq!(a.kind, ArtifactKind::Html);
         assert_eq!(a.storage_id, None);
         assert_eq!(a.entry, None);
+    }
+
+    #[test]
+    fn keeps_only_an_address_that_can_be_opened() {
+        let website = |url: &str| {
+            let mut body = active_html();
+            body["data"]["website"] = json!(url);
+            match parse_artifact_record(&body) {
+                Some(ArtifactRecord::Active(active)) => active.website,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(website("https://calm-sun.here.now/").as_deref(), Some("https://calm-sun.here.now/"));
+        for bad in ["http://calm-sun.here.now/", "javascript:alert(1)", "https://a:b@here.now/"] {
+            assert_eq!(website(bad), None, "{bad}");
+        }
     }
 
     #[test]

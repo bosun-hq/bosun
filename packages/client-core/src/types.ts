@@ -387,6 +387,15 @@ export interface ForkThreadInput {
   workspace: "shared" | "worktree";
 }
 
+/** Whether the pages that agents make get a public address by themselves, and with whose key. */
+export interface WebsiteChoice {
+  auto: boolean;
+  /** The account has its own key for here.now. The key itself is never shown. */
+  ownKey: boolean;
+}
+/** A key of `null` removes it. */
+export interface WebsiteChange { auto?: boolean; key?: string | null }
+
 /** What the account wants to happen at a usage limit. */
 export interface UsageLimitChoice {
   onLimit: "ask" | "auto";
@@ -918,6 +927,8 @@ export interface ArtifactItem {
   state: "active" | "deleted";
   /** Its page may send messages to the thread. */
   replies?: boolean;
+  /** The public address of this version. */
+  website?: string;
   previewHtml?: string;
   previewText?: string;
   ts: number;
@@ -1440,6 +1451,9 @@ export interface BosunDataSource {
   /** Absent while the settings of the account are not known. */
   usageLimitChoice?(): UsageLimitChoice | undefined;
   setUsageLimitChoice?(change: Partial<UsageLimitChoice>): Promise<void>;
+  /** Absent while the settings of the account are not known. */
+  websiteChoice?(): WebsiteChoice | undefined;
+  setWebsiteChoice?(change: WebsiteChange): Promise<void>;
   openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
   /** All files of a site whose preview was loaded, for its other pages and for 导出文件. */

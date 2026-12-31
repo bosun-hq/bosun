@@ -320,6 +320,15 @@ reclaims their reserved bytes. Configure the bucket to expire incomplete multipa
 uploads if another application uses multipart uploads in the same bucket.
 
 
+### Websites of pages
+
+Set `BOSUN_API_HERENOW_KEY_FILE` to a mounted file with a here.now API key (`BOSUN_API_HERENOW_KEY` is also accepted) to give
+the HTML pages of agents a public address in that here.now account. It is on for every account of the service that did not turn it
+off or set a key of its own, and it needs `S3_BUCKET`. `/v0/capabilities` then has `websites: true`. The key never leaves the
+service, and the files go from the machines straight to here.now. The log has `website_published`, `website_deleted` and
+`website_failed` with the account and the name of the site. An account can publish 20 times in a minute. The reverse proxy should
+allow `POST` requests up to 1 MiB at `/v0/websites`, `/v0/websites/finalize` and `/v0/websites/delete`.
+
 ### Metadata retention
 
 Relays with attachment storage advertise `metaCompact`. Set `BOSUN_API_META_PRUNE=1`

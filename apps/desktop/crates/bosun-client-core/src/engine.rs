@@ -788,6 +788,8 @@ pub enum ClientAction {
     MoveSubtask(SubtaskMove),
     /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
     SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
+    /// Whether pages of agents go public, and the account's own key for here.now. An empty key removes it.
+    SetWebsiteChoice { auto: Option<bool>, key: Option<String> },
     /// Decisions about old enrollments of a computer, by their id.
     ReplaceMachines(Replacements),
     /// Writes, reads and deletes a small object in the bucket of `draft`, or in the saved one.
@@ -1169,6 +1171,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("on_limit", on_limit)
                 .field("subtasks", subtasks)
                 .finish(),
+            Self::SetWebsiteChoice { auto, .. } => f.debug_struct("SetWebsiteChoice").field("auto", auto).finish_non_exhaustive(),
             Self::ReplaceMachines(changes) => f.debug_tuple("ReplaceMachines").field(changes).finish(),
             Self::TestStorage { .. } => f.write_str("TestStorage"),
             Self::SaveStorage { .. } => f.write_str("SaveStorage"),
@@ -1783,6 +1786,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             version,
             deleted: false,
             replies: active.replies,
+            website: active.website.clone(),
             ts_ms: active.updated_at,
         },
         ArtifactRecord::Deleted {
@@ -1802,6 +1806,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             version,
             deleted: true,
             replies: false,
+            website: None,
             ts_ms: *updated_at,
         },
     };
@@ -2888,6 +2893,7 @@ impl ClientEngine {
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 usage_limit: None,
+                website: None,
                 machine_replacements: Default::default(),
                 storage: None,
                 pending_account: first_run.pending_account,
@@ -6926,6 +6932,10 @@ impl ClientEngine {
                 self.set_usage_limit_choice(on_limit.as_deref(), subtasks).await?;
                 Ok(ActionOutcome::Ok)
             }
+            ClientAction::SetWebsiteChoice { auto, key } => {
+                self.set_website_choice(auto, key).await?;
+                Ok(ActionOutcome::Ok)
+            }
             ClientAction::ReplaceMachines(changes) => {
                 self.replace_machines(changes).await?;
                 Ok(ActionOutcome::Ok)
@@ -7196,6 +7206,7 @@ impl ClientEngine {
             d.machine_replacements = Default::default();
             d.state.settings.machine_replacements = Default::default();
             d.state.settings.usage_limit = None;
+            d.state.settings.website = None;
             d.storage_log = Default::default();
             d.state.settings.storage = None;
             d.state.removed_machine_ids.clear();

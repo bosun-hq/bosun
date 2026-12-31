@@ -13,6 +13,8 @@ import {
   readUserS3StorageSetting,
   stageAccountSetting,
   USER_S3_SETTING_FIELD,
+  readWebsiteSetting,
+  WEBSITE_SETTING_FIELD,
   type AccountSettingEnvelope,
   type AccountSettingField,
   type AccountSettingValue,
@@ -228,6 +230,8 @@ import type {
   LimitResumeInput,
   UsageFilter,
   UsageLimitChoice,
+  WebsiteChange,
+  WebsiteChoice,
   UsageCalendarDay,
   UsageSnapshot,
   WebPushRegistrationPayload,
@@ -1040,6 +1044,7 @@ function recordBodyToTimelineItem(
         mime,
         state: "active",
         ...(d.replies ? { replies: true } : {}),
+        ...(d.website ? { website: d.website } : {}),
         ts: d.updatedAt,
       };
     }
@@ -6095,7 +6100,23 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     this.emit({ type: "devices" });
   }
 
-  private async publishChoice(field: AccountSettingField, value: string): Promise<void> {
+  websiteChoice(): WebsiteChoice | undefined {
+    const settings = this.state === "connected" ? this.accountSettingsSub?.snapshot() : undefined;
+    if (!settings) return undefined;
+    const { auto, key } = readWebsiteSetting(settings);
+    return { auto, ownKey: key !== undefined };
+  }
+
+  async setWebsiteChoice(change: WebsiteChange): Promise<void> {
+    const settings = this.accountSettingsSub?.snapshot();
+    if (!settings) throw new ProtocolError("offline", "未连接账号服务");
+    const now = readWebsiteSetting(settings);
+    const key = change.key === undefined ? now.key : change.key ?? undefined;
+    await this.publishChoice(WEBSITE_SETTING_FIELD, { v: 1, auto: change.auto ?? now.auto, ...(key && { key }) });
+    this.emit({ type: "devices" });
+  }
+
+  private async publishChoice(field: AccountSettingField, value: AccountSettingValue): Promise<void> {
     const settings = this.accountSettingsSub?.snapshot();
     if (!this.hlcClock || !settings) throw new ProtocolError("offline", "未连接账号服务");
     const previous = settings.get(field);
@@ -6309,7 +6330,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
             throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
           }
           if (err instanceof BlobNotFoundError) {
-            throw new ProtocolError("not_found", "未找到该产物文件或已过期");
+            throw new ProtocolError("not_found", "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试");
           }
           if (err instanceof BlobQuotaError) {
             throw new ProtocolError("unavailable", "产物存储配额受限，暂无法加载");

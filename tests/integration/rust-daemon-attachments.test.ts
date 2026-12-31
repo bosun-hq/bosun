@@ -235,10 +235,10 @@ describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
       expect(daemon.storage!.state.writes).toBe(1);
       if (kind === "after") return;
 
-      // An earlier version forgot it instead of sending it. It is sent at the next start.
+      // An earlier version forgot it instead of sending it. It is sent at the next start, whatever kind it has.
       daemon.storage!.state.down = true;
-      writeFileSync(join(daemon.project, "page.html"), `${page}<p>2`);
-      const again = Bun.spawn([RUST_BOSUND, "artifact", "push", "page.html", "--id", item],
+      writeFileSync(join(daemon.project, "notes.md"), "# 批注\n");
+      const again = Bun.spawn([RUST_BOSUND, "artifact", "push", "notes.md", "--id", item],
         { cwd: daemon.project, env: { ...daemon.env(), BOSUN_THREAD_ID: original }, stdout: "pipe", stderr: "pipe" });
       expect(await new Response(again.stderr).text()).toBe("");
       const second = await client.waitFor(thread, body => body.kind === "artifact" && body.data.version === 2, "the second version", 15_000);
@@ -252,7 +252,8 @@ describe.skipIf(!hasRustDaemon)("pictures of a Rust daemon", () => {
       const { bytes: size, blob, fileKey } = second.data;
       await until(() => daemon.storage!.state.writes === 2, 20_000, "the upload after the start");
       await until(() => unsent() === 0, 10_000, "nothing waits");
-      expect(Buffer.from(await fromStorage(client, thread, { size, blob, fileKey } as BlobReference)).toString()).toBe(`${page}<p>2`);
+      expect(Buffer.from(await fromStorage(client, thread, { size, blob, fileKey } as BlobReference)).toString()).toBe("# 批注\n");
+      expect((await fromMachine(client, thread, `${item}/${item}`)).bytes.toString()).toBe("# 批注\n");
     }, 90_000);
   }
 

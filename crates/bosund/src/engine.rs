@@ -653,6 +653,8 @@ pub async fn start_daemon(
         account_joining: Mutex::new(None),
         identity_notify: Arc::new(Notify::new()),
         user_s3: Arc::clone(&user_s3),
+        websites: crate::websites::Websites::new(&paths.home),
+        websites_changed: Arc::default(),
         blob_backend: Mutex::new(None),
         s3_setting_hlc: Mutex::new(None),
         remote_relay: Mutex::new(None),
@@ -900,6 +902,7 @@ pub async fn start_daemon(
             }
             *detach_shared.upgraded_account.lock().unwrap() = None;
             let _ = detach_shared.user_s3.set_config(None);
+            detach_shared.websites.forget_account();
             detach_shared.detach_notify.notify_one();
         }));
 
@@ -1618,6 +1621,8 @@ pub(crate) struct EngineShared {
     account_joining: Mutex<Option<(Arc<LocalRelayBroker>, Arc<UpgradeContext>)>>,
     identity_notify: Arc<Notify>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
+    pub(crate) websites: crate::websites::Websites,
+    pub(crate) websites_changed: Arc<tokio::sync::Notify>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
     pub(crate) s3_setting_hlc: Mutex<Option<(u64, u64, String)>>,
     pub(crate) remote_relay: Mutex<Option<RemoteRelayHandle>>,
@@ -3147,6 +3152,7 @@ impl EngineShared {
         }
         if body.kind == "artifact" && body.status == "cancelled" {
             self.remove_artifact_files(thread_id, &body.item);
+            self.websites_changed.notify_one();
         }
         Ok(env)
     }
@@ -8765,6 +8771,7 @@ async fn run_in_process_engine(
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
     crate::blob_uploads::spawn(&shared);
+    crate::websites::spawn(&shared);
     live_frames::spawn(&shared);
     crate::snapshots::spawn(&shared);
     crate::native_import::spawn(&shared);
@@ -9210,6 +9217,9 @@ async fn run_in_process_engine(
                                         "account": rs.account,
                                         "after": next,
                                     }));
+                                } else {
+                                    shared.websites.settings_read(&rs.account);
+                                    shared.websites_changed.notify_one();
                                 }
                             }
                             "mailbox_end" => remote_sync.mailbox_done = true,
@@ -9796,7 +9806,7 @@ fn apply_account_setting_envelope(
         return;
     };
     let Some(secret) = account_keys.get(&env.key) else {
-        return;
+        return shared.websites.setting_unread();
     };
     let Some(obj) = raw.as_object() else {
         return;
@@ -9825,7 +9835,8 @@ fn apply_account_setting_envelope(
     let Some(field) = body.get("field").and_then(Value::as_str) else {
         return;
     };
-    if field != USER_S3_SETTING_FIELD && !thread_limit::is_limit_setting(field) {
+    let is_website = field == crate::websites::SETTING_FIELD;
+    if field != USER_S3_SETTING_FIELD && !is_website && !thread_limit::is_limit_setting(field) {
         return;
     }
     // Verify slot binding (`slt_` + first 26 base32 chars of HMAC-SHA256(HKDF(secret, "bosun/acct-slot/v0", key), field)).
@@ -9850,6 +9861,10 @@ fn apply_account_setting_envelope(
         return;
     }
     let next_hlc = (wall, n, dev.to_owned());
+    if is_website {
+        shared.websites.apply_setting(&env.account, next_hlc, &body["value"]);
+        return shared.websites_changed.notify_one();
+    }
     if thread_limit::is_limit_setting(field) {
         return shared.limits.apply_setting(field, next_hlc, &body["value"]);
     }

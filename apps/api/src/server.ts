@@ -35,6 +35,7 @@ import { Store } from "./store.ts";
 import { stagingDeletionFixtureEmail, stagingEmailHeader, stagingOtpHeader, stagingTestersHeader } from "./staging-otp.ts";
 import { ThreadPurge } from "./thread-purge.ts";
 import { deletionReply, readDeletionMarker, type DeletionRow } from "./thread-deletion-journal.ts";
+import { Websites, WEBSITES_PATH, WEBSITES_FINALIZE_PATH, WEBSITES_DELETE_PATH, type WebsiteOptions } from "./websites.ts";
 import { errorCode, forwardDirect, isId, parseCommand, parseDevice, parseDisc, parseFrame, parseGrantEnv, parseMeta, parseRecord, validated } from "./wire.ts";
 
 export const VAPID_PUBLIC_KEY_PATH = "/v1/push/vapid-public-key";
@@ -78,6 +79,8 @@ export interface RelayOptions {
   /** How long `stop` keeps serving after readiness fails, so that load balancers can move new work elsewhere. */
   shutdownDelayMs?: number;
   blobs?: Omit<BlobOptions, "now" | "active" | "managed">;
+  /** Puts the pages of agents on here.now with the key of this service. */
+  websites?: WebsiteOptions;
   /** Accounts explicitly enabled after the service, writer and clients are compatible. */
   threadDeletionAccounts?: ReadonlySet<string>;
   /** Independent owner-only recovery rotation checkpoint witness. */
@@ -453,6 +456,8 @@ export function serveRelay(
       },
     });
   };
+  // The clients prove who they are for the origin of the uploads, so there is none without storage.
+  const websites = blobs && opts.websites && new Websites(opts.websites, requestWindow("websites", 20));
   const purge = new ThreadPurge(store.db, now, blobs && opts.blobs && {
     hasLease: (account, blob) => blobs.hasLease(account, blob),
     delete: (key, signal) => opts.blobs!.objects.delete(key, signal, true),
@@ -2589,10 +2594,15 @@ export function serveRelay(
           }
           return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
         }
+        if (url.pathname === WEBSITES_PATH || url.pathname === WEBSITES_FINALIZE_PATH || url.pathname === WEBSITES_DELETE_PATH) {
+          if (!accepting) return unavailable();
+          if (!websites) return Response.json({ code: "not_configured" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+          return trackWrite(websites.handleRequest(req, url.pathname, authenticateUploadDevice(clientIp())));
+        }
         if (url.pathname === "/health") return health(url.pathname);
         // What this deployment can do, for whoever set it up. It says nothing about how it is configured.
         if (url.pathname === "/v0/capabilities" && req.method === "GET") {
-          return Response.json({ attachments: blobs !== undefined }, { headers: { "Cache-Control": "no-store" } });
+          return Response.json({ attachments: blobs !== undefined, ...(websites && { websites: true }) }, { headers: { "Cache-Control": "no-store" } });
         }
         if (url.pathname === "/metrics") {
           if (opts.metrics === false) return new Response(null, { status: 404 });

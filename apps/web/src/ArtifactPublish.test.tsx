@@ -2,7 +2,7 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProtocolError } from "@bosun/protocol";
-import type { ArtifactItem, BosunDataSource, PublishProgress, WebsitePublishPort } from "@bosun/client-core";
+import type { ArtifactItem, BosunDataSource, PublishProgress, WebsiteChange, WebsitePublishPort } from "@bosun/client-core";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 import { PublishPage } from "./settings/PublishPage.tsx";
 
@@ -96,6 +96,42 @@ describe("发布网站", () => {
       expect(screen.queryByTestId("artifact-publish")).toBeNull();
       unmount();
     }
+  });
+
+  it("shows the address of a page that is on the web already", () => {
+    const website = "https://calm-sun.here.now/";
+    const { rerender } = render(pane(port(), { website }));
+    const link = screen.getByTestId("artifact-website-link") as HTMLAnchorElement;
+    expect([link.textContent, link.href]).toEqual(["calm-sun.here.now", website]);
+    expect(screen.queryByTestId("artifact-publish")).toBeNull();
+    rerender(pane(port(), { website, state: "deleted" }));
+    expect(screen.queryByTestId("artifact-website")).toBeNull();
+  });
+
+  it("keeps the choice and the own key in the account", async () => {
+    let choice = { auto: true, ownKey: false };
+    const setWebsiteChoice = vi.fn(async ({ auto = choice.auto, key }: WebsiteChange) => {
+      choice = { auto, ownKey: key === undefined ? choice.ownKey : key !== null };
+    });
+    const source = { websiteChoice: () => choice, setWebsiteChoice };
+    // The key that this computer already has is only for 发布网站 beside an artifact.
+    const websites = port();
+    const { rerender } = render(<PublishPage port={websites} source={source} />);
+    await waitFor(() => expect(screen.getByTestId("publish-key-status").textContent).toBe("仅用于手动发布"));
+    fireEvent.click(screen.getByTestId("publish-key-edit"));
+    fireEvent.change(screen.getByTestId("publish-key-input"), { target: { value: "synthetic-local-test-key" } });
+    fireEvent.click(screen.getByTestId("publish-key-save"));
+    await waitFor(() => expect(screen.getByTestId("publish-key-status").textContent).toBe("已配置"));
+    expect(setWebsiteChoice).toHaveBeenLastCalledWith({ key: "synthetic-local-test-key" });
+    expect(websites.saveCredential).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByTestId("publish-auto"));
+    await waitFor(() => expect(setWebsiteChoice).toHaveBeenLastCalledWith({ auto: false }));
+    rerender(<PublishPage port={websites} source={source} />);
+    expect(screen.getByTestId("publish-auto").getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(screen.getByTestId("publish-key-delete"));
+    fireEvent.click(screen.getByTestId("publish-key-delete-confirm"));
+    await waitFor(() => expect(screen.getByTestId("publish-key-status").textContent).toBe("未配置"));
+    expect(setWebsiteChoice).toHaveBeenLastCalledWith({ key: null });
   });
 
   it("keeps the key out of sight once it is saved", async () => {

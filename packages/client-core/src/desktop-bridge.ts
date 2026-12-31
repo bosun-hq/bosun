@@ -163,6 +163,8 @@ import type {
   ForkThreadInput,
   LimitResumeInput,
   UsageLimitChoice,
+  WebsiteChange,
+  WebsiteChoice,
   UsageModelRow,
   UsageRange,
   UsageCalendarDay,
@@ -541,6 +543,7 @@ interface RustAppState {
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
     usageLimit?: UsageLimitChoice | null;
+    website?: WebsiteChoice | null;
     machineReplacements?: unknown;
     storage?: DesktopStorageView | null;
   };
@@ -706,7 +709,7 @@ function localizeAttachmentError(err: unknown): unknown {
 }
 
 const ARTIFACT_ERROR_TEXT: Record<string, string> = {
-  not_found: "未找到该产物文件或已过期",
+  not_found: "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试",
   not_synced: "该产物的正文尚未同步到此客户端，暂无法在此预览",
   too_large: "产物超过体积安全上限，暂无法加载",
   offline: "未连接中继，恢复连接后可加载产物",
@@ -2222,6 +2225,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           mime,
           state: deleted ? "deleted" : "active",
           ...(raw.replies === true && !deleted ? { replies: true } : {}),
+          ...(typeof raw.website === "string" && !deleted ? { website: raw.website } : {}),
           ...(previewHtml !== undefined ? { previewHtml } : {}),
           ...(previewText !== undefined ? { previewText } : {}),
           ts,
@@ -3061,6 +3065,18 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
 
   async setUsageLimitChoice(change: Partial<UsageLimitChoice>): Promise<void> {
     await this.dispatchAction({ kind: "setUsageLimitChoice", ...change });
+  }
+
+  websiteChoice(): WebsiteChoice | undefined {
+    return this.connection() === "connected" ? this.snapshot?.state.settings?.website ?? undefined : undefined;
+  }
+
+  async setWebsiteChoice(change: WebsiteChange): Promise<void> {
+    await this.dispatchAction({
+      kind: "setWebsiteChoice",
+      ...(change.auto !== undefined && { auto: change.auto }),
+      ...(change.key !== undefined && { key: change.key ?? "" }),
+    });
   }
 
   async openArtifactExternal(threadId: ThreadId, artifactId: string): Promise<void> {

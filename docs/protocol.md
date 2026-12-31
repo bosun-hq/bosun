@@ -1409,7 +1409,7 @@ An `artifact` record represents an internal, account-only E2E encrypted document
 - **Kinds and ceilings.** `artifactKind` is `html`, `markdown`, `text`, or `site`. Single-file artifacts (`html`, `markdown`, `text`) cap `bytes` at 16 MiB (`16,777,216`). Multi-file `site` artifacts are uncompressed `.tar` archives capped at 50 MiB total member content, 2,000 regular files, and 52 MiB (`54,525,952`) archive plaintext (below BSB0's 64 MiB limit); clients stream members directly from the verified archive without extracting tar paths to disk.
 - **Invariants.**
   - `data.artifact === body.item`, and `title` is non-blank, at most 200 UTF-16 code units, with no ASCII control characters or lone UTF-16 surrogates.
-  - When `state === "active"`: `status` is `"completed"`; `blob`, `fileKey`, and `sha256` are canonical 32-byte base64url values; `storageId` is an optional storage backend identifier (§3.6.1: omitted for relay/internal Better Upload storage, set to `stg_<26 base32>` for user-managed external S3); `bytes` is a safe integer (`>= 0` for single-file, `>= 1` for `site`); `replies` is a required boolean and may be `true` only for `html` and `site`; `entry` (a safe relative `.html`/`.htm` path of at most 512 UTF-8 bytes with no leading/trailing `/`, `.`, `..`, `\`, `?`, `#`, control chars, or lone surrogates) and `files` (`1..2000`) are required iff `artifactKind === "site"`; `deletedBy` is absent.
+  - When `state === "active"`: `status` is `"completed"`; `blob`, `fileKey`, and `sha256` are canonical 32-byte base64url values; `storageId` is an optional storage backend identifier (§3.6.1: omitted for relay/internal Better Upload storage, set to `stg_<26 base32>` for user-managed external S3); `bytes` is a safe integer (`>= 0` for single-file, `>= 1` for `site`); `replies` is a required boolean and may be `true` only for `html` and `site`; `entry` (a safe relative `.html`/`.htm` path of at most 512 UTF-8 bytes with no leading/trailing `/`, `.`, `..`, `\`, `?`, `#`, control chars, or lone surrogates) and `files` (`1..2000`) are required iff `artifactKind === "site"`; `website` is an optional public `https:` address of exactly this version (§3.6.3), and a reader drops one that it cannot open; `deletedBy` is absent.
   - When `state === "deleted"`: `status` is `"cancelled"`; `blob`, `fileKey`, `sha256`, `bytes`, `entry`, `files`, `replies`, and `storageId` are absent; `deletedBy` is an optional device id.
   - Unknown `data` fields are dropped per §2. Active relay-hosted artifact blobs (without `storageId`) participate in thread `blob_touch` renewal (§3.6), while active `storageId`-backed artifacts participate in user S3 deletion outbox cleanup on artifact delete and §7.1 thread deletion purge.
 
@@ -1615,6 +1615,22 @@ When the account service is configured with internal S3-compatible object storag
     - `s3ObjectDir(fileKey)` = `"ngb54ym5pl7bwwyl"`
     - `s3ObjectKey("", fileKey, blob)` = `"ngb54ym5pl7bwwyl/enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6eno"`
     - `s3ObjectKey("bosun/prod", fileKey, blob)` = `"bosun/prod/ngb54ym5pl7bwwyl/enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6eno"`
+
+#### 3.6.3 Public addresses of pages
+
+An `html` or `site` artifact can also be a website on here.now. The writer publishes it without a question unless `settings.publish.web` (§6.1) says `auto: false`, the agent asked for `public: false`, or the artifact wraps a picture or a PDF. The writer publishes nothing before it has read all settings of the account, or while there is one that it has no key for. **A published page is not end-to-end encrypted**: here.now has its files, and anyone with the address can open them. Only files of known web types go there, without dotfiles and names such as `credentials`.
+
+With a `key` in the setting, the writer calls here.now itself. Otherwise it asks the account service, which holds a key of its own. The writer signs these requests as a device (`Authorization: Bosun-Device`, §3.6). The files go from the writer straight to the upload links, never through the service.
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST /v0/websites` | `files: [{ path, size, contentType, hash }]` (`hash` is the SHA-256 in hex), `title`?, `site`? | `{ site, version, uploads: [{ path, url }] }`. Files that the site already has are not in `uploads`. |
+| `POST /v0/websites/finalize` | `site`, `version` | `{ url }` |
+| `POST /v0/websites/delete` | `site` | `{ deleted: true }`, also when it was gone |
+
+`site` names the site for this account only; the service answers `not_found` to another account. With `site`, the next version keeps its address. A service without a key answers 404 `not_configured`, and `/v0/capabilities` has `websites: true` when there is one. Other codes are `invalid`, `too_large`, `rate_limited` and `unavailable`.
+
+A failure never stops the artifact. The record then has no `website`, and the agent is told to use a publishing tool of its own if it has one. Deleting the artifact or its thread deletes the site; the writer tries again until here.now has done it. A site made with the account's own key stays when that key was removed first.
 
 ## 4. Frames (ephemeral)
 
@@ -5561,6 +5577,7 @@ Account-level settings (chat defaults, default reply target, notification prefer
   | `settings.chat.usageLimit.onLimit` | `"ask"`, `"auto"`, or `null` | `"ask"` leaves new pauses unscheduled. |
   | `settings.chat.usageLimit.subtasks` | `"on"`, `"off"`, or `null` | `"on"` includes child attempts when the mode is `"auto"`. |
   | `settings.storage.s3` | `UserS3StorageConfig` (v1 object below) or `null` | Relay/account default blob store (§3.6). |
+  | `settings.publish.web` | `{ v: 1, auto: boolean, key?: string }` or `null` | Pages of agents get a public address (§3.6.3). `key` is the account's own here.now key, 16–256 characters of `[A-Za-z0-9_-]`. A reader treats any other value as `auto: false`. |
 
   Writers reject other values. Readers treat an invalid winner as absent.
 New threads then default to `auto_edit`, and limit scheduling

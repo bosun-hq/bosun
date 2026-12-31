@@ -1,15 +1,23 @@
 import React, { useEffect, useState } from "react";
-import { credentialFormatOk, failureOf, type WebsitePublishPort } from "@bosun/client-core";
-import { Bullets, Button, ErrorLine, Field, Modal } from "../components/kit.tsx";
+import { credentialFormatOk, failureOf, type BosunDataSource, type WebsiteChange, type WebsitePublishPort } from "@bosun/client-core";
+import { Bullets, Button, ErrorLine, Field, Modal, Toggle } from "../components/kit.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
 import "../styles/settings.css";
 
 type KeyState = "loading" | "configured" | "missing" | "unknown";
 const STATE_TEXT: Record<KeyState, string> = { loading: "正在读取…", configured: "已配置", missing: "未配置", unknown: "无法读取" };
 
-/** 发布网站 (`apps/client/src/ui/settings/PublishPage.tsx`): this computer's key for here.now. It is never shown again. */
-export function PublishPage({ port }: { port: WebsitePublishPort }) {
-  const [state, setState] = useState<KeyState>("loading");
+type Source = Pick<BosunDataSource, "websiteChoice" | "setWebsiteChoice">;
+
+/**
+ * 发布网站: whether the pages of agents go public by themselves, and the person's own key for here.now. The key goes to
+ * the settings of the account, and to this computer (`port`) for 发布网站 beside an artifact. It is never shown again.
+ */
+export function PublishPage({ port, source }: { port?: WebsitePublishPort | undefined; source?: Source }) {
+  const choice = source?.websiteChoice?.();
+  const change = (next: WebsiteChange) => source!.setWebsiteChoice!(next);
+  const [here, setHere] = useState<KeyState>(port ? "loading" : "missing");
+  const [autoError, setAutoError] = useState<string>();
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
@@ -17,13 +25,26 @@ export function PublishPage({ port }: { port: WebsitePublishPort }) {
   const [deleting, setDeleting] = useState<"asking" | "busy">();
   const [deleteError, setDeleteError] = useState<string>();
   useEffect(() => {
+    if (!port) return;
     let gone = false;
     port.configured().then(
-      configured => { if (!gone) setState(configured ? "configured" : "missing"); },
-      failure => { if (!gone) { setState("unknown"); setError(failureOf(failure).message); } },
+      configured => { if (!gone) setHere(configured ? "configured" : "missing"); },
+      failure => { if (!gone) { setHere("unknown"); setError(failureOf(failure).message); } },
     );
     return () => { gone = true; };
   }, [port]);
+
+  const state: KeyState = choice?.ownKey ? "configured" : here;
+  // A key from before the account could keep one.
+  const onlyHere = Boolean(choice && !choice.ownKey && here === "configured");
+  const toggle = async (auto: boolean) => {
+    setAutoError(undefined);
+    try {
+      await change({ auto });
+    } catch (failure) {
+      setAutoError(failureOf(failure).message);
+    }
+  };
 
   const typed = value.trim() !== "";
   const formatOk = credentialFormatOk(value);
@@ -33,9 +54,10 @@ export function PublishPage({ port }: { port: WebsitePublishPort }) {
     setSaving(true);
     setError(undefined);
     try {
-      await port.saveCredential(value);
+      if (choice) await change({ key: value.trim() });
+      await port?.saveCredential(value);
       close();
-      setState("configured");
+      if (port) setHere("configured");
     } catch (failure) {
       setError(failureOf(failure).message);
     } finally {
@@ -46,9 +68,10 @@ export function PublishPage({ port }: { port: WebsitePublishPort }) {
     setDeleting("busy");
     setDeleteError(undefined);
     try {
-      await port.deleteCredential();
+      if (choice?.ownKey) await change({ key: null });
+      await port?.deleteCredential();
       setDeleting(undefined);
-      setState("missing");
+      setHere("missing");
     } catch (failure) {
       setDeleteError(failureOf(failure).message);
       setDeleting("asking");
@@ -60,14 +83,18 @@ export function PublishPage({ port }: { port: WebsitePublishPort }) {
   return (
     <div data-testid="settings-publish-page" className="bosun-settings-body">
       <Section title="发布网站">
-        <Row label="发布目的地" detail="产物面板里的“发布网站”会把 HTML 或静态站点发布到 here.now 个人站点，每次发布前都会列出全部文件并请你确认。">
-          <span className="set-value">here.now · 个人站点</span>
+        <Row label="自动发布网页" detail="Agent 生成的 HTML 和静态站点会自动发布到 here.now，知道链接的人都能打开。关闭后，新网页只有你的设备能看。">
+          {choice
+            ? <Toggle testId="publish-auto" label="自动发布网页" checked={choice.auto} onChange={toggle} />
+            : <span className="set-value" data-testid="publish-auto-offline">连接账号后可以更改</span>}
         </Row>
-        <Row label="here.now API 密钥" detail="只保存在这台电脑的安全凭据存储中，不会同步到其他设备。保存后不再显示原文。" last>
+        <Row label="自己的 here.now API 密钥" detail={choice
+          ? "填写后用你自己的 here.now 账户发布，不填就用 Bosun 的。密钥加密后同步到你的设备，保存后不再显示原文。"
+          : "只保存在这台电脑的安全凭据存储中，用于手动发布。保存后不再显示原文。"} last>
           <span className="set-relay">
             <StateDot on={configured} />
-            <span className="set-value" data-testid="publish-key-status">{STATE_TEXT[state]}</span>
-            {!editing && state !== "loading" && (
+            <span className="set-value" data-testid="publish-key-status">{onlyHere ? "仅用于手动发布" : STATE_TEXT[state]}</span>
+            {!editing && state !== "loading" && (choice || port) && (
               <Button testId="publish-key-edit" label={configured ? "更换密钥" : "配置密钥"} variant="tertiary" compact onClick={() => { setError(undefined); setEditing(true); }} />
             )}
             {!editing && configured && (
@@ -76,6 +103,7 @@ export function PublishPage({ port }: { port: WebsitePublishPort }) {
           </span>
         </Row>
       </Section>
+      {autoError && <ErrorLine testId="publish-auto-error">{autoError}</ErrorLine>}
       {!editing && problem}
       {editing && (
         <Section title={configured ? "更换 here.now API 密钥" : "配置 here.now API 密钥"}
@@ -97,9 +125,9 @@ export function PublishPage({ port }: { port: WebsitePublishPort }) {
             <Button testId="publish-key-delete-confirm" label="删除密钥" busyLabel="正在删除…" variant="danger" busy={deleting === "busy"} onClick={() => void remove()} />
           </>}>
           <Bullets lines={[
-            "只删除这台电脑上的密钥配置",
+            choice?.ownKey ? "所有设备都不再使用这个密钥，之后的网页用 Bosun 的 here.now 账户发布" : "只删除这台电脑上的密钥配置",
             "已发布的页面仍在 here.now 上，撤下或删除需要在 here.now 上操作",
-            "之后再发布网站，需要先重新配置密钥",
+            port && "之后手动发布网站，需要先重新配置密钥",
           ]} />
           {deleteError && <ErrorLine testId="publish-key-delete-error">{deleteError}</ErrorLine>}
         </Modal>

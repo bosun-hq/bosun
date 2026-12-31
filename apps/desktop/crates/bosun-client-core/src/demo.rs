@@ -400,6 +400,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 version: 1,
                 deleted: false,
                 replies: false,
+                website: None,
                 ts_ms: DEMO_BASE_TS - 140_000,
             },
             TimelineItemView::ApprovalRequest {
@@ -1008,6 +1009,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             pending_account: None,
             account_switch: None,
             usage_limit: None,
+            website: None,
             machine_replacements: Default::default(),
             storage: None,
             default_workspace_mode: WorkspaceMode::Worktree,

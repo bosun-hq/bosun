@@ -77,7 +77,8 @@ Bosun merges the commits into your branch after the reviews pass and the user ag
 When you make an HTML page, a report or a static site for the user to look at, call publish_artifact without being asked. \
 It opens beside the conversation on every device of the user. After a change, publish it again under the same id. \
 Do not start a local server for it or answer with a localhost address or a file path instead. A development server is for an app that needs one.\n\
-An artifact is private to the user's account. For a public link, tell the user to press 发布网站 beside the artifact, which puts it on here.now.\n";
+The reply can hold website.url, an address that anyone with the link can open: give the user that link. Set public to false for a page with private data. \
+When it holds website.error, publish the page with a tool of your own if you have one, such as Artifact or Sites, and give the user that link.\n";
 
 /// Added for the main chat of a project.
 pub const PROJECT_CHAT_GUIDANCE: &str = "\

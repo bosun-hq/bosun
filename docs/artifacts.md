@@ -6,8 +6,8 @@ Bosun Artifacts 让运行在任意机器（macOS / Linux）上的 Agent（Claude
 
 ### 明确边界（已确认）
 
-1. **只做内部，不做对外公开分享**：所有 Artifact 仅归属账号内有该线程密钥的设备；不生成公开 URL、不做匿名访客页、不部署明文托管服务。
-2. **服务端永远看不到明文**：正文（单文件或未压缩 `.tar`）由 `bosund` 分块加密上传到现有 §3.6 对象存储（`ThreadBlobTransfers`），标题、类型、入口页与 `fileKey` 全在线程加密记录内，`bosun-relay` 和 `apps/api` 只见密文和既有明文信封头。
+1. **加密的 Artifact 只在账号内可见，网页另有公开地址**：每个 Artifact 都端到端加密，只有账号内有该线程密钥的设备能打开。`html` 和 `site` 默认还会发布到 here.now，知道链接的人都能打开（见 [协议 §3.6.3](protocol.md)）。用户可以在「设置 › 发布网站」关闭，agent 也可以用 `public: false` 不公开某一页。
+2. **Bosun 的服务端看不到明文**：正文（单文件或未压缩 `.tar`）由 `bosund` 分块加密上传到现有 §3.6 对象存储（`ThreadBlobTransfers`），标题、类型、入口页与 `fileKey` 全在线程加密记录内，`bosun-relay` 和 `apps/api` 只见密文和既有明文信封头。
 3. **时间线卡片 + 右侧/详情页单 WebView 渲染**：聊天消息流里只画轻量原生卡片（遵循 `docs/chart-spec.md`「不在消息流里直接运行自定义 HTML」）；点击卡片在桌面右侧面板（`SplitTab`）或 iPhone 推入页（`MobileRoute`）打开。Markdown / Text 走原生 `TextView` / `CodeText`；HTML / `site` 走双层沙箱 `<WebView>`。
 4. **第一版全量能力**：
    - 单文件 `html`、`markdown`、`text`（≤16 MiB）
@@ -250,9 +250,10 @@ NSH <WebView src="http://127.0.0.1:<port>/s/<token>/shell" incognito>
    - 复用同一套内容渲染器与回复状态条，顶部导航栏提供返回与「导出/删除」菜单。
 4. **主题变量注入映射（直接源自 `skills/design-system/SKILL.md` 与 `theme.json`）**：
    - 自动注入 `--background`、`--surface`、`--border`、`--text-title`、`--text-body`、`--text-subtitle`、`--text-description`、`--primary`、`--success`、`--warning`、`--danger`、`--info` 以及 `--font-sans`、`--font-mono`、`color-scheme`，让 Agent 编写的 HTML 页面无需手写样式即可融入 Bosun 浅色/深色视觉体系。
-5. **发布网站（仅桌面端）**：内部 Artifact 始终端到端加密、仅账号内可见；对外发布是单独的、由用户逐次确认的动作。
+5. **自动发布**：写入端（`crates/bosund/src/websites.rs`）发布 `html`/`site` 时同时发布到 here.now，默认用 API 服务端的密钥（`apps/api/src/websites.ts`），账号填了自己的密钥就直接用它。公开地址在记录的 `website` 里，产物面板顶部显示链接。失败时产物照常保存，工具结果会让 agent 改用它自己的发布工具。删除产物或线程会一并删除网站。
+6. **手动发布网站（仅桌面端）**：用于没有公开地址的产物，由用户逐次确认。
    - 产物面板顶栏的「发布网站」只在数据源提供 `artifactPublisher`、产物为未删除的 `html`/`site`、线程可写时出现；没有端口时不画按钮。
    - 流程状态机在 `apps/client/src/data/publish-flow.ts`（无 UI 依赖，`tests/client-artifact-publish` 覆盖）：先调用本地的 `targets()`/`preview()`，确认对话框列出目的地（here.now · 个人站点）、完整文件清单与合计、访问范围「知道链接的人都能访问，无需登录」以及文件离开加密链路的说明；只有按下「发布」才以预览的 `digest` 调用 `publish()`。产物版本变化或端口返回 `manifest_changed` 时必须重新预览并确认。
    - 发布进行中关闭对话框或面板不会丢失进度，再次打开可看到进行中或结果；失败按 `code` 给出下一步（同 digest 重试、重新预览、打开发布设置、到 here.now 检查），只显示端口的固定文案。
-   - here.now API 密钥在「设置 › 发布网站」录入，只存本机安全凭据存储，保存时只校验格式，发布时由 here.now 服务端验证；删除只影响本机配置，已发布页面仍在 here.now 上。
+   - here.now API 密钥在「设置 › 发布网站」录入，存进本机安全凭据存储；连接账号时也加密存进账号设置，供自动发布使用。保存时只校验格式，发布时由 here.now 服务端验证；删除密钥不影响已发布的页面。
    - React 界面用同一套流程（`packages/client-core/src/models/website-publish.ts`）。整理文件、上传和密钥都在桌面端的 Rust 核心里（`bosun-client-core/src/website_publish.rs`），页面拿不到密钥，也拿不到上传链接。

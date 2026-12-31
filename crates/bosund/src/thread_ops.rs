@@ -30,6 +30,7 @@ use crate::identity_ext::{
     is_blob_id, is_project_id, is_thread_id, is_wire_id, parse_checkpoint, sign_thread_deleted,
     DeviceList, IdentityError, ListCheckpoint, ThreadDeletionHead, MAX_SAFE_INTEGER,
 };
+use crate::websites::Website;
 use crate::local_relay::LocalEncryptedBlobStore;
 use crate::protocol::{ModelEffort, PermissionMode, RecordBody, RuntimeId};
 
@@ -4928,6 +4929,8 @@ pub struct ActiveArtifactInput {
     pub file_key: String,
     pub storage_id: Option<String>,
     pub replies: bool,
+    /// The public address of this version.
+    pub website: Option<String>,
     pub updated_at: i64,
     pub run: Option<String>,
 }
@@ -5034,6 +5037,9 @@ pub fn build_artifact_record(input: &ArtifactRecordInput) -> Result<RecordBody, 
                 data.insert("storageId".to_owned(), json!(sid));
             }
             data.insert("replies".to_owned(), json!(a.replies));
+            if let Some(ref url) = a.website {
+                data.insert("website".to_owned(), json!(url));
+            }
             data.insert("updatedAt".to_owned(), json!(a.updated_at));
 
             Ok(RecordBody {
@@ -5125,6 +5131,9 @@ pub struct StoredArtifact {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_id: Option<String>,
     pub replies: bool,
+    /// Its site on here.now, also while a later version is not there. A deleted artifact has it until the site is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<Website>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_by: Option<String>,
     pub updated_at: i64,
@@ -5147,6 +5156,8 @@ pub struct ArtifactPublishInput {
     pub file_key: String,
     pub storage_id: Option<String>,
     pub replies: bool,
+    /// Where this version is on the web.
+    pub website: Option<Website>,
     pub run: Option<String>,
 }
 
@@ -5255,7 +5266,7 @@ impl ArtifactStore {
         let mut state = self.state.lock().unwrap();
         let thread_map = state.threads.entry(input.thread.clone()).or_default();
 
-        let (artifact_id, version, existing_replies) = match input.artifact {
+        let (artifact_id, version, existing_replies, existing_website) = match input.artifact {
             Some(ref id) => {
                 if !is_artifact_id(id) {
                     return Err(ThreadOpError::invalid("artifact id must match art_<token>"));
@@ -5272,9 +5283,9 @@ impl ArtifactStore {
                         "cannot update a deleted artifact",
                     ));
                 }
-                (id.clone(), existing.version + 1, existing.reply_log.clone())
+                (id.clone(), existing.version + 1, existing.reply_log.clone(), existing.website.clone())
             }
-            None => (Self::new_artifact_id(), 1, Vec::new()),
+            None => (Self::new_artifact_id(), 1, Vec::new(), None),
         };
 
         let title = normalize_artifact_title(&input.title);
@@ -5291,6 +5302,7 @@ impl ArtifactStore {
             file_key: input.file_key.clone(),
             storage_id: input.storage_id.clone(),
             replies: input.replies,
+            website: input.website.as_ref().map(|website| website.url.clone()),
             updated_at: now_ms,
             run: input.run.clone(),
         }))?;
@@ -5310,6 +5322,7 @@ impl ArtifactStore {
             file_key: Some(input.file_key),
             storage_id: input.storage_id,
             replies: input.replies,
+            website: input.website.or(existing_website),
             deleted_by: None,
             updated_at: now_ms,
             reply_log: existing_replies,
@@ -5322,6 +5335,41 @@ impl ArtifactStore {
     pub fn get(&self, thread: &str, artifact: &str) -> Option<StoredArtifact> {
         let state = self.state.lock().unwrap();
         state.threads.get(thread)?.get(artifact).cloned()
+    }
+
+    /// Forgets the artifacts of a deleted thread, except for sites that are still on the web.
+    pub(crate) fn delete_thread(&self, thread: &str) {
+        let mut state = self.state.lock().unwrap();
+        let Some(artifacts) = state.threads.get_mut(thread) else { return };
+        artifacts.retain(|_, artifact| artifact.website.is_some());
+        for artifact in artifacts.values_mut() {
+            artifact.state = ArtifactState::Deleted;
+            artifact.title = String::new();
+            (artifact.blob, artifact.file_key, artifact.sha256, artifact.storage_id) = (None, None, None, None);
+            artifact.reply_log.clear();
+        }
+        if artifacts.is_empty() {
+            state.threads.remove(thread);
+        }
+        if let Err(err) = self.persist_locked(&state) {
+            tracing::error!(%thread, error = %err, "failed to forget the artifacts of a deleted thread");
+        }
+    }
+
+    pub(crate) fn websites_to_delete(&self) -> Vec<(String, String, Website)> {
+        let state = self.state.lock().unwrap();
+        let deleted = state.threads.values().flat_map(BTreeMap::values).filter(|artifact| artifact.state == ArtifactState::Deleted);
+        deleted.filter_map(|a| Some((a.thread.clone(), a.artifact.clone(), a.website.clone()?))).collect()
+    }
+
+    pub(crate) fn website_deleted(&self, thread: &str, artifact: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(artifact) = state.threads.get_mut(thread).and_then(|artifacts| artifacts.get_mut(artifact)) {
+            artifact.website = None;
+        }
+        if let Err(err) = self.persist_locked(&state) {
+            tracing::error!(%thread, error = %err, "failed to forget a website that is gone");
+        }
     }
 
     /// Lists artifacts in `thread`, sorted newest `updated_at` first, then `artifact` ascending.
@@ -7277,6 +7325,7 @@ mod tests {
             file_key: sample_blob_id(0x03),
             storage_id: None,
             replies: true,
+            website: None,
             updated_at: now + 400,
             run: Some("run_1".to_owned()),
         }))
@@ -7311,6 +7360,7 @@ mod tests {
                     file_key: sample_blob_id(0xa3),
                     storage_id: None,
                     replies: true,
+                    website: None,
                     run: Some("run_1".to_owned()),
                 },
                 now,
@@ -7548,6 +7598,7 @@ mod tests {
                 file_key: sample_blob_id(3),
                 storage_id: None,
                 replies: true, // forbidden for markdown!
+                website: None,
                 updated_at: 100,
                 run: None,
             }))
@@ -7569,6 +7620,7 @@ mod tests {
                 file_key: sample_blob_id(3),
                 storage_id: None,
                 replies: false,
+                website: None,
                 updated_at: 100,
                 run: None,
             }))

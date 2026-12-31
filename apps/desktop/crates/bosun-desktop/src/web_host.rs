@@ -1444,6 +1444,13 @@ enum DesktopBridgeAction {
         #[serde(default)]
         subtasks: Option<bool>,
     },
+    SetWebsiteChoice {
+        #[serde(default)]
+        auto: Option<bool>,
+        /// An empty key removes it.
+        #[serde(default)]
+        key: Option<String>,
+    },
     ReplaceMachines {
         changes: bosun_client_core::Replacements,
     },
@@ -2250,6 +2257,7 @@ async fn handle_bridge_action(
         DesktopBridgeAction::LeaveAccountForLocalUse => ClientAction::LeaveAccountForLocalUse,
         DesktopBridgeAction::UnlockEarlierSignIn => ClientAction::UnlockEarlierSignIn,
         DesktopBridgeAction::SetUsageLimitChoice { on_limit, subtasks } => ClientAction::SetUsageLimitChoice { on_limit, subtasks },
+        DesktopBridgeAction::SetWebsiteChoice { auto, key } => ClientAction::SetWebsiteChoice { auto, key },
         DesktopBridgeAction::ReplaceMachines { changes } => ClientAction::ReplaceMachines(changes),
         DesktopBridgeAction::TestStorage { draft, rotate_only } => ClientAction::TestStorage { draft, rotate_only },
         DesktopBridgeAction::SaveStorage { draft, rotate_only } => ClientAction::SaveStorage { draft, rotate_only },

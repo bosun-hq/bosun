@@ -50,6 +50,8 @@ export type ActiveArtifactData = {
   fileKey: string;
   storageId?: string;
   replies: boolean;
+  /** The public address of this version. */
+  website?: string;
   updatedAt: number;
 };
 
@@ -173,6 +175,13 @@ function parseArtifactKind(value: unknown): ArtifactKind {
   return value as ArtifactKind;
 }
 
+/** An address that a person may open. Another one is left out, and the artifact still counts. */
+function isWebsiteAddress(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 2_048) return false;
+  const url = URL.canParse(value) ? new URL(value) : null;
+  return url?.protocol === "https:" && !url.username && !url.password;
+}
+
 /** Validates an `artifact` record body (§3.3). Unknown `data` fields are dropped per §2. */
 export function parseArtifactRecord(body: RecordBody): RecordBody<ArtifactRecordData> {
   if (!isObj(body) || body.kind !== "artifact") throw new ProtocolError("invalid", "not an artifact record");
@@ -215,6 +224,7 @@ export function parseArtifactRecord(body: RecordBody): RecordBody<ArtifactRecord
       fileKey: d.fileKey,
       ...(d.storageId !== undefined ? { storageId: d.storageId } : {}),
       replies: d.replies,
+      ...(isWebsiteAddress(d.website) ? { website: d.website } : {}),
       updatedAt: d.updatedAt,
     };
     if (artifactKind === "site") {

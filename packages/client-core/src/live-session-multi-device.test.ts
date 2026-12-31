@@ -328,7 +328,7 @@ describe("what a device shows after a restart", () => {
     h.announce({ attachmentRead: true });
     await until(() => session.machines().some(m => m.online && m.supportsAttachmentRead));
     h.onCommand(envelope => h.refuseFile(envelope, "not_found"));
-    await expect(load()).rejects.toMatchObject({ code: "not_found", message: "未找到该产物文件或已过期" });
+    await expect(load()).rejects.toMatchObject({ code: "not_found", message: "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试" });
     h.onCommand(envelope => {
       expect(h.openBody(envelope)).toMatchObject({ op: "fs.readAttachment", path: "art_tides/art_tides" });
       h.replyFile(envelope, "blob", page);

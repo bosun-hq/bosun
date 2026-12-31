@@ -10,7 +10,7 @@ import { ArtifactFrame } from "./ArtifactFrame.tsx";
 import { PublishButton } from "./ArtifactPublish.tsx";
 import { CodeView } from "./FilePanel.tsx";
 import { Icon } from "./Icon.tsx";
-import { ActionButton, Bullets, Button, ErrorLine, Modal, Spinner } from "./kit.tsx";
+import { ActionButton, Bullets, Button, CopyButton, ErrorLine, Modal, Spinner } from "./kit.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { MoreMenu } from "./Menu.tsx";
 import { ARTIFACT_KIND_LABEL, artifactIcon } from "./TimelineCards.tsx";
@@ -134,6 +134,7 @@ export function ArtifactPreviewPane({
 
   const title = item?.title ?? fallbackTitle ?? "产物预览";
   const isActive = item?.state === "active";
+  const website = isActive ? item.website : undefined;
   const html = isActive && item.previewHtml?.trim() ? item.previewHtml : undefined;
   const text = isActive && html === undefined && item.previewText?.trim() ? item.previewText : undefined;
   const kept = threadId && item?.artifactKind === "site" ? source?.artifactSite?.(threadId, item.id) : undefined;
@@ -209,7 +210,7 @@ export function ArtifactPreviewPane({
           {item && <small className="truncate tabular" data-testid="artifact-pane-meta">{isActive ? headline(item) : "已删除"}</small>}
         </div>
         <div className="artifact-head__tools">
-          {!mobile && source?.websites && threadId && item && onOpenPublishSettings && publishOffered(item) && (
+          {!mobile && source?.websites && threadId && item && onOpenPublishSettings && !website && publishOffered(item) && (
             <PublishButton port={source.websites} threadId={threadId} item={item} onOpenSettings={onOpenPublishSettings} />
           )}
           {code !== undefined && (
@@ -248,6 +249,13 @@ export function ArtifactPreviewPane({
         </div>
       </div>
 
+      {website && (
+        <div className="artifact-website" data-testid="artifact-website" title="知道链接的人都能打开">
+          <Icon name="globe" size={13} />
+          <a className="truncate" href={website} target="_blank" rel="noopener noreferrer" data-testid="artifact-website-link">{website.replace(/^https:\/\/|\/$/g, "")}</a>
+          <CopyButton text={website} label="复制链接" />
+        </div>
+      )}
       {reply?.state === "sending" && <Banner testId="artifact-reply-status" dot={<Spinner size={13} />}>正在发送回复至原会话…</Banner>}
       {reply?.state === "sent" && (
         <Banner testId="artifact-reply-status" dot={<i className="artifact-banner__dot" />} onClose={() => setReply(undefined)}>
