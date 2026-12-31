@@ -118,7 +118,7 @@ describe("quotes", () => {
     await screen.findByTestId("quote:msg:itm_q");
     type("改这里");
     fireEvent.keyDown(input(), { key: "Enter" });
-    await waitFor(() => expect(send).toHaveBeenLastCalledWith(threadId, "> 第一行\n> 第二行\n\n改这里", []));
+    await waitFor(() => expect(send).toHaveBeenLastCalledWith(threadId, "> 第一行\n> 第二行\n\n改这里", [], undefined, expect.any(Function)));
     expect(screen.queryByTestId("composer-chips")).toBeNull();
 
     fireEvent.click(quote());

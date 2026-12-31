@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A message on the web says 已发送 as soon as the service keeps it. It used to say 正在发送… until the machine had answered, which takes several times as long. On every device, 正在发送… appears only when sending takes longer than a second.
 - Everything in a conversation that waits for you, a question, an approval, a plan or a key, is named in a line under the header (需要你) that stays in view and counts along. Each opens in the new panel 计划 on the right, or as a page on the phone. The panel also shows the current plan with its steps, the tasks and agents of the conversation, its pull requests, and what was decided and is over. It opens by itself the first time a question waits, and closing it answers nothing.
 - An answered question is one message on the right, with the question and the answer together, and it is copied and quoted as a whole. The place where it was asked keeps one line that leads there. While it waits, that place shows the question and what can be picked, with a button to answer.
 - An ordinary message no longer closes a question that an agent asked along the way. The answer names its question, on every device and after a restart. This needs Bosun of this version on the machine of the conversation. A reply of before is shown as the answer only if its text can be nothing else.

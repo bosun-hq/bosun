@@ -1,7 +1,7 @@
 import React from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { DemoDataSource, type ThreadId, type ThreadSnapshot } from "@bosun/client-core";
+import { type BosunDataSource, DemoDataSource, type ThreadId, type ThreadSnapshot } from "@bosun/client-core";
 import { NewThreadScreen } from "./screens/NewThreadScreen.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
@@ -48,8 +48,12 @@ it("shows a message at once, and exactly once when the thread has it", async () 
   const send = held("sendMessage");
   render(<Screen />);
   submit("先看测试");
-  expect(await screen.findByTestId("sending-message")).toHaveTextContent("先看测试正在发送…");
+  expect(await screen.findByTestId("sending-message")).toHaveTextContent(/^先看测试$/);
   expect(composer().value).toBe("");
+  // The service keeps it. The machine has not answered yet.
+  const [, , , , onStored] = vi.mocked<BosunDataSource["sendMessage"]>(demo.sendMessage).mock.calls[0]!;
+  act(() => onStored!());
+  expect(screen.getByTestId("sending-message")).toHaveTextContent("先看测试已发送");
 
   await act(async () => {
     stored().items.push({ kind: "user", id: "itm_new", md: "先看测试", ts: Date.now() });
@@ -109,6 +113,15 @@ it("shows the first message while the thread is created, and until the thread ha
     await redraw();
   });
   expect(screen.queryByTestId("sending-message")).not.toBeInTheDocument();
+});
+
+it("says that a message is being sent only when that takes long", async () => {
+  stored().summary.running = false;
+  held("sendMessage");
+  render(<Screen />);
+  submit("慢一点");
+  expect(await screen.findByTestId("sending-message")).toHaveTextContent(/^慢一点$/);
+  await waitFor(() => expect(screen.getByTestId("sending-message")).toHaveTextContent("慢一点正在发送…"), { timeout: 3000 });
 });
 
 it("shows thinking while it is written and hides one without text", () => {

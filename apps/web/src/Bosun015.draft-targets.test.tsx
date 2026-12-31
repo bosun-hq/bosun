@@ -191,7 +191,7 @@ it("does not replace the attempted destination after model change was refused in
   expect(screen.getByTestId("model-trigger")).toHaveTextContent("GPT-5.4");
   type();
   await act(async () => click("send-btn"));
-  expect(send).toHaveBeenCalledWith("thr_kv_cache", text, []);
+  expect(send).toHaveBeenCalledWith("thr_kv_cache", text, [], undefined, expect.any(Function));
   expect(demo.thread("thr_kv_cache")!.summary.location.runtimeId).toBe("codex");
 });
 
