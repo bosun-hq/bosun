@@ -10,7 +10,7 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 type Fence = { char: string; len: number; lang: string; start: number };
 
 /** Walks pre-split lines, reporting each with the fence it is in (null outside code). */
-function scanLines(lines: readonly string[], visit?: (line: string, index: number, fence: Fence | null, opening: boolean) => void): Fence | null {
+export function scanLines(lines: readonly string[], visit?: (line: string, index: number, fence: Fence | null, opening: boolean) => void): Fence | null {
   let fence: Fence | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -40,7 +40,7 @@ function scanLines(lines: readonly string[], visit?: (line: string, index: numbe
 export const MAX_TABLE_LINE = LIMITS.tableColumns * (LIMITS.cell + 8);
 
 /** One more than the longest run of backticks in `lines` (at least 3): a fence they cannot close. */
-function fenceFor(lines: string[]): string {
+export function fenceFor(lines: string[]): string {
   let longest = 0;
   for (const l of lines) {
     let run = 0;

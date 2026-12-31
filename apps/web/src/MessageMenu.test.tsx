@@ -86,3 +86,35 @@ it("opens the thread's menu from the phone list and does not open the thread", (
   expect(within(sheet).getByTestId("thread-copy-title-btn")).toBeInTheDocument();
   expect(screen.queryByTestId("thread-screen")).not.toBeInTheDocument();
 });
+
+it("stays open with the selection while the thread scrolls by itself, and goes when the user scrolls", async () => {
+  render(<UserMessage item={user} last={false} onQuote={vi.fn()} />);
+  const text = screen.getByText("先跑测试");
+  act(() => document.getSelection()!.selectAllChildren(text));
+  // WebKit drops the selection when the menu takes the focus, and again when the button is released.
+  const focus = HTMLElement.prototype.focus;
+  vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement, options) { focus.call(this, options); document.getSelection()!.removeAllRanges(); });
+  fireEvent.contextMenu(text, { clientX: 40, clientY: 40, buttons: 2 });
+  expect(document.getSelection()!.toString()).toBe("先跑测试");
+  document.getSelection()!.removeAllRanges();
+  fireEvent.mouseUp(text, { button: 2 });
+  await waitFor(() => expect(document.getSelection()!.toString()).toBe("先跑测试"));
+  fireEvent.scroll(document.body);
+  await act(() => new Promise(done => setTimeout(done, 200)));
+  expect(screen.getByTestId("msg-menu:u1")).toBeInTheDocument();
+  expect(screen.getByTestId("quote-selection")).toBeInTheDocument();
+  fireEvent.wheel(document.body);
+  await waitFor(() => expect(screen.queryByTestId("msg-menu:u1")).not.toBeInTheDocument());
+});
+
+it.each([0, 2])("does not bring the selection back when a press elsewhere closes it (buttons %i)", async buttons => {
+  render(<UserMessage item={user} last={false} onQuote={vi.fn()} />);
+  const text = screen.getByText("先跑测试");
+  act(() => document.getSelection()!.selectAllChildren(text));
+  fireEvent.contextMenu(text, { clientX: 40, clientY: 40, buttons });
+  fireEvent.pointerDown(document.body);
+  act(() => document.getSelection()!.removeAllRanges());
+  fireEvent.mouseUp(document.body);
+  await waitFor(() => expect(screen.queryByTestId("msg-menu:u1")).not.toBeInTheDocument());
+  expect(document.getSelection()!.toString()).toBe("");
+});

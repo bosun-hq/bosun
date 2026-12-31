@@ -2051,7 +2051,7 @@ function BosunShell({
               : {})}
           />
 
-          <div className={`bosun-desktop-workspace-row${panelExpanded ? " bosun-desktop-workspace-row--expanded" : ""}`}>
+          <div className={`bosun-desktop-workspace-row${panelExpanded ? " bosun-desktop-workspace-row--expanded" : ""}${desktopRoute === "threads" && panel?.open && activeSnapshot && !panelDrawer && !panelExpanded ? " bosun-desktop-workspace-row--split" : ""}`}>
             {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
             <div className="bosun-workspace-column">
             <main className={`bosun-workspace-card${showsDetails && detailsBeside ? " bosun-workspace-card--details" : ""}`} data-testid="desktop-workspace-card">

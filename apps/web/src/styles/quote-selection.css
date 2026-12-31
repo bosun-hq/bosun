@@ -1,0 +1,28 @@
+/* Floats at the selected text, above the thread and below menus and dialogs. */
+.quote-selection {
+  position: fixed;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--popover);
+  box-shadow: var(--shadow-md);
+  color: var(--title);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  animation: bosun-fade-in 120ms var(--ease-out);
+}
+.quote-selection > svg { flex-shrink: 0; color: var(--description); }
+.quote-selection:hover { background: linear-gradient(var(--fill-weak), var(--fill-weak)), var(--popover); }
+
+@media (hover: none) and (pointer: coarse) {
+  .quote-selection { height: 40px; padding: 0 16px 0 14px; font-size: 15px; }
+}

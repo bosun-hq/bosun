@@ -38,6 +38,7 @@ New for the API:
 | `BOSUN_API_REDIS_URL_FILE` | | File with the Redis URL, `redis://` or `rediss://`. Turns on replicas. Needs PostgreSQL. |
 | `BOSUN_API_REDIS_URL` | | The URL itself, when a file is not possible. |
 | `BOSUN_API_REDIS_PREFIX` | `bosun:api:` | Start of every key. Change it when several deployments share a Redis. |
+| `BOSUN_API_PG_LEASE_URL_FILE` | | Optional mounted file with a direct PostgreSQL primary URL for the serving lease while `BOSUN_API_DATABASE_URL_FILE` uses PgBouncer in transaction mode. |
 | `BOSUN_API_SHUTDOWN_DELAY_SECONDS` | `5` with Redis, else `0` | How long a stopping replica keeps serving after it reports that it is not ready. |
 | `BOSUN_API_MAX_CONNECTIONS` | `128` | WebSocket connections **per replica**. |
 
@@ -47,7 +48,24 @@ All replicas of a service must have the same Redis, prefix, database, `BETTER_AU
 
 ### PostgreSQL and PgBouncer
 
-Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode. Each replica has its own pool and keeps one transaction open for its lease, so plan `default_pool_size` and `max_connections` for one replica more than you run. Set `server_login_retry` to 1 or 2: with the default, PgBouncer refuses connections for 15 seconds after it found PostgreSQL down. Do not set `idle_transaction_timeout` in PgBouncer or `idle_in_transaction_session_timeout` in PostgreSQL for this user.
+Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode, and mount `BOSUN_API_PG_LEASE_URL_FILE` pointing **directly to the same PostgreSQL primary** (bypassing PgBouncer). Business traffic stays on the transaction pooler (`BOSUN_API_DATABASE_URL_FILE`) while each replica keeps one lightweight direct connection (`idle` outside startup) to hold the session-level PostgreSQL advisory lease.
+
+At startup, `bosun-api` verifies that `BOSUN_API_PG_LEASE_URL_FILE` is a direct session to the exact same writable PostgreSQL database as `BOSUN_API_DATABASE_URL_FILE`, and fails closed (`postgres_startup_failed` with `reason`) if pointed at a pooler in any mode, a read replica, or a different database. To recognize a pooler it sends the startup parameter `bosun.lease_session`, so do not add that name to PgBouncer's `track_extra_parameters`. Because the lease no longer keeps an open transaction on PgBouncer:
+
+- PostgreSQL sees no long-lived `idle in transaction` session from `bosun-api`. While a replica starts and migrates, its lease connection has one open transaction.
+- PgBouncer `PAUSE` and PostgreSQL maintenance pre-checks that wait for open transactions to drain complete immediately.
+- `idle_transaction_timeout` in PgBouncer and `idle_in_transaction_session_timeout` in PostgreSQL can stay enabled. The startup transaction of the lease connection turns the PostgreSQL limit off for itself.
+- Single-instance exclusivity, multi-replica shared access, migration/import/restore exclusion, and fail-closed shutdown on lease loss all remain enforced on the same PostgreSQL advisory lock key.
+
+Deployment coordination for `BOSUN_API_PG_LEASE_URL_FILE`:
+
+- Allow network reachability from `bosun-api` directly to the PostgreSQL primary (not through PgBouncer in either transaction or session mode, since a PgBouncer session-mode connection still pins a server backend during `PAUSE`).
+- The URL must always lead to the **current** primary: a DNS name, virtual address or TCP proxy that follows it. With the address of one fixed member, the API does not start after a switchover (`lease_in_recovery`) until the file is changed.
+- Every 5 seconds each replica checks that both URLs still lead to the same server, and exits when they do not, for example after `PAUSE`, a new primary in PgBouncer and `RESUME` while the old primary still runs. That takes up to about 10 seconds, also when a connection to the old address hangs. Until then the lease on the old primary does not keep another instance out of the new one, so stop or fence the old primary before `RESUME`.
+- Budget `max_connections` in PostgreSQL for 1 direct lease connection per `bosun-api` replica (plus 1 extra during rolling updates) in addition to PgBouncer's server pool.
+- Set `server_login_retry` to 1 or 2 in PgBouncer: with the default, PgBouncer refuses connections for 15 seconds after it found PostgreSQL down.
+
+**Limitation when no direct PostgreSQL connection is available:** If `BOSUN_API_PG_POOL_MODE=transaction` is used without `BOSUN_API_PG_LEASE_URL_FILE`, `bosun-api` cannot safely take a session advisory lock on the transaction pooler and will not weaken or drop the lease. Instead, it logs `postgres_lease_transaction_fallback` and falls back to holding a transaction-scoped advisory lock inside one permanent `READ COMMITTED READ ONLY` transaction per replica (with no XID or pinned snapshot). In that fallback mode, each replica keeps one `idle in transaction` backend on PgBouncer for its entire lifetime, which blocks PgBouncer `PAUSE` and maintenance pre-checks that wait for `idle in transaction` sessions to clear; you must also budget `default_pool_size` and `max_connections` for one replica more than you run, and leave `idle_transaction_timeout` in PgBouncer and `idle_in_transaction_session_timeout` in PostgreSQL disabled for this user.
 
 Keep PostgreSQL and Redis close to the services, below 10 ms for a round trip. With a database 50 ms away, tests showed the first text of a reply after 0.4 seconds in an open conversation and after 3 to 5 seconds in a new one. Later parts followed without a growing delay.
 
@@ -101,7 +119,8 @@ The shutdown delay has to be longer than the time the load balancer needs to not
 | Redis restarts, or is away for a few seconds | Affected sockets close with `1012` and resume. Requests that need Redis get `503` or `1013` and are retried by clients. |
 | Redis is away for longer than about 7 seconds | Every replica closes its sockets and reports not ready, because it can no longer know whether another one has taken over. They recover by themselves. |
 | Redis loses its data | As above. Pushes that were waiting are dropped, and pairing starts again. No message is lost. |
-| PostgreSQL or PgBouncer restarts or is away | Every API replica loses its lease and exits, because it can no longer know whether it may write. The platform has to restart it. It then waits for PostgreSQL, alive but not ready, and logs `waiting_for_postgres`. In the test with containers, requests failed for 2.6 seconds when PgBouncer restarted and for 5.4 seconds when PostgreSQL did. Clients resume by themselves. A command sent in that moment can end as "not confirmed", and the person decides whether to send it again. The relay is not affected. |
+| PostgreSQL restarts or is away | Every API replica loses its lease and exits, because it can no longer know whether it may write. The platform has to restart it. It then waits for PostgreSQL, alive but not ready, and logs `waiting_for_postgres`. In the test with containers, requests failed for 2.6 seconds when PgBouncer restarted (in transaction fallback mode) and for 5.4 seconds when PostgreSQL did. Clients resume by themselves. A command sent in that moment can end as "not confirmed", and the person decides whether to send it again. The relay is not affected. |
+| PgBouncer pauses or reloads (with `BOSUN_API_PG_LEASE_URL_FILE`) | Because the lease is held directly on PostgreSQL as an `idle` session rather than an open transaction on PgBouncer, `PAUSE` completes as soon as in-flight queries finish and the direct lease stays held across `PAUSE`/`RESUME`. Without `BOSUN_API_PG_LEASE_URL_FILE`, the fallback lease keeps one open transaction per replica and blocks `PAUSE` until replicas stop. |
 | Redis is not there at startup | The replica exits. The platform has to restart it. |
 | One replica is cut off from Redis | It stops serving after about 7 seconds. Until then a replaced relay connection can still reach devices on the same replica. |
 
@@ -143,7 +162,7 @@ To go back one release after a rolling update, roll the previous image out in th
 ## What to watch
 
 - `/health/ready` per replica. Fewer than two ready ones for more than a minute needs attention.
-- Container restarts, and the log events `waiting_for_exclusive_instance` (only expected in the first change), `waiting_for_postgres`, `postgres_account_lease_lost`, `postgres_startup_failed`, `redis_startup_failed` and `shutdown_failed`.
+- Container restarts, and the log events `waiting_for_exclusive_instance` (only expected in the first change), `waiting_for_postgres`, `postgres_account_lease_lost`, `postgres_lease_transaction_fallback`, `postgres_startup_failed`, `redis_startup_failed` and `shutdown_failed`.
 - WebSocket closes by code. A wave of `1012` belongs to an update or a Redis outage. A steady stream of `1012`, `1013` or `4409` does not.
 - HTTP `503` at the load balancer.
 - Redis: memory against `maxmemory`, `evicted_keys` (must be 0), `rejected_connections`, latency.

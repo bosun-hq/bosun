@@ -37,6 +37,8 @@ async function joinCluster(settings: ClusterSettings) {
 export interface PostgresAccountOptions {
   poolMode?: PostgresPoolMode;
   poolMax?: number;
+  /** Optional dedicated direct PostgreSQL URL for holding the session advisory lease. */
+  leaseUrl?: string;
   leaseHeartbeatIntervalMs?: number;
   leaseHeartbeatTimeoutMs?: number;
   /** Runs this process as one of several replicas. */
@@ -63,6 +65,7 @@ export async function startPostgresAccount(
   });
   const leaseOptions: PostgresLeaseOptions | undefined = postgres ? {
     ...(postgres.poolMode !== undefined && { poolMode: postgres.poolMode }),
+    ...(postgres.leaseUrl !== undefined && { leaseUrl: postgres.leaseUrl }),
     ...(postgres.leaseHeartbeatIntervalMs !== undefined && { heartbeatIntervalMs: postgres.leaseHeartbeatIntervalMs }),
     ...(postgres.leaseHeartbeatTimeoutMs !== undefined && { heartbeatTimeoutMs: postgres.leaseHeartbeatTimeoutMs }),
   } : undefined;

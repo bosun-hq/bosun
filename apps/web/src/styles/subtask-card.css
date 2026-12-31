@@ -2,7 +2,8 @@
 .subtask-card[data-ring="danger"] { border-color: var(--danger-border); }
 .subtask-card[data-beside] { border-color: var(--info-border); }
 .subtask-card small { font-size: 12px; line-height: 16px; color: var(--description); }
-.subtask-card__title { font-size: 14px; font-weight: 500; line-height: 20px; color: var(--title); overflow-wrap: anywhere; }
+.subtask-card__title { font-size: 14px; font-weight: 500; line-height: 20px; color: var(--title); overflow-wrap: anywhere; text-align: left; display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+button.subtask-card__title:hover { text-decoration: underline; text-underline-offset: 2px; }
 .subtask-card__place { font-family: var(--font-mono); font-size: 12px; }
 .subtask-card__more { align-self: flex-start; }
 .subtask-card__beside { display: flex; align-items: center; gap: 6px; width: 100%; padding: 10px 12px; border-radius: 12px; background: var(--fill-weak); font-size: 13px; font-weight: 500; text-align: left; color: var(--title); }

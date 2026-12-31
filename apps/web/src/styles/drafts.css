@@ -15,5 +15,3 @@
 .synced-draft > .kit-btn { grid-column: 2; }
 .synced-draft > .bosun-chip__remove { grid-column: 3; }
 .synced-draft__text { grid-column: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--body); user-select: text; }
-
-.msg-quote-selection { align-self: flex-start; }

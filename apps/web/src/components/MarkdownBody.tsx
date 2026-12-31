@@ -11,6 +11,7 @@ import { extractMath, markMath, MATH_ELEMENT, restoreMath } from "../markdown/ma
 import { closeOpenMarks } from "../markdown/writing.ts";
 import { MessageImage } from "../markdown/MessageImage.tsx";
 import { MessageLink } from "../markdown/MessageLink.tsx";
+import { fencePastedCode } from "../markdown/pasted.ts";
 import { Icon } from "./Icon.tsx";
 import "../styles/markdown.css";
 
@@ -18,6 +19,7 @@ interface MarkdownNode {
   type: string;
   value?: string;
   children?: MarkdownNode[];
+  data?: { hName: string; hProperties: Record<string, string> };
 }
 
 /** Shows a line break as one. Agents write lists with one entry per line, which Markdown would run together. */
@@ -33,6 +35,25 @@ function remarkLineBreaks() {
         const text = value ? [{ type: "text", value }] : [];
         return i === 0 ? text : [{ type: "break" }, ...text];
       });
+    });
+  };
+  return visit;
+}
+
+/** Draws the indentation that `fencePastedCode` keeps as spaces, so that a copy of the text has spaces too. */
+function remarkIndents() {
+  const visit = (node: MarkdownNode) => {
+    if (!node.children) return;
+    node.children = node.children.flatMap((child, i, all): MarkdownNode[] => {
+      visit(child);
+      const spaces = child.type === "text" && (i === 0 || all[i - 1]!.type === "break") ? /^\u00a0+/.exec(child.value ?? "")?.[0] : undefined;
+      if (!spaces) return [child];
+      return [
+        // The spaces right after a break would be dropped.
+        { type: "text", value: "" },
+        { type: "indent", children: [{ type: "text", value: " ".repeat(spaces.length) }], data: { hName: "span", hProperties: { className: "md-indent" } } },
+        { type: "text", value: child.value!.slice(spaces.length) },
+      ];
     });
   };
   return visit;
@@ -76,22 +97,24 @@ const components: Components & Record<string, unknown> = {
 const keepUrl = (url: string) => url;
 
 /** Parsing is slow, and the app draws every message again whenever anything changes. */
-export const MarkdownBody = React.memo(function MarkdownBody({ markdown, streaming = false, size }: {
+export const MarkdownBody = React.memo(function MarkdownBody({ markdown, streaming = false, typed = false, size }: {
   markdown: string;
   /** The message is still being written. */
   streaming?: boolean;
+  /** A person typed it. Code that they pasted without a fence is shown as code. */
+  typed?: boolean;
   /** "card" is the smaller text inside a card. */
   size?: "card";
 }) {
   const message = useMemo(() => {
-    const { text, formulas } = extractMath(markdown, streaming);
+    const { text, formulas } = extractMath(typed ? fencePastedCode(markdown) : markdown, streaming);
     return { text: fenceTables(streaming ? closeOpenMarks(text) : text), formulas, streaming };
-  }, [markdown, streaming]);
+  }, [markdown, streaming, typed]);
   const { text, formulas } = message;
   const open = useMemo(() => (streaming ? openFence(text) : null), [streaming, text]);
   const plugins = useMemo(
-    () => [remarkGfm, remarkCjkFriendly, remarkLineBreaks, () => (tree: unknown) => markMath(tree as Parameters<typeof markMath>[0], formulas)],
-    [formulas],
+    () => [remarkGfm, remarkCjkFriendly, remarkLineBreaks, ...(typed ? [remarkIndents] : []), () => (tree: unknown) => markMath(tree as Parameters<typeof markMath>[0], formulas)],
+    [formulas, typed],
   );
   return (
     <MessageTextContext.Provider value={message}>

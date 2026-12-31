@@ -62,14 +62,29 @@ export function useOwnPresses() {
 
 const failure = (error: unknown) => (error instanceof Error && error.message ? error.message : "没有成功，请重试。");
 
+/**
+ * Moves the focus and keeps the text that is selected. WebKit drops the selection when something outside it takes the focus.
+ * Returns what puts the selection back if it goes away after that.
+ */
+function focusBeside(element: HTMLElement | null | undefined): () => void {
+  const selection = document.getSelection();
+  const ranges = selection && !selection.isCollapsed ? Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange()) : [];
+  element?.focus({ preventScroll: true });
+  const keep = () => { if (selection?.isCollapsed) for (const range of ranges) selection.addRange(range); };
+  keep();
+  return keep;
+}
+
 /** An open menu. The page draws it while it is open, and stops when `onClose` is called. */
-export function Menu({ label, items, anchor, align = "end", width, testId, onClose }: {
+export function Menu({ label, items, anchor, align = "end", width, testId, pressing = false, onClose }: {
   label: string;
   items: MenuItems;
   anchor: MenuAnchor;
   align?: "start" | "end";
   width?: number | undefined;
   testId?: string | undefined;
+  /** The mouse button that opened it is still down. */
+  pressing?: boolean;
   onClose: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
@@ -115,23 +130,33 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
   useLayoutEffect(put, [put, expanded, error, items.length]);
 
   useEffect(() => {
-    panel.current?.focus({ preventScroll: true });
+    const keepSelection = focusBeside(panel.current);
+    // The press that opened the menu can end over it, and WebKit then drops the selection once more.
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const released = () => { settle = setTimeout(keepSelection); };
+    if (pressing) window.addEventListener("mouseup", released, { capture: true, once: true });
     const outside = (event: globalThis.PointerEvent) => {
       const target = event.target as Node;
       // The button's own press closes the menu.
-      if (!panel.current?.contains(target) && !button?.current?.contains(target)) close(false);
+      if (!panel.current?.contains(target) && !button?.current?.contains(target)) {
+        window.removeEventListener("mouseup", released, true);
+        close(false);
+      }
     };
     const onScroll = (event: Event) => {
-      if (panel.current?.contains(event.target as Node)) return;
-      if (button) put();
-      else close(false);
+      if (button && !panel.current?.contains(event.target as Node)) put();
+    };
+    // A menu at the pointer has nothing to follow, so it goes when the user scrolls (a finger presses outside first). A thread also scrolls by itself while
+    // a reply arrives, and that must not take the menu away.
+    const onUserScroll = (event: Event) => {
+      if (!button && !panel.current?.contains(event.target as Node)) close(false);
     };
     const onKey = (event: KeyboardEvent) => {
       // While the menu fades out, keys go to what comes after it.
       if (panel.current!.hasAttribute("data-closing")) return;
       const rows = [...panel.current!.querySelectorAll<HTMLElement>("[role=menuitem]:not(:disabled)")];
       const at = rows.indexOf(document.activeElement as HTMLElement);
-      const go = (index: number) => rows[(index + rows.length) % rows.length]?.focus();
+      const go = (index: number) => focusBeside(rows[(index + rows.length) % rows.length]);
       if (event.key === "Escape" || event.key === "Tab") close(true);
       else if (event.key === "ArrowDown") go(at + 1);
       else if (event.key === "ArrowUp") go(at < 0 ? -1 : at - 1);
@@ -146,15 +171,19 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
     const leave = () => close(false);
     window.addEventListener("pointerdown", outside);
     window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("wheel", onUserScroll, { capture: true, passive: true });
     window.addEventListener("resize", leave);
     window.addEventListener("keydown", onKey, true);
     return () => {
+      clearTimeout(settle);
+      window.removeEventListener("mouseup", released, true);
       window.removeEventListener("pointerdown", outside);
       window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("wheel", onUserScroll, true);
       window.removeEventListener("resize", leave);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [button, close, put]);
+  }, [button, close, put, pressing]);
 
   /** One highlight that slides from row to row. */
   const light = (row: HTMLElement | null, danger = false) => {
@@ -273,12 +302,12 @@ export function useContextMenu({ label, items, width, testId, links, render }: {
   open: boolean;
   menu: ReactNode;
 } {
-  const [at, setAt] = useState<{ x: number; y: number; pressed: HTMLElement; time: number }>();
+  const [at, setAt] = useState<{ x: number; y: number; pressed: HTMLElement; time: number; pressing: boolean }>();
   const hold = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number }>(undefined);
   const held = useRef(false);
   const drop = () => { clearTimeout(hold.current?.timer); hold.current = undefined; };
   useEffect(() => drop, []);
-  const openAt = (x: number, y: number, pressed: HTMLElement) => { drop(); if (tidyMenu(items(pressed)).length > 0) setAt({ x, y, pressed, time: performance.now() }); };
+  const openAt = (x: number, y: number, pressed: HTMLElement, pressing = false) => { drop(); if (tidyMenu(items(pressed)).length > 0) setAt({ x, y, pressed, time: performance.now(), pressing }); };
   const on = {
     onContextMenu: (event: MouseEvent<HTMLElement>) => {
       // A link or a field keeps the browser's own menu.
@@ -290,7 +319,7 @@ export function useContextMenu({ label, items, width, testId, links, render }: {
       event.stopPropagation();
       // The keyboard's menu key has no pointer.
       const box = event.currentTarget.getBoundingClientRect();
-      if (!held.current) openAt(event.clientX || box.left + 16, event.clientY || box.bottom, pressed);
+      if (!held.current) openAt(event.clientX || box.left + 16, event.clientY || box.bottom, pressed, event.buttons !== 0);
     },
     onPointerDown: (event: PointerEvent<HTMLElement>) => {
       held.current = false;
@@ -327,6 +356,6 @@ export function useContextMenu({ label, items, width, testId, links, render }: {
   const onClose = () => setAt(undefined);
   const menu = at && (render
     ? render({ items: items(at.pressed), onClose })
-    : <Menu key={at.time} label={label} items={items(at.pressed)} anchor={at} width={width} testId={testId} onClose={onClose} />);
+    : <Menu key={at.time} label={label} items={items(at.pressed)} anchor={at} width={width} testId={testId} pressing={at.pressing} onClose={onClose} />);
   return { on, open: at !== undefined, menu };
 }

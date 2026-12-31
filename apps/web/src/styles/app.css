@@ -35,6 +35,70 @@ button {
   padding: 0;
 }
 
+a[href] {
+  cursor: pointer;
+}
+
+/* Sleek, low-contrast, pill scrollbars with a 10px drag hit zone (4px visual thumb at rest -> 6px on hover/drag)
+   and transparent track even when macOS "Show scroll bars: Always" is enabled. They take 10px from the content, so
+   touch screens keep their own, which lie over it. */
+:root { --scroll-gutter: 0px; }
+
+@media (hover: hover) and (pointer: fine) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: padding-box;
+    background-color: var(--scrollbar-thumb);
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    border: 2px solid transparent;
+    background-clip: padding-box;
+    background-color: var(--scrollbar-thumb-hover);
+  }
+
+  *::-webkit-scrollbar-thumb:active {
+    border: 2px solid transparent;
+    background-clip: padding-box;
+    background-color: var(--scrollbar-thumb-active);
+  }
+
+  /* WebKit before 18.2 does not know scrollbar-width, which hides the bar of these elsewhere. */
+  :is(.ask-tabs, .panel-tabs, .usage-heat__weeks, .usage-phone__filters, .bosun-thread-links ul, .bosun-attachments__list)::-webkit-scrollbar {
+    display: none;
+  }
+
+  .scroll-body,
+  .bosun-sidebar-scroll,
+  .bosun-split-pane__body {
+    scrollbar-gutter: stable;
+  }
+
+  @supports selector(::-webkit-scrollbar) {
+    :root { --scroll-gutter: 10px; }
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
 button:disabled {
   cursor: not-allowed;
   opacity: 0.48;
@@ -1508,6 +1572,8 @@ a:focus-visible,
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  /* The scrollbar lies in the sidebar's own padding. */
+  margin-right: calc(-1 * var(--scroll-gutter));
   padding: 0 0 8px;
   display: flex;
   flex-direction: column;
@@ -1548,8 +1614,19 @@ a:focus-visible,
   gap: 1px;
 }
 
+.bosun-sidebar-group__head-row {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+
+.bosun-sidebar-group__head-row:hover {
+  background: var(--fill-weak);
+}
+
 .bosun-sidebar-group__head {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 40px;
   padding: 4px 6px 4px 4px;
   border-radius: 8px;
@@ -1560,8 +1637,72 @@ a:focus-visible,
   color: var(--description);
 }
 
-.bosun-sidebar-group__head:hover {
+.bosun-sidebar-group__hide {
+  flex-shrink: 0;
+  width: 0;
+  height: 28px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--description);
+}
+
+.bosun-sidebar-group__head-row:hover .bosun-sidebar-group__hide,
+.bosun-sidebar-group__hide:focus-visible {
+  width: 28px;
+  margin-right: 4px;
+}
+
+.bosun-sidebar-group__hide:hover {
+  background: var(--fill);
+  color: var(--title);
+}
+
+.bosun-sidebar-hidden-project {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 8px;
+}
+
+.bosun-sidebar-hidden-project:hover {
   background: var(--fill-weak);
+}
+
+.bosun-sidebar-hidden-project__open {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--description);
+  text-align: left;
+}
+
+.bosun-sidebar-hidden-project__open:hover {
+  color: var(--title);
+}
+
+.bosun-sidebar-hidden-project__restore {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--subtitle);
+}
+
+.bosun-sidebar-hidden-project__restore:hover {
+  background: var(--fill);
+  color: var(--title);
 }
 
 .bosun-sidebar-group__chev {
@@ -2728,7 +2869,7 @@ button.bosun-details__file:hover {
 }
 
 .timeline--secondary {
-  padding: 14px 12px 18px;
+  padding: 16px 16px 20px;
 }
 
 /* Bottom StatusBar (`apps/client/src/ui/StatusBar.tsx`, h-8) */
@@ -4558,13 +4699,15 @@ button.status-list__line:hover,
 }
 
 /* Timeline (808px centered on desktop) */
+/* The gutters on both sides come out of the padding, so the messages keep the edges of the composer. */
 .timeline--desktop {
-  max-width: 808px;
-  padding: 20px 24px 16px;
+  max-width: calc(808px - 2 * var(--scroll-gutter));
+  padding: 20px calc(24px - var(--scroll-gutter)) 16px;
 }
 
 /* A short thread stands right above the composer. */
 .scroll-body:has(> .timeline--desktop) {
+  scrollbar-gutter: stable both-edges;
   display: flex;
   flex-direction: column;
 }
@@ -5144,6 +5287,7 @@ button.status-list__line:hover,
   flex-direction: column;
   align-items: flex-end;
   gap: 5px;
+  min-width: 0;
   max-width: 80%;
 }
 
@@ -5169,7 +5313,6 @@ button.status-list__line:hover,
   font-size: 14px;
   line-height: 22px;
   color: var(--description);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

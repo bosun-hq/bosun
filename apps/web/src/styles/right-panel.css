@@ -28,6 +28,31 @@
   position: relative;
 }
 
+/* When docked side-by-side, join left and right panes cleanly with a single 1px hairline seam
+   (no wide colored gap band or double border between panels). */
+.bosun-desktop-workspace-row--split {
+  gap: 0;
+}
+
+.bosun-desktop-workspace-row--split > .bosun-workspace-column > .bosun-workspace-card,
+.bosun-desktop-workspace-row--split > .bosun-workspace-column > .bosun-terminal-dock {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: 0;
+  box-shadow: none;
+}
+
+.bosun-desktop-workspace-row--split > .bosun-split-pane {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid var(--hairline);
+  box-shadow: none;
+}
+
+.bosun-desktop-workspace-row--split > .bosun-split-pane > :last-child {
+  border-bottom-left-radius: 0;
+}
+
 .bosun-desktop-workspace-row--expanded > .bosun-workspace-column {
   position: absolute;
   inset: 0 12px 12px;
@@ -60,9 +85,10 @@
 
 .panel-edge {
   position: absolute;
-  z-index: 2;
-  inset: 0 auto 0 -13px;
-  width: 13px;
+  z-index: 4;
+  /* Mostly on the panel's side: the thread's scrollbar ends at the seam and has to stay in reach. */
+  inset: 0 auto 0 -3px;
+  width: 11px;
   cursor: col-resize;
   touch-action: none;
 }
@@ -70,15 +96,23 @@
 .panel-edge::after {
   content: "";
   position: absolute;
-  inset: 24px 6px;
-  border-radius: 1px;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
   background: transparent;
+  transition: background-color 100ms var(--ease-out), width 100ms var(--ease-out), left 100ms var(--ease-out);
 }
 
 .panel-edge:hover::after,
-.panel-edge[data-dragging]::after,
 .panel-edge:focus-visible::after {
   background: var(--border);
+}
+
+.panel-edge[data-dragging]::after {
+  left: 1.5px;
+  width: 2px;
+  background: var(--input-border-hover);
 }
 
 .panel-edge:focus-visible {
@@ -87,6 +121,18 @@
 
 .bosun-split-pane--drawer .panel-edge {
   left: -7px;
+}
+
+/* Keep resize cursor consistent across both panes and prevent stray text selection or iframe capture while dragging. */
+:root[data-bosun-resizing="col"],
+:root[data-bosun-resizing="col"] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+:root[data-bosun-resizing="col"] iframe {
+  pointer-events: none !important;
 }
 
 .bosun-split-pane__head {

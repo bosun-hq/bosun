@@ -30,6 +30,7 @@ services:
       BETTER_AUTH_SECRET_FILE: /run/secrets/auth-secret
       BOSUN_API_DATABASE_URL_FILE: /run/secrets/database-url
       BOSUN_API_PG_POOL_MODE: transaction
+      BOSUN_API_PG_LEASE_URL_FILE: /run/secrets/database-lease-url
       BOSUN_API_REDIS_URL_FILE: /run/secrets/redis-url
       BOSUN_API_SHUTDOWN_DELAY_SECONDS: "5"
       BOSUN_API_RELAY_TRANSPORT: "1"
@@ -42,6 +43,7 @@ services:
     depends_on:
       redis: { condition: service_healthy }
       pgbouncer: { condition: service_started }
+      postgres: { condition: service_healthy }
 
   relay:
     <<: *service
@@ -91,7 +93,6 @@ services:
       DB_PASSWORD: ${POSTGRES_PASSWORD:?Run ./prepare.sh}
       AUTH_TYPE: scram-sha-256
       POOL_MODE: transaction
-      # Each API replica also keeps one transaction open for its lease.
       DEFAULT_POOL_SIZE: 40
       MAX_CLIENT_CONN: 400
       # Seconds. The default of 15 keeps the API away for that long after PostgreSQL restarted.

@@ -213,7 +213,9 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
         <span className="ask__badge" data-tone={look.tone} data-testid={`subtask-state:${id}`}>{look.label}</span>
       </header>
       <div className="ask__body">
-        <strong className="subtask-card__title">{task.title}</strong>
+        {childId
+          ? <button type="button" className="subtask-card__title" title={task.title} onClick={() => onOpen(task)}>{task.title}</button>
+          : <strong className="subtask-card__title" title={task.title}>{task.title}</strong>}
         {offline && <small data-testid={`subtask-target-offline:${id}`}>执行机离线{machine?.lastSeenAt ? ` · 最后在线 ${formatRelativeTime(machine.lastSeenAt)}` : ""}</small>}
         {text && (
           <div className="task-result__body" data-testid={`subtask-body:${id}`} data-folded={(folds(text) && !open) || undefined}>

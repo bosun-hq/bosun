@@ -9,6 +9,22 @@ const POSTGRES_MIGRATION_LOCK_KEY = 1;
 const POSTGRES_RELAY_LEASE_LOCK_KEY = 2;
 
 export type PostgresPoolMode = "direct" | "transaction";
+export type PostgresLeaseMode = "direct" | "transaction";
+
+export type PostgresLeaseConfigErrorCode =
+  | "lease_url_invalid"
+  | "lease_in_recovery"
+  | "lease_not_direct"
+  | "lease_database_mismatch";
+
+export class PostgresLeaseConfigError extends Error {
+  readonly code: PostgresLeaseConfigErrorCode;
+  constructor(code: PostgresLeaseConfigErrorCode, message: string) {
+    super(message);
+    this.name = "PostgresLeaseConfigError";
+    this.code = code;
+  }
+}
 
 export const DEFAULT_POSTGRES_POOL_MODE: PostgresPoolMode = "direct";
 export const DIRECT_POSTGRES_POOL_MAX = 10;
@@ -27,6 +43,13 @@ export interface PostgresClientOptions {
 
 export interface PostgresLeaseOptions {
   poolMode?: PostgresPoolMode;
+  /**
+   * Optional dedicated direct PostgreSQL URL for holding the session advisory lease while
+   * business queries continue using the configured pool (for example PgBouncer in transaction mode).
+   * Verified at startup to be a direct session to the same writable database, and compared with the business
+   * connection on every heartbeat.
+   */
+  leaseUrl?: string;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   /**
@@ -34,6 +57,16 @@ export interface PostgresLeaseOptions {
    * exclusive holder: a single replica without Redis, releases before replica support, the restore and the importer.
    */
   shared?: boolean;
+}
+
+export function resolvePostgresLeaseMode(poolMode: PostgresPoolMode, leaseUrl?: string): PostgresLeaseMode {
+  if (leaseUrl !== undefined) {
+    if (leaseUrl.trim() === "") {
+      throw new PostgresLeaseConfigError("lease_url_invalid", "PostgreSQL lease URL must not be empty");
+    }
+    return "direct";
+  }
+  return poolMode;
 }
 
 /** Another process holds the serving lease in a mode that excludes this one. */
@@ -130,11 +163,13 @@ export async function tryPostgresStartupGuard(tx: TransactionSQL, shared = false
 }
 
 // Guard startup writes and then promote to serving ownership on one backend.
-// In direct mode the serving lease holds a session advisory lock on a reserved
-// connection; in transaction mode it holds the same advisory key as a
-// transaction-scoped lock inside a dedicated READ COMMITTED READ ONLY
-// transaction with simple-protocol heartbeats (no session locks, no writes,
-// and no pinned snapshot between statements).
+// In direct mode—or in transaction mode with a verified dedicated direct lease
+// URL—the serving lease holds a session advisory lock on a reserved direct
+// connection (idle outside startup, never blocking PgBouncer PAUSE). Without a
+// direct lease URL in transaction mode, it falls back to holding the same
+// advisory key as a transaction-scoped lock inside a dedicated READ COMMITTED
+// READ ONLY transaction with simple-protocol heartbeats (no session locks, no
+// writes, and no pinned snapshot between statements).
 export async function acquirePostgresRelayLease(
   url: string,
   onLost: () => void,
@@ -145,6 +180,8 @@ export async function acquirePostgresRelayLease(
   if (poolMode !== "direct" && poolMode !== "transaction") {
     throw new Error("BOSUN_API_PG_POOL_MODE must be direct or transaction");
   }
+  const leaseUrl = options?.leaseUrl === undefined ? undefined : options.leaseUrl.trim();
+  const leaseMode = resolvePostgresLeaseMode(poolMode, leaseUrl);
   const heartbeatIntervalMs = options?.heartbeatIntervalMs ?? DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS;
   const heartbeatTimeoutMs = options?.heartbeatTimeoutMs ?? DEFAULT_LEASE_HEARTBEAT_TIMEOUT_MS;
   if (!Number.isSafeInteger(heartbeatIntervalMs) || heartbeatIntervalMs < 50) {
@@ -153,18 +190,233 @@ export async function acquirePostgresRelayLease(
   if (!Number.isSafeInteger(heartbeatTimeoutMs) || heartbeatTimeoutMs < 50) {
     throw new Error("PostgreSQL lease heartbeatTimeoutMs must be an integer >= 50");
   }
-  if (poolMode === "transaction") {
+  if (leaseMode === "transaction") {
     return acquireTransactionPostgresRelayLease(
       url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs, options?.shared === true,
     );
   }
   return acquireDirectPostgresRelayLease(
-    url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs, options?.shared === true,
+    leaseUrl ?? url,
+    onLost,
+    initialize,
+    heartbeatIntervalMs,
+    heartbeatTimeoutMs,
+    options?.shared === true,
+    leaseUrl !== undefined ? url : undefined,
   );
 }
 
 /** Seconds. A replica that waits for PostgreSQL tries again soon, so it must not hang long on one attempt. */
 const leaseConnectionTimeout = (shared: boolean) => shared ? 3 : 10;
+
+function randomProbeKey(): [number, number] {
+  const bytes = new Uint32Array(2);
+  for (;;) {
+    crypto.getRandomValues(bytes);
+    // Keep both integers in [1, 2^31 - 1] so int4 and pg_locks oid values match identically.
+    const classId = (bytes[0]! & 0x7fffffff) || 1;
+    const objId = (bytes[1]! & 0x7fffffff) || 1;
+    if (classId !== POSTGRES_LOCK_NAMESPACE) return [classId, objId];
+  }
+}
+
+/**
+ * Sent as a startup parameter of the lease connection. PostgreSQL applies it to the session. A pooler in front of it
+ * either refuses the connection or drops the parameter, in every pool mode and however busy its pool is.
+ */
+const LEASE_SESSION_SETTING = "bosun.lease_session";
+
+const notDirect = () => new PostgresLeaseConfigError(
+  "lease_not_direct",
+  "PostgreSQL lease connection must connect directly to PostgreSQL, not through a pooler",
+);
+
+async function verifyDirectSameDatabaseLease(
+  session: Awaited<ReturnType<SQL["reserve"]>>,
+  sessionToken: string,
+  businessUrl: string,
+  shared: boolean,
+  isClosed: () => boolean,
+): Promise<number> {
+  // Before anything is locked: a lock taken through a pooler would stay behind on one of its connections.
+  const [direct] = await session<{ token: string | null }[]>`SELECT current_setting(${LEASE_SESSION_SETTING}, true) AS token`;
+  if (isClosed()) throw new PostgresLeaseLostError();
+  if (direct?.token !== sessionToken) throw notDirect();
+  const [probeClassId, probeObjId] = randomProbeKey();
+  const [leaseRow] = await session<{
+    acquired: boolean;
+    pid: number;
+    db: string;
+    db_oid: string;
+    in_recovery: boolean;
+  }[]>`
+    SELECT
+      pg_try_advisory_lock(${probeClassId}, ${probeObjId}) AS acquired,
+      pg_backend_pid() AS pid,
+      current_database() AS db,
+      (SELECT oid FROM pg_database WHERE datname = current_database())::text AS db_oid,
+      pg_is_in_recovery() AS in_recovery
+  `;
+  if (isClosed()) throw new PostgresLeaseLostError();
+  if (leaseRow?.in_recovery !== false) {
+    throw new PostgresLeaseConfigError(
+      "lease_in_recovery",
+      "PostgreSQL lease connection must target the writable primary database, not a replica in recovery",
+    );
+  }
+  if (!leaseRow?.acquired) {
+    throw new PostgresLeaseConfigError(
+      "lease_not_direct",
+      "PostgreSQL lease connection failed to acquire a session advisory verification lock",
+    );
+  }
+
+  const leasePid = Number(leaseRow.pid);
+  const leaseDb = leaseRow.db;
+  const leaseDbOid = leaseRow.db_oid;
+  const timeout = leaseConnectionTimeout(shared);
+  let verified = false;
+  try {
+    // Verify the business URL targets the exact same PostgreSQL instance and database
+    // by confirming it is mutually excluded by—and observes—the idle session probe lock.
+    const businessClient = new SQL({
+      url: businessUrl,
+      adapter: "postgres",
+      max: 1,
+      idleTimeout: 0,
+      maxLifetime: 0,
+      connectionTimeout: timeout,
+      prepare: false,
+    });
+    try {
+      await businessClient.begin("ISOLATION LEVEL READ COMMITTED READ ONLY", async bizTx => {
+        const [bizRow] = await bizTx<{
+          pid: number;
+          db: string;
+          db_oid: string;
+          in_recovery: boolean;
+          probe_acquired: boolean;
+          lease_visible: boolean;
+        }[]>`
+          SELECT
+            pg_backend_pid() AS pid,
+            current_database() AS db,
+            (SELECT oid FROM pg_database WHERE datname = current_database())::text AS db_oid,
+            pg_is_in_recovery() AS in_recovery,
+            pg_try_advisory_xact_lock(${probeClassId}, ${probeObjId}) AS probe_acquired,
+            EXISTS (
+              SELECT 1 FROM pg_locks
+              WHERE locktype = 'advisory'
+                AND pid = ${leasePid}
+                AND classid = ${probeClassId}
+                AND objid = ${probeObjId}
+                AND objsubid = 2
+                AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                AND granted
+                AND virtualtransaction LIKE '%/0'
+            ) AS lease_visible
+        `;
+        if (isClosed()) throw new PostgresLeaseLostError();
+        if (!bizRow || bizRow.in_recovery !== false) {
+          throw new PostgresLeaseConfigError(
+            "lease_in_recovery",
+            "PostgreSQL database connection must target the writable primary database, not a replica in recovery",
+          );
+        }
+        if (Number(bizRow.pid) === leasePid) {
+          throw new PostgresLeaseConfigError(
+            "lease_not_direct",
+            "PostgreSQL lease connection must connect directly to PostgreSQL, not share a transaction pooler backend",
+          );
+        }
+        if (bizRow.db !== leaseDb || bizRow.db_oid !== leaseDbOid || bizRow.probe_acquired || !bizRow.lease_visible) {
+          throw new PostgresLeaseConfigError(
+            "lease_database_mismatch",
+            "PostgreSQL lease connection must target the same PostgreSQL database as BOSUN_API_DATABASE_URL_FILE",
+          );
+        }
+      });
+    } finally {
+      await businessClient.close({ timeout: 0 }).catch(() => {});
+    }
+
+    verified = true;
+    return leasePid;
+  } finally {
+    let unlockError: unknown;
+    let unlocked = false;
+    try {
+      const [unlockRow] = await session<{ unlocked: boolean }[]>`
+        SELECT pg_advisory_unlock(${probeClassId}, ${probeObjId}) AS unlocked
+      `;
+      unlocked = unlockRow?.unlocked === true;
+    } catch (error) {
+      unlockError = error;
+    }
+    if (verified) {
+      if (isClosed()) throw new PostgresLeaseLostError();
+      if (unlockError !== undefined) throw unlockError;
+      if (!unlocked) {
+        throw new PostgresLeaseConfigError(
+          "lease_not_direct",
+          "PostgreSQL lease connection did not retain its session advisory lock across verification",
+        );
+      }
+    }
+  }
+}
+
+/** Checks that may wait for an answer at the same time. The oldest gives way to a new one. */
+const MAX_BUSINESS_CHECKS = 3;
+
+/**
+ * Finds out when the business connection leads to another server than the lease, for example because PgBouncer was
+ * paused, pointed at a promoted standby and resumed while the old primary still runs. The lease then excludes nobody.
+ * Only an answer counts. While the pooler is paused or away nothing is written either. A check without an answer can
+ * hang on a dead connection while new ones already reach another server, so the next one opens its own connection.
+ */
+function watchBusinessDatabase(businessUrl: string, leasePid: number, leaseServer: string, mode: string, onDiverged: () => void) {
+  let idle: SQL | undefined;
+  const waiting = new Set<SQL>();
+  let stopped = false;
+  const drop = (client: SQL) => client.close({ timeout: 0 }).catch(() => {});
+  return {
+    check() {
+      if (stopped) return;
+      if (waiting.size >= MAX_BUSINESS_CHECKS) {
+        const [oldest] = waiting;
+        waiting.delete(oldest!);
+        void drop(oldest!);
+      }
+      const client = idle ?? new SQL({
+        url: businessUrl, adapter: "postgres", max: 1, idleTimeout: 0, maxLifetime: 0, connectionTimeout: 10, prepare: false,
+      });
+      idle = undefined;
+      waiting.add(client);
+      void client<{ same: boolean }[]>`SELECT extract(epoch FROM pg_postmaster_start_time())::text = ${leaseServer} AND EXISTS (
+        SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = ${leasePid}
+          AND classid = 1819504042 AND objid = 2 AND objsubid = 2
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND mode = ${mode} AND granted
+      ) AS same`.then(([row]) => {
+        if (!waiting.delete(client)) return;
+        if (idle) void drop(client);
+        else idle = client;
+        if (row?.same === false) onDiverged();
+      }, () => {
+        if (waiting.delete(client)) void drop(client);
+      });
+    },
+    /** Does not wait: Bun 1.4.3 never finishes closing a connection whose query hangs, and the lease has to be released. */
+    stop() {
+      stopped = true;
+      const clients = [...waiting, ...(idle ? [idle] : [])];
+      waiting.clear();
+      idle = undefined;
+      for (const client of clients) void drop(client);
+    },
+  };
+}
 
 async function acquireDirectPostgresRelayLease(
   url: string,
@@ -173,6 +425,7 @@ async function acquireDirectPostgresRelayLease(
   heartbeatIntervalMs: number,
   heartbeatTimeoutMs: number,
   shared: boolean,
+  verifyAgainstUrl?: string,
 ): Promise<() => Promise<void>> {
   let closed = false;
   let protectedStartup = false;
@@ -181,6 +434,7 @@ async function acquireDirectPostgresRelayLease(
   let closing: Promise<void> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
+  let business: ReturnType<typeof watchBusinessDatabase> | undefined;
   const lost = () => {
     if (closed) return;
     closed = true;
@@ -188,9 +442,12 @@ async function acquireDirectPostgresRelayLease(
     clearTimeout(deadline);
     if (protectedStartup) onLost();
   };
+  const sessionToken = crypto.randomUUID();
   const client = new SQL({
     url, adapter: "postgres", max: 1, idleTimeout: 0, maxLifetime: 0,
-    connectionTimeout: leaseConnectionTimeout(shared), onclose: lost,
+    connectionTimeout: leaseConnectionTimeout(shared),
+    ...(verifyAgainstUrl !== undefined && { prepare: false, connection: { [LEASE_SESSION_SETTING]: sessionToken } }),
+    onclose: lost,
   });
   const close = () => {
     if (closing) return closing;
@@ -207,6 +464,7 @@ async function acquireDirectPostgresRelayLease(
           : release`SELECT pg_advisory_unlock(1819504042, 2)`);
       } finally {
         clearTimeout(timeout);
+        business?.stop();
         reserved?.release();
         reserved = undefined;
         await client.close({ timeout: 0 });
@@ -215,29 +473,57 @@ async function acquireDirectPostgresRelayLease(
     return closing;
   };
   try {
-    const session = await client.reserve();
+    const session = await client.reserve().catch((error: unknown) => {
+      // PgBouncer: "unsupported startup parameter". PostgreSQL accepts any name with a dot.
+      if (verifyAgainstUrl !== undefined && error instanceof SQL.PostgresError && error.errno === "08P01") throw notDirect();
+      throw error;
+    });
     reserved = session;
+    const expectedPid = verifyAgainstUrl !== undefined
+      ? await verifyDirectSameDatabaseLease(session, sessionToken, verifyAgainstUrl, shared, () => closed)
+      : undefined;
+    let leasePid: number | undefined = expectedPid;
     await session.begin(async tx => {
       const acquired = await tryPostgresStartupGuard(tx, shared);
       if (closed || !acquired) throw new PostgresLeaseHeldError();
       protectedStartup = true;
+      // This transaction is idle while other connections migrate, which can take longer than the server allows.
+      await tx`SELECT set_config(name, '0', true) FROM pg_settings
+        WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout')`;
       await initialize?.(tx);
       if (closed) throw new PostgresLeaseLostError();
       // The transaction and session locks can overlap on the same PostgreSQL
       // backend. COMMIT drops only the startup guard, leaving no takeover gap.
       const [owner] = shared
-        ? await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock_shared(1819504042, 2) AS acquired`
-        : await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(1819504042, 2) AS acquired`;
+        ? await tx<{ acquired: boolean; pid: number }[]>`SELECT pg_try_advisory_lock_shared(1819504042, 2) AS acquired, pg_backend_pid() AS pid`
+        : await tx<{ acquired: boolean; pid: number }[]>`SELECT pg_try_advisory_lock(1819504042, 2) AS acquired, pg_backend_pid() AS pid`;
       if (closed || !owner?.acquired) throw new Error("PostgreSQL serving lease was not acquired");
+      const pid = Number(owner.pid);
+      if (expectedPid !== undefined && pid !== expectedPid) {
+        throw new PostgresLeaseConfigError(
+          "lease_not_direct",
+          "PostgreSQL lease connection changed backend session during startup",
+        );
+      }
+      leasePid = pid;
     });
     if (closed) throw new PostgresLeaseLostError();
     serving = true;
+    const expectedMode = shared ? "ShareLock" : "ExclusiveLock";
+    if (verifyAgainstUrl !== undefined) {
+      const [server] = await session<{ started: string }[]>`SELECT extract(epoch FROM pg_postmaster_start_time())::text AS started`;
+      if (closed || !server) throw new PostgresLeaseLostError();
+      business = watchBusinessDatabase(verifyAgainstUrl, leasePid!, server.started, expectedMode, lost);
+    }
     heartbeat = setInterval(() => {
+      business?.check();
       if (deadline !== undefined) return;
       deadline = setTimeout(lost, heartbeatTimeoutMs);
-      void session<{ held: boolean }[]>`SELECT EXISTS (
+      void session<{ held: boolean }[]>`SELECT pg_backend_pid() = ${leasePid!} AND EXISTS (
         SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()
-          AND classid = 1819504042 AND objid = 2 AND objsubid = 2 AND granted
+          AND classid = 1819504042 AND objid = 2 AND objsubid = 2
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND mode = ${expectedMode} AND granted
       ) AS held`.then(([owner]) => {
         if (!owner?.held) { lost(); return; }
         clearTimeout(deadline);

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  FORK_COPY, messageQuote, messageTimeParts, type DraftQuote, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
+  FORK_COPY, messageQuote, messageTimeParts, stripMarkdown, type DraftQuote, type AssistantItem, type SubtaskItem, type ThreadId, type UserItem,
 } from "@bosun/client-core";
 
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
@@ -9,8 +9,9 @@ import { Icon } from "./Icon.tsx";
 import { MessageFiles } from "./Pictures.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { Original } from "./Notices.tsx";
+import { QuoteSelection } from "./QuoteSelection.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
-import { selectedIn, selectionQuote, useMessageMenu } from "./message-menu.tsx";
+import { useMessageMenu } from "./message-menu.tsx";
 import { LiveMarkdown, type FollowText } from "./LiveMarkdown.tsx";
 import { ThinkingLine } from "./ToolCalls.tsx";
 
@@ -56,31 +57,6 @@ function ForkActions({ itemId, onFork, restarts }: { itemId: string; onFork: OnF
   return <>{action(false)}{restarts && action(true)}</>;
 }
 
-/** Offers to quote the text that is selected in one message. */
-function QuoteSelection({ itemId, within, onQuote }: { itemId: string; within: RefObject<HTMLElement | null>; onQuote: OnQuote }) {
-  const [text, setText] = useState("");
-  useEffect(() => {
-    const read = () => setText(selectedIn(within.current));
-    document.addEventListener("selectionchange", read);
-    return () => document.removeEventListener("selectionchange", read);
-  }, [within]);
-  if (!text) return null;
-  return (
-    <button
-      type="button"
-      className="kit-btn kit-btn--secondary kit-btn--compact msg-quote-selection"
-      // A press would otherwise take the selection away first.
-      onMouseDown={event => event.preventDefault()}
-      onClick={() => {
-        onQuote(selectionQuote(itemId, text));
-        document.getSelection()?.removeAllRanges();
-      }}
-    >
-      引用选中文字
-    </button>
-  );
-}
-
 const Time = ({ ts, from }: { ts: number; from?: string }) => {
   const time = messageTimeParts(ts);
   return time && <span className="msg-time" title={[from, time.full].filter(Boolean).join(" · ")}>{time.compact}</span>;
@@ -118,7 +94,7 @@ export function UserMessage({ item, asked, last, phone = false, artifact, onQuot
       {menu}
       {item.steer && <span className="msg-chip msg-chip--steer">插话</span>}
       {artifact && <ArtifactChip {...artifact} />}
-      {(asked || item.md) && <div className="user-bubble" ref={text}>{asked ? <QaText {...asked} /> : <MarkdownBody markdown={item.md} />}</div>}
+      {(asked || item.md) && <div className="user-bubble" ref={text}>{asked ? <QaText {...asked} /> : <MarkdownBody markdown={item.md} typed />}</div>}
       {onQuote && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
       {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} frame={item.attachments.filter(file => file.kind === "image").length > 1 ? phone ? SEVERAL_ON_PHONE : SEVERAL : undefined} />}
       <div className="msg-footer">
@@ -162,7 +138,6 @@ export function AssistantMessage({ item, live, follow, footer, open, last, phone
   return (
     <div ref={text} className="msg msg--assistant" data-testid={`${live ? "assistant-streaming" : "msg-body"}:${item.id}`} {...on}>
       {menu}
-      {live && !empty && <span className="msg-live" aria-hidden="true" />}
       {empty && live ? <ThinkingLine /> : live ? <LiveMarkdown markdown={item.md} follow={follow} /> : <MarkdownBody markdown={item.md} />}
       {onQuote && !live && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
       {footer ? (
@@ -186,44 +161,66 @@ export function AssistantMessage({ item, live, follow, footer, open, last, phone
 const FOLD_LINES = 10;
 export const folds = (md: string) => md.split("\n").length > FOLD_LINES || md.length > 800;
 
-/** The outcome of a subtask. It reaches the agent as a message, but the user did not write it. */
-export function TaskResult({ item, md, original, title, task, phone = false, onOpenThread }: {
+/** The newest thing a subtask said, on one line. A report starts with its outcome; the notes of its progress end with it. */
+export function latestLine(md: string): string {
+  const parts = md.replace(/```[\s\S]*?(?:```|$)/g, "").split(/\n\s*\n/).map(part => part.trim()).filter(Boolean);
+  const report = parts.some(part => /^(?:#{1,6} |[-*+] |\d+[.)] |\|)/m.test(part));
+  const said = parts.filter(part => !/^#{1,6} [^\n]*$/.test(part));
+  return stripMarkdown((report ? said[0] : said.at(-1)) ?? parts[0] ?? md);
+}
+
+/** The outcome of a subtask, on two lines. A press opens the subtask. It reaches the agent as a message, but the user did not write it. */
+export function TaskResult({ item, md, original, task, phone = false, onOpenThread }: {
   item: UserItem;
   md: string;
   /** What the program wrote, when `md` explains it. */
   original?: string;
-  /** "子任务“…”的结果" */
-  title: string;
   task?: SubtaskItem;
   phone?: boolean;
   onOpenThread?: (id: ThreadId) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const detail = useId();
   const { on, menu } = useMessageMenu({ item: { id: item.id, md, ts: item.ts }, phone });
   const thread = task?.childThreadId;
+  const opens = thread && onOpenThread ? () => onOpenThread(thread) : undefined;
+  const failed = item.subtaskResult?.failed;
+  const title = task?.title.trim() || "子任务";
+  const state = task?.state === "declined" ? "已拒绝" : task?.state === "not_started" ? "未启动" : task?.state === "cancelled" ? "已取消" : failed ? "没有完成" : "完成";
   const place = task ? [task.machine, task.runtime].filter(Boolean).join(" · ") : "";
-  const head = (
-    <>
-      {task && <RuntimeLogo runtime={task.runtime} size={14} />}
-      <span className="task-result__title">{title}</span>
-      {place && <span className="truncate">{place}</span>}
-      {item.steer && <span>· 并入本轮</span>}
-    </>
-  );
+  const toggle = open ? "收起结果" : "展开结果";
   return (
-    <div className="task-result" data-testid={`task-result:${item.id}`} {...on}>
+    <section className="task-result" data-testid={`task-result:${item.id}`} aria-label={`子任务：${title} · ${state}`} {...on}>
       {menu}
-      {thread && onOpenThread
-        ? <button type="button" className="task-result__head" onClick={() => onOpenThread(thread)}>{head}</button>
-        : <div className="task-result__head">{head}</div>}
-      <div className="task-result__body" data-folded={(folds(md) && !open) || undefined}>
-        <MarkdownBody markdown={md || "（没有返回内容）"} size="card" />
-        {original && <Original text={original} />}
+      <div className="task-result__row">
+        <button
+          type="button" className="task-result__open" title={title}
+          aria-label={opens ? `打开子任务：${title}` : `${toggle}：${title}`} {...(opens ? {} : { "aria-expanded": open, "aria-controls": detail })}
+          onClick={opens ?? (() => setOpen(!open))}
+        >
+          {task ? <RuntimeLogo runtime={task.runtime} size={16} /> : <Icon name="branch" size={16} />}
+          <span className="task-result__text">
+            <span className="task-result__title">{title}</span>
+            <span className="task-result__latest">{latestLine(md) || "没有返回内容"}</span>
+          </span>
+          <span className="ask__badge" data-tone={failed ? "danger" : "success"}>{state}</span>
+        </button>
+        <button type="button" className="msg-action" aria-label={toggle} title={toggle} aria-expanded={open} aria-controls={detail} onClick={() => setOpen(!open)}>
+          <Icon name="chevron-down" size={14} />
+        </button>
       </div>
-      <div className="msg-footer">
-        {folds(md) && <button type="button" className="msg-more" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起" : "展开"}</button>}
-        <CopyAction md={md} />
-      </div>
-    </div>
+      {open && (
+        <div className="task-result__detail" id={detail}>
+          <MarkdownBody markdown={md || "（没有返回内容）"} size="card" />
+          {original && <Original text={original} />}
+          <div className="msg-footer">
+            {place && <span className="msg-meta truncate">{place}</span>}
+            {item.steer && <span className="msg-meta">并入本轮</span>}
+            <CopyAction md={md} />
+            <Time ts={item.ts} />
+          </div>
+        </div>
+      )}
+    </section>
   );
 }

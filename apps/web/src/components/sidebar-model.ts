@@ -39,6 +39,25 @@ export function isSidebarGroupMode(value: unknown): value is SidebarGroupMode {
   return value === "project" || value === "machine" || value === "status";
 }
 
+export function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === "string");
+}
+
+/**
+ * What the sidebar remembers of a hidden project. A project's key changes when another checkout of its repository
+ * appears or goes away, and the same key can later mean another directory, so the directories count. A key with the
+ * address of a repository always means that repository, also when another machine gets a checkout of it. The key also
+ * stands in while no machine lists any directory.
+ */
+export const hiddenProjectIds = (home: Pick<ProjectHome, "key" | "members">): string[] =>
+  [home.key, ...home.members.map(m => `${m.machineId}:${m.projectId}`)];
+
+export const isHiddenProject = (home: Pick<ProjectHome, "key" | "members">, hidden: ReadonlySet<string>): boolean => {
+  const [key, ...directories] = hiddenProjectIds(home);
+  if (hidden.has(key!) && (directories.length === 0 || key!.startsWith("remote:"))) return true;
+  return directories.length > 0 && directories.every(id => hidden.has(id));
+};
+
 /** Whether the archived threads show in the sidebar, and which one was open when the person closed them. */
 export interface ArchivedSection {
   open: boolean;
@@ -548,6 +567,11 @@ export function buildSidebarGroups(input: {
           : onlineCount === 0
             ? `${machineIds.length} 台机器 · 离线`
             : `${machineIds.length} 台机器 · ${onlineCount} 在线`;
+    }
+    const extraRepoCheckout =
+      bucket.key.startsWith("remote:") && bucket.key.includes("#") && list.length === 0 && !bucket.home?.chat && !bucket.history;
+    if (extraRepoCheckout) {
+      secondLine = secondLine ? `${secondLine} · 同仓库工作目录` : "同仓库工作目录";
     }
     return {
       key: bucket.key,

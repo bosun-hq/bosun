@@ -52,6 +52,7 @@ it("shows the result message of a declined task in Chinese", () => {
   expect(second).toHaveTextContent("Tests fail.");
   expect(third).toHaveTextContent("没能启动");
   expect(third).not.toHaveTextContent("bad_config");
+  fireEvent.click(within(third as HTMLElement).getByRole("button", { name: "展开结果" }));
   fireEvent.click(within(third as HTMLElement).getByRole("button", { name: "详情" }));
   expect(third).toHaveTextContent("Claude Code could not start (bad_config)");
 });
