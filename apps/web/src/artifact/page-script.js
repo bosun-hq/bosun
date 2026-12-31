@@ -55,6 +55,231 @@
     Object.defineProperty(window, name, { configurable: true, enumerable: true, get: () => shim });
   }
 
+  // --- 批注. The person points at a part of the page, and the app draws everything over the frame. Only places leave the page:
+  // never what somebody typed into it, and never without `pass`, which the page's own scripts don't have. These listeners come
+  // before all others, so a press that points at something does nothing else and does not count as a press.
+  const DRAG_PX = 12;
+  const SEARCH_MS = 500;
+  const TEXT_MAX = 80;
+  const SEMANTIC = "button, a[href], input, select, textarea, summary, label, area[href], [role=button], [role=link], [role=tab], [role=menuitem], [role=option], [role=checkbox], [role=radio], [role=switch], [role=slider]";
+  const PRIVATE = "script, style, noscript, template, input, textarea, select, [contenteditable]:not([contenteditable=false])";
+  const annotate = { on: false, escape: false, drag: undefined, hovered: undefined, at: undefined, anchors: [], found: new Map(), searched: -Infinity, told: "", frame: 0, style: undefined };
+  const tell = (type, more) => send({ type: `bosun.annotation.${type}`, pass, ...more });
+  const box = ({ left, top, width, height }) => ({ x: left, y: top, w: width, h: height });
+  const unit = value => Math.min(1, Math.max(0, value));
+
+  const words = element => {
+    const said = element.getAttribute("aria-label") || element.getAttribute("alt") || element.getAttribute("title") || element.getAttribute("placeholder");
+    if (said) return said.replace(/\s+/g, " ").trim().slice(0, TEXT_MAX);
+    if (element.matches(PRIVATE)) return "";
+    let text = "";
+    const walk = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, node =>
+      node.nodeType === Node.TEXT_NODE ? NodeFilter.FILTER_ACCEPT : node.matches(PRIVATE) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP);
+    while (text.length < TEXT_MAX * 2 && walk.nextNode()) text += ` ${walk.currentNode.data}`;
+    return text.replace(/\s+/g, " ").trim().slice(0, TEXT_MAX);
+  };
+  const tagOf = element => element.localName.toLowerCase().slice(0, 40);
+  const roleOf = element => {
+    const role = element.getAttribute("role");
+    if (role) return role.slice(0, 40);
+    const tag = tagOf(element);
+    if (tag === "input") return /^(?:button|submit|reset)$/.test(element.type) ? "button" : /^(?:checkbox|radio)$/.test(element.type) ? element.type : "textbox";
+    return { a: "link", textarea: "textbox", select: "combobox", img: "img", summary: "button", button: "button" }[tag] ?? (/^h[1-6]$/.test(tag) ? "heading" : tag);
+  };
+  const alone = id => /^[A-Za-z][\w-]*$/.test(id) && document.querySelectorAll(`#${id}`).length === 1;
+  const pathOf = element => {
+    const steps = [];
+    for (let at = element; at && at !== document.documentElement; at = at.parentElement) {
+      if (alone(at.id)) { steps.unshift(`#${at.id}`); break; }
+      if (at === document.body) { steps.unshift("body"); break; }
+      let n = 1;
+      for (let before = at.previousElementSibling; before; before = before.previousElementSibling) if (before.localName === at.localName) n++;
+      steps.unshift(`${CSS.escape(at.localName)}:nth-of-type(${n})`);
+    }
+    return steps.join(" > ") || "body";
+  };
+  const describe = element => ({ path: pathOf(element), tag: tagOf(element), role: roleOf(element), label: words(element) });
+
+  const targetAt = (x, y) => {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || hit === document.documentElement) return document.body;
+    return hit.closest(SEMANTIC) ?? hit.closest("svg") ?? hit;
+  };
+  const pickElement = (x, y) => {
+    const element = targetAt(x, y);
+    const rect = element.getBoundingClientRect();
+    const part = (at, start, size) => (size > 0 ? unit((at - start) / size) : 0.5);
+    tell("pick", { anchor: { type: "element", ...describe(element), x: part(x, rect.left, rect.width), y: part(y, rect.top, rect.height) }, rect: box(rect) });
+  };
+  const pickRegion = ({ x, y, w, h }) => {
+    // The smallest part of the page that holds all of it.
+    let element = document.elementFromPoint(x + w / 2, y + h / 2) ?? document.body;
+    element = element.closest("svg") ?? element;
+    const holds = r => r.left <= x + 1 && r.top <= y + 1 && r.right >= x + w - 1 && r.bottom >= y + h - 1;
+    while (element.parentElement && element !== document.body && !holds(element.getBoundingClientRect())) element = element.parentElement;
+    if (element === document.documentElement) element = document.body;
+    const rect = element.getBoundingClientRect();
+    const [left, top] = [unit((x - rect.left) / rect.width), unit((y - rect.top) / rect.height)];
+    const [right, bottom] = [unit((x + w - rect.left) / rect.width), unit((y + h - rect.top) / rect.height)];
+    if (!(right > left && bottom > top)) return pickElement(x + w / 2, y + h / 2);
+    tell("pick", { anchor: { type: "region", ...describe(element), x: left, y: top, w: right - left, h: bottom - top }, rect: { x, y, w, h } });
+  };
+
+  /** The same part again, or nothing: a place that only looks similar is worse than none. */
+  const same = (element, { path, tag, role, label }, moved) =>
+    tagOf(element) === tag && roleOf(element) === role && ((!moved && (path === "body" || /^#[\w-]+$/.test(path))) || words(element) === label);
+  const locate = (anchor, search) => {
+    let element = null;
+    try { element = document.querySelector(anchor.path); } catch {}
+    // The text of a container changes with its content, and a region says more about the place than about the words.
+    if (element && (same(element, anchor) || (anchor.type === "region" && tagOf(element) === anchor.tag && roleOf(element) === anchor.role))) return element;
+    if (!search || !anchor.label) return undefined;
+    const others = [...document.querySelectorAll(CSS.escape(anchor.tag))].slice(0, 2000).filter(other => same(other, anchor, true));
+    return others.length === 1 ? others[0] : undefined;
+  };
+  const visible = (element, x, y) => {
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false;
+    for (let at = element.parentElement; at && at !== document.body && at !== document.documentElement; at = at.parentElement) {
+      const { overflowX, overflowY } = getComputedStyle(at);
+      if (overflowX === "visible" && overflowY === "visible") continue;
+      const r = at.getBoundingClientRect();
+      if (x < r.left || y < r.top || x > r.right || y > r.bottom) return false;
+    }
+    return true;
+  };
+  const place = () => {
+    annotate.frame = 0;
+    // The rest of the page is still on its way.
+    if (document.readyState === "loading") return;
+    const now = clock();
+    const search = now - annotate.searched > SEARCH_MS;
+    if (search) annotate.searched = now;
+    let missing = false;
+    const places = annotate.anchors.map(({ id, anchor }) => {
+      const element = locate(anchor, search);
+      if (element) annotate.found.set(id, element);
+      // A search found it elsewhere, and it is still what it was.
+      const known = element ?? annotate.found.get(id);
+      const target = known?.isConnected && (known === element || same(known, anchor, true)) ? known : undefined;
+      if (!target) {
+        annotate.found.delete(id);
+        missing ||= !search;
+        return { id, state: "lost" };
+      }
+      const r = target.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return { id, state: "hidden" };
+      const [x, y] = [r.left + anchor.x * r.width, r.top + anchor.y * r.height];
+      const rect = anchor.type === "region" ? { x, y, w: anchor.w * r.width, h: anchor.h * r.height } : box(r);
+      return { id, state: visible(target, x, y) ? "shown" : "hidden", x, y, rect };
+    });
+    if (missing) setTimeout(moved, SEARCH_MS);
+    const said = JSON.stringify(places);
+    if (said !== annotate.told) tell("places", { places });
+    annotate.told = said;
+    if (annotate.on && !annotate.drag && annotate.at) hover(annotate.at.x, annotate.at.y);
+  };
+  const moved = () => {
+    if (!annotate.frame && (annotate.anchors.length > 0 || annotate.on)) annotate.frame = requestAnimationFrame(place);
+  };
+  const hover = (x, y) => {
+    const element = targetAt(x, y);
+    const rect = box(element.getBoundingClientRect());
+    const key = JSON.stringify([tagOf(element), rect]);
+    if (key === annotate.hovered) return;
+    annotate.hovered = key;
+    tell("hover", { rect, role: roleOf(element), label: words(element) });
+  };
+  const unhover = () => {
+    annotate.at = undefined;
+    if (annotate.hovered) tell("hover", { rect: null });
+    annotate.hovered = undefined;
+  };
+  const dropDrag = () => {
+    if (annotate.drag?.moved) tell("drag", { rect: null });
+    annotate.drag = undefined;
+  };
+  const changes = new MutationObserver(moved);
+  const sizes = new ResizeObserver(moved);
+  const watch = () => {
+    changes.disconnect();
+    sizes.disconnect();
+    if (annotate.anchors.length === 0 && !annotate.on) return;
+    changes.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    sizes.observe(document.documentElement);
+    if (document.body) sizes.observe(document.body);
+    moved();
+  };
+  const setAnnotating = on => {
+    if (annotate.on === on) return;
+    dropDrag();
+    unhover();
+    annotate.on = on;
+    annotate.style?.remove();
+    annotate.style = undefined;
+    if (on) {
+      annotate.style = document.createElement("style");
+      annotate.style.textContent = "* { cursor: crosshair !important; -webkit-user-select: none !important; user-select: none !important; }";
+      document.head.append(annotate.style);
+    }
+    watch();
+  };
+  if (hosted) {
+    const take = event => { event.preventDefault(); event.stopImmediatePropagation(); };
+    const pointer = {
+      pointerdown(event) {
+        if (event.button === 0) annotate.drag = { x: event.clientX, y: event.clientY, id: event.pointerId, moved: false };
+      },
+      pointermove(event) {
+        const [x, y] = [event.clientX, event.clientY];
+        annotate.at = { x, y };
+        const { drag } = annotate;
+        if (!drag) return hover(x, y);
+        if (!drag.moved && Math.hypot(x - drag.x, y - drag.y) < DRAG_PX) return;
+        if (!drag.moved) unhover();
+        drag.moved = true;
+        drag.rect = span(drag, x, y);
+        tell("drag", { rect: drag.rect });
+      },
+      pointerup(event) {
+        const { drag } = annotate;
+        if (!drag || event.pointerId !== drag.id) return;
+        dropDrag();
+        if (!drag.moved) pickElement(event.clientX, event.clientY);
+        else pickRegion(span(drag, event.clientX, event.clientY));
+      },
+      pointercancel: dropDrag,
+    };
+    const span = (from, x, y) => {
+      const [right, bottom] = [Math.min(innerWidth, Math.max(from.x, x)), Math.min(innerHeight, Math.max(from.y, y))];
+      const [left, top] = [Math.max(0, Math.min(from.x, x)), Math.max(0, Math.min(from.y, y))];
+      return { x: left, y: top, w: right - left, h: bottom - top };
+    };
+    for (const [type, handle] of Object.entries(pointer)) {
+      window.addEventListener(type, event => {
+        if (!annotate.on) return;
+        take(event);
+        if (event.isTrusted) handle(event);
+      }, true);
+    }
+    for (const type of ["mousedown", "mouseup", "click", "dblclick", "auxclick", "contextmenu", "touchstart", "touchend", "dragstart", "submit", "mousemove", "mouseover", "mouseout", "pointerover", "pointerout"]) {
+      window.addEventListener(type, event => { if (annotate.on) take(event); }, { capture: true, passive: false });
+    }
+    document.documentElement.addEventListener("pointerleave", () => { if (annotate.on && !annotate.drag) unhover(); });
+    for (const type of ["keydown", "keyup"]) {
+      window.addEventListener(type, event => {
+        if (event.key === "Escape" && (annotate.on || annotate.escape) && !event.isComposing && event.isTrusted) {
+          take(event);
+          if (type === "keyup") return;
+          if (annotate.drag) dropDrag();
+          else tell("escape");
+        } else if (annotate.on && (event.key === "Enter" || event.key === " ")) take(event);
+      }, true);
+    }
+    for (const type of ["scroll", "transitionend", "animationend", "load"]) window.addEventListener(type, moved, true);
+    window.addEventListener("resize", moved);
+    document.addEventListener("DOMContentLoaded", watch);
+  }
+
   // --- Presses. A message or a site needs one, so that a page can't act on its own when it opens or from a timer. `pass` tells
   // the app that there was one, and the page never sees it. A click doesn't count, because scripts can cause a trusted one.
   const PRESS_MS = 5000;
@@ -96,6 +321,22 @@
     } else if (message?.type === "bosun.theme") {
       document.getElementById("bosun-theme-vars").textContent = message.css;
       document.documentElement.dataset.bosunTheme = message.colorScheme;
+    } else if (message?.type === "bosun.annotation.cancel") {
+      dropDrag();
+    } else if (message?.type === "bosun.annotate") {
+      annotate.escape = message.escape === true;
+      setAnnotating(message.on === true);
+    } else if (message?.type === "bosun.anchors") {
+      annotate.anchors = message.anchors;
+      annotate.found.clear();
+      annotate.searched = -Infinity;
+      annotate.told = "";
+      watch();
+      if (message.anchors.length === 0) tell("places", { places: [] });
+    } else if (message?.type === "bosun.reveal") {
+      const wanted = annotate.anchors.find(({ id }) => id === message.id);
+      const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      (wanted && (annotate.found.get(wanted.id) ?? locate(wanted.anchor, true)))?.scrollIntoView({ block: "center", inline: "nearest", behavior: calm ? "auto" : "smooth" });
     }
   });
 

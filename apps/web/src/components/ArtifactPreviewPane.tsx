@@ -5,7 +5,9 @@ import type { ReplyStatus } from "../artifact/bridge.ts";
 import { exportArtifact } from "../artifact/export.ts";
 import { openArtifactInSafeNewTab } from "../artifact/new-tab.ts";
 import { mobileShell } from "../mobile/shell.ts";
+import { forgetAnnotations } from "../state/annotations.ts";
 import { forgetKept } from "../state/artifact-storage.ts";
+import { AnnotatedFrame } from "./AnnotatedFrame.tsx";
 import { ArtifactFrame } from "./ArtifactFrame.tsx";
 import { PublishButton } from "./ArtifactPublish.tsx";
 import { CodeView } from "./FilePanel.tsx";
@@ -295,6 +297,11 @@ export function ArtifactPreviewPane({
           </div>
         ) : asSource && code !== undefined ? (
           <div className="artifact-source" data-testid="artifact-source"><CodeView path={sourceName!} text={code} /></div>
+        ) : html !== undefined && !mobile && source && threadId ? (
+          <AnnotatedFrame
+            key={`${threadId}:${item.id}`} item={item} html={html} theme={theme} site={site} source={source} threadId={threadId} reloads={reloads}
+            onReply={setReply} onNotice={setNotice} onBlocked={setBlocked}
+          />
         ) : html !== undefined ? (
           <div className="bosun-artifact-pane__frame-wrap">
             <ArtifactFrame
@@ -387,6 +394,7 @@ export function ArtifactPreviewPane({
           onDelete={async () => {
             await source!.deleteArtifact!(threadId!, item.id);
             forgetKept(item.id);
+            forgetAnnotations(threadId!, item.id);
           }}
           onClose={() => setDeleting(false)}
         />

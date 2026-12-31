@@ -26,7 +26,7 @@ function port(over: Partial<WebsitePublishPort> = {}): WebsitePublishPort {
 }
 
 const pane = (websites: WebsitePublishPort | undefined, more: Partial<ArtifactItem> = {}, extra: object = {}) => (
-  <ArtifactPreviewPane item={item(more)} source={{ websites } as BosunDataSource} threadId="thr_1" onOpenPublishSettings={() => {}} onClose={() => {}} {...extra} />
+  <ArtifactPreviewPane item={item(more)} source={{ websites, thread: () => undefined } as unknown as BosunDataSource} threadId="thr_1" onOpenPublishSettings={() => {}} onClose={() => {}} {...extra} />
 );
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
