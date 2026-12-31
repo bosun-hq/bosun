@@ -60,6 +60,7 @@ New for the API:
 | `BOSUN_API_REDIS_PREFIX` | `bosun:api:` | Start of every key. Change it when several deployments share a Redis. |
 | `BOSUN_API_SHUTDOWN_DELAY_SECONDS` | `5` with Redis, else `0` | How long a stopping replica keeps serving after it reports that it is not ready. |
 | `BOSUN_API_MAX_CONNECTIONS` | `128` | WebSocket connections **per replica**. |
+| `BOSUN_API_MESSAGES_PER_SECOND` | `1000` | WebSocket messages of all accounts together, **per replica**. Twice as many may arrive at once. Beyond that, connections are closed with `1013`. |
 
 New for the relay: `BOSUN_RELAY_REDIS_URL_FILE`, `BOSUN_RELAY_REDIS_URL` (set only one), `BOSUN_RELAY_REDIS_PREFIX` (default `bosun:relay:`) and `BOSUN_RELAY_SHUTDOWN_DELAY_SECONDS`, with the same meaning.
 

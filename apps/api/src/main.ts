@@ -101,6 +101,10 @@ const maxConnections = Bun.env.BOSUN_API_MAX_CONNECTIONS;
 if (maxConnections !== undefined && !/^[1-9]\d{0,5}$/.test(maxConnections)) {
   throw new Error("BOSUN_API_MAX_CONNECTIONS must be a positive whole number");
 }
+const messagesPerSecond = Bun.env.BOSUN_API_MESSAGES_PER_SECOND;
+if (messagesPerSecond !== undefined && !/^[1-9]\d{0,5}$/.test(messagesPerSecond)) {
+  throw new Error("BOSUN_API_MESSAGES_PER_SECOND must be a positive whole number");
+}
 const pairIpHeader = Bun.env.BOSUN_TRUSTED_IP_HEADER;
 const bucket = Bun.env.S3_BUCKET;
 const uploadBaseOrigin = origin ?? (dev ? `http://127.0.0.1:${Number(Bun.env.PORT ?? 3000)}` : undefined);
@@ -180,6 +184,7 @@ try {
     metaPrune,
     shutdownDelayMs: Number(shutdownDelay) * 1000,
     ...(maxConnections !== undefined && { maxConnections: Number(maxConnections) }),
+    ...(messagesPerSecond !== undefined && { messagesPerSecond: Number(messagesPerSecond), messageBurst: Number(messagesPerSecond) * 2 }),
     ...(threadDeletionAccounts.length && { threadDeletionAccounts: new Set(threadDeletionAccounts) }),
     ...(recoveryCheckpointPath !== undefined && { recoveryCheckpointPath }),
     ...(pairIpHeader ? { pairIpHeader } : {}),

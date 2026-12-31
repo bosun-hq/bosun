@@ -4,7 +4,7 @@
 // and in order, and nothing of another account. Prints one line of JSON.
 //
 //   BOSUN_TEST_POSTGRES_URL=… [BOSUN_TEST_POSTGRES_POOLER_URL=…] bun apps/api/scripts/load.ts
-//   USERS=200 SECONDS=30 RECORDS=0.5 FRAMES=1 COMMANDS=0.1 (each per user and second) WORKERS=4 POOL=6
+//   USERS=200 SECONDS=30 RECORDS=0.5 FRAMES=1 COMMANDS=0.1 (each per user and second) WORKERS=4 POOL=6 MESSAGES=20000 (the API's limit per second)
 import { addEntry, createAccount, createDevice, DeviceList, deviceSigner, entryHash, genesisEntry, joinRequest, threadKey } from "@bosun/identity";
 import { b64u, buildRecord, genesisHash, relayAuthResponse } from "@bosun/protocol";
 import { drizzle } from "drizzle-orm/bun-sql";
@@ -236,6 +236,7 @@ async function main() {
         PATH: Bun.env.PATH, PORT: String(port), BOSUN_API_ORIGIN: "http://127.0.0.1", BETTER_AUTH_SECRET_FILE: file("secret", "x".repeat(40)),
         BOSUN_API_DATABASE_URL_FILE: file("url", url.href), BOSUN_TRUSTED_IP_HEADER: "x-test-ip", BOSUN_API_PG_POOL_MAX: String(POOL),
         BOSUN_API_MAX_CONNECTIONS: String(Math.max(128, USERS * 3 + 100)), ...(pooler && { BOSUN_API_PG_POOL_MODE: "transaction" }),
+        ...(Bun.env.MESSAGES && { BOSUN_API_MESSAGES_PER_SECOND: Bun.env.MESSAGES }),
       },
     });
     processes.push(child);
