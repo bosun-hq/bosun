@@ -919,6 +919,7 @@ export function ThreadScreen({
             subtasks={group}
             items={items}
             pause={summary.usagePause}
+            onOpenArtifact={onOpenArtifact}
             source={source}
             onOpenTarget={openTaskTarget}
             onOpenThread={openTaskThread}

@@ -37,6 +37,7 @@ export function DispatchedTasks({
   onOpenTarget,
   onOpenThread,
   onOpenSubtask,
+  onOpenArtifact,
   besideId,
   onReply,
 }: {
@@ -49,6 +50,7 @@ export function DispatchedTasks({
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onOpenArtifact?: ((threadId: ThreadId, artifactId: string) => void) | undefined;
   /** The session that the right panel shows. */
   besideId?: ThreadId | null | undefined;
   onReply?: ((task: SubtaskItem) => void) | undefined;
@@ -94,7 +96,7 @@ export function DispatchedTasks({
             {limitCard(task.id) ?? subtasks.filter(s => s.id === task.id).map(s => (
               <SubtaskCard
                 key={s.id} work={task} task={s} siblings={siblings} source={source} shownBeside={s.childThreadId !== undefined && s.childThreadId === besideId}
-                onOpen={open} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} onReply={onReply}
+                onOpen={open} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} onOpenArtifact={onOpenArtifact} onReply={onReply}
               />
             ))}
           </div>

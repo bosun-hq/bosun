@@ -133,7 +133,7 @@ function DependencyState({ task }: { task: SubtaskItem }) {
 }
 
 /** A subtask in the conversation, where the agent started it. Its state changes in place. */
-export function SubtaskCard({ work, task, siblings, source, shownBeside = false, onOpen, onOpenTarget, onOpenThread, onReply }: {
+export function SubtaskCard({ work, task, siblings, source, shownBeside = false, onOpen, onOpenTarget, onOpenThread, onOpenArtifact, onReply }: {
   work: WorkTask;
   task: SubtaskItem;
   /** Every subtask of the thread. */
@@ -144,6 +144,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
   onOpen: (task: SubtaskItem) => void;
   onOpenTarget: (target: WorkTaskTarget) => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
+  onOpenArtifact?: ((threadId: ThreadId, artifactId: string) => void) | undefined;
   /** Sends the next message of the thread to this subtask. */
   onReply?: ((task: SubtaskItem) => void) | undefined;
 }) {
@@ -245,7 +246,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
           <Icon name="chevron-right" size={14} />
         </button>
       </header>
-      <TaskTree pullRequests={work.pullRequests} files={outputsOf(source, childId)} threadId={childId} inThread={child?.summary.parentThreadId} />
+      <TaskTree pullRequests={work.pullRequests} files={outputsOf(source, childId)} threadId={childId} inThread={child?.summary.parentThreadId} onOpenFile={onOpenArtifact && childId ? file => onOpenArtifact(childId, file) : undefined} />
       {unfolded && <div className="ask__body">
         <small className="truncate subtask-card__meta">{[task.machine, task.runtime, place, work.code, shownBeside && "正在右侧显示"].filter(Boolean).join(" · ")}</small>
         {title !== task.title && <p className="subtask-card__whole">{task.title}</p>}

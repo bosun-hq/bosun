@@ -7081,7 +7081,8 @@ parent thread runs or has a pending request the row stays `queued` with
 `reason: "parent_busy"`; while its worktree has changed tracked files, or an
 untracked or ignored file is in the way, with `target_dirty`; `conflicts` then
 names the files in the way, and none is overwritten. A submodule is never
-updated and does not count as changed. No turn starts in the parent thread, or
+updated and does not count as changed, but one that has files in the worktree is
+not replaced by a file either: that is `target_dirty` too. No turn starts in the parent thread, or
 in another thread in the same worktree, during the merge. A branch that moved since the trial is judged again,
 and a confirmed `head` that still merges cleanly does not ask again. A `head`
 that the branch already contains counts as merged, so a crash at any point
@@ -7129,7 +7130,9 @@ exactly as on the card the person saw. `reason` has 1 to 16,384 bytes.
   follow-up. The worktree stays. A machine that is away gets the follow-up when
   it is back, and the return stands meanwhile. If the follow-up is refused, the
   command is rejected. The commits then wait for the person again, except where
-  they would merge by themselves: there they stay returned.
+  they would merge by themselves: there they stay returned. A machine that
+  refuses the follow-up only once it is back changes nothing here: the person can
+  return the commits again, or the subtask commits anew.
 - `start` lets an attempt start that the level `each` holds.
 
 The writer judges the row again before it applies `merge` or `return`. Another

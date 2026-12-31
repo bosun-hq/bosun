@@ -683,7 +683,7 @@ async fn a_merge_checks_the_level_and_the_confirmation_again() {
     s.level("merge").await;
     git(&s.tree(), &["checkout", "-q", "file"]);
     let (record, mut row) = (s.record(task), crate::task_integration::row(&shared, task).unwrap());
-    assert_eq!(crate::task_integration::merge(&shared, &record, &mut row), Err("stale"));
+    assert_eq!(crate::task_integration::merge(&shared, &shared.current_orchestrator().unwrap(), &record, &mut row), Err("stale"));
     drop(turn);
     s.reaches(task, Stage::Confirm).await;
     assert!(!s.tree().join("new").exists());
@@ -747,6 +747,31 @@ async fn a_moved_submodule_does_not_hold_the_next_merge_back() {
     s.reaches(&tasks[0], Stage::Merged).await;
     s.reaches(&tasks[1], Stage::Merged).await;
     assert_eq!(git(&s.tree(), &["status", "--porcelain"]), " M part");
+    s.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_submodule_with_work_in_it_is_not_replaced_by_a_file() {
+    let mut s = Stages::new().await;
+    let (app, part) = (s.temp.path().join("app"), s.temp.path().join("part"));
+    fs::create_dir_all(&part).unwrap();
+    git(&part, &["init", "-q"]);
+    git(&part, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let allow = ["-c", "protocol.file.allow=always"];
+    git(&app, &[&allow[..], &["submodule", "--quiet", "add", part.to_str().unwrap(), "part"]].concat());
+    git(&app, &["commit", "-q", "-m", "part"]);
+    s.parent = s.thread("worktree").await;
+    git(&s.tree(), &[&allow[..], &["submodule", "--quiet", "update", "--init"]].concat());
+    let work = s.tree().join("part/work");
+    fs::write(&work, "mine").unwrap();
+    s.level("auto").await;
+    let vendor = "SH git rm -q --cached part && rm -rf part && echo file > part && git add part && git commit -q -m vendor";
+    let task = &s.spawn(vec![s.task("vendor", vendor, json!({ "integrate": true }))]).await[0].clone();
+    s.until("the folder holds the merge back", |s| {
+        let card = &s.card(task)["integration"];
+        card["reason"] == "target_dirty" && card["conflicts"] == json!(["part"])
+    }).await;
+    assert_eq!(fs::read_to_string(&work).unwrap(), "mine");
     s.daemon.shutdown().await;
 }
 

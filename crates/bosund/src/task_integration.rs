@@ -358,6 +358,26 @@ fn in_the_way(dir: &Path, tip: &str, next: &str) -> Vec<String> {
     out.split_terminator('\0').filter(is_taken).take(MAX_FILES).map(|path| path.chars().take(300).collect()).collect()
 }
 
+/// Submodules with files that a merge would replace with a file. Git deletes the whole folder for that, and with it work
+/// that was not committed there. `None` when Git cannot say.
+fn replaced_submodules(dir: &Path, tip: &str, next: &str) -> Option<Vec<String>> {
+    let args = ["diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", tip, next, "--"];
+    let (0, out) = files::git(dir, &args, GIT_TIMEOUT)? else { return None };
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let mut parts = out.split_terminator('\0');
+    let mut found = Vec::new();
+    while let (Some(modes), Some(path)) = (parts.next(), parts.next()) {
+        let is_replaced = modes.starts_with(":160000 ") && !modes.starts_with(":160000 160000") && !modes.starts_with(":160000 000000");
+        // A folder that cannot be read counts as filled.
+        let is_empty = |info: std::fs::Metadata| info.is_dir() && std::fs::read_dir(dir.join(path)).is_ok_and(|mut files| files.next().is_none());
+        if is_replaced && dir.join(path).symlink_metadata().is_ok_and(|info| !is_empty(info)) {
+            found.push(path.chars().take(300).collect());
+        }
+    }
+    found.truncate(MAX_FILES);
+    Some(found)
+}
+
 /// The commit that the branch moves to. The confirmed commit stays as it is, so nothing is rebased.
 fn merge_commit(dir: &Path, tree: &str, tip: &str, head: &str, message: &str) -> Option<String> {
     let args = ["commit-tree", tree, "-p", tip, "-p", head, "-m", message];
@@ -685,7 +705,7 @@ fn judge(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecord, row: 
 }
 
 /// Moves the parent's branch, when nothing works there. `row` is what is stored.
-pub(crate) fn merge(shared: &EngineShared, task: &SubtaskRecord, row: &mut Row) -> Result<(), Refusal> {
+pub(crate) fn merge(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecord, row: &mut Row) -> Result<(), Refusal> {
     let _hold = Hold::new(shared, &task.root_thread);
     let parent = parent_tree(shared, &task.root_thread)?;
     let is_working = {
@@ -718,9 +738,15 @@ pub(crate) fn merge(shared: &EngineShared, task: &SubtaskRecord, row: &mut Row) 
         let message = format!("Merge subtask: {title}\n\nTask: {}", task.task_id);
         merge_commit(&parent.dir, &tree, &parent.tip, &head, &message).ok_or("unavailable")?
     };
+    let replaced = replaced_submodules(&parent.dir, &parent.tip, &next).ok_or("unavailable")?;
+    if !replaced.is_empty() {
+        row.reason = Some("target_dirty".to_owned());
+        row.conflicts = replaced;
+        return Ok(());
+    }
     // The level, the mode, a review or the confirmation may have changed while Git worked.
     let is_same = self::row(shared, &task.task_id).as_ref() == Some(&*row);
-    if !is_same || asks(shared, &task.root_thread) && !is_agreed(shared, row)? {
+    if !is_same || reviewed(shared, orch, row, &head).0.is_some() || asks(shared, &task.root_thread) && !is_agreed(shared, row)? {
         return Err("stale");
     }
     // `branch.<name>.mergeOptions` could say otherwise. Git overwrites ignored files unless it is told not to.
@@ -756,7 +782,7 @@ fn settle(shared: &EngineShared, orch: &Orchestrator, id: &str) {
                 return Err("stale");
             }
             stored = new.clone();
-            merge(shared, &task, &mut new)?;
+            merge(shared, orch, &task, &mut new)?;
         }
         if new != old {
             new.untold = new.stage == Stage::Merged || notice(&task, &new).is_some();
@@ -1002,7 +1028,7 @@ pub(crate) async fn decide(
     }
     let (work, device) = (Arc::clone(shared), device.to_owned());
     let action = command.action.clone();
-    let is_new = blocking(move || {
+    blocking(move || {
         let _turn = work.integrations.turn.lock().unwrap();
         let orch = work.current_orchestrator().ok_or("unavailable")?;
         let id = command.task.as_str();
@@ -1019,10 +1045,10 @@ pub(crate) async fn decide(
             _ => false,
         };
         if !is_return && is_done && before.head.as_ref() == Some(head) && before.target.as_ref() == Some(target) {
-            return Ok(false);
+            return Ok(());
         }
         if is_return && before.returned.as_ref() == Some(head) {
-            return Ok(false);
+            return Ok(());
         }
         // The user decided about what the card said. The worktree may have moved on since.
         settle(&work, &orch, id);
@@ -1046,10 +1072,10 @@ pub(crate) async fn decide(
             return Err("stale");
         }
         emit_task_card_if_tracked(&work, &orch, &task);
-        Ok(true)
+        Ok(())
     })
     .await?;
-    if let TaskIntegrateAction::Return { ref reason, .. } = action {
+    if let TaskIntegrateAction::Return { ref reason, head: ref returned, .. } = action {
         // Sent again after a crash between the two. The item keeps it from arriving twice.
         let text = format!("The user looked at your commits and did not merge them yet. Change this and commit again:\n{reason}");
         match task_followup::send_back(shared, &task, &text, item).await {
@@ -1057,8 +1083,10 @@ pub(crate) async fn decide(
             Ok(()) | Err("delivery_unknown") => {}
             Err(code) => {
                 // Where nobody asks again, the commit would be merged after all.
-                if is_new && asks(shared, &task.root_thread) {
-                    change_row(shared, &task.task_id, |row| row.attempt == task.attempt_id && row.returned.take().is_some());
+                if asks(shared, &task.root_thread) {
+                    change_row(shared, &task.task_id, |row| {
+                        row.attempt == task.attempt_id && row.returned.as_ref() == Some(returned) && row.returned.take().is_some()
+                    });
                     shared.integrations.forget(&task.task_id);
                 }
                 return Err(if TASK_COMMAND_REJECTIONS.contains(&code) { code } else { "unavailable" });
@@ -1189,7 +1217,8 @@ fn ask_machines(shared: &Arc<EngineShared>) {
                 (asked.is_open, asked.at) = (false, Instant::now());
                 match result {
                     Ok(_) => asked.failures = 0,
-                    Err("delivery_unknown") => {}
+                    // The other machine was not asked, or did not answer.
+                    Err("delivery_unknown" | "no_branch") => {}
                     Err(_) => asked.failures += 1,
                 }
             }
