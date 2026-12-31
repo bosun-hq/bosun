@@ -16,6 +16,7 @@ async function app({ lose = [] as string[], directMessages = true } = {}) {
   const requests: string[][] = [];
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let look = 0;
+  let machineAnswers = () => {};
   const say = (event: string, data: object) => stream!.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
   const state = (connectionState: string, online = true) => ({
     connectionState, authState: "signed_out", toasts: [],
@@ -34,7 +35,12 @@ async function app({ lose = [] as string[], directMessages = true } = {}) {
       fetchImpl: async (input, init) => {
         if (String(input).endsWith("/state")) return new Response("", { status: 503 });
         if (String(input).endsWith("/events")) return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }));
-        const { messages } = JSON.parse(String(init!.body)) as { messages: Sent[] };
+        const action = JSON.parse(String(init!.body)) as { messages: Sent[]; sendId?: string };
+        if (action.sendId) {
+          say("stored", { stored: action.sendId });
+          return new Promise<Response>(resolve => (machineAnswers = () => resolve(Response.json({ ok: true, outcome: { kind: "ok" } }))));
+        }
+        const { messages } = action;
         requests.push(messages.map(({ body }) => String(body.op)));
         const lost = messages.filter(({ body }) => lose.includes(String(body.op)));
         for (const message of messages) if (!lost.includes(message)) sent.push(message);
@@ -45,7 +51,7 @@ async function app({ lose = [] as string[], directMessages = true } = {}) {
   await until(() => stream !== undefined);
   show("connected");
   await until(() => bridge.connection() === "connected");
-  return { bridge, sent, requests, say, show, answer, end: () => stream!.close() };
+  return { bridge, sent, requests, say, show, answer, machineAnswers: () => machineAnswers(), end: () => stream!.close() };
 }
 
 async function until(check: () => boolean) {
@@ -126,5 +132,17 @@ test("lists the servers of a thread", async () => {
 test("an older app offers neither", async () => {
   const { bridge } = await app({ directMessages: false });
   expect([bridge.terminals, bridge.developmentServers]).toEqual([undefined, undefined]);
+  bridge.close();
+});
+
+test("a message is stored before its machine answers", async () => {
+  const { bridge, machineAnswers } = await app();
+  const happened: string[] = [];
+  const sent = bridge.sendMessage(thread, "hello", [], undefined, () => happened.push("stored")).then(() => happened.push("answered"));
+  await until(() => happened.length > 0);
+  expect(happened).toEqual(["stored"]);
+  machineAnswers();
+  await sent;
+  expect(happened).toEqual(["stored", "answered"]);
   bridge.close();
 });

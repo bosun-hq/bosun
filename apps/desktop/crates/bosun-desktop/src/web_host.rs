@@ -277,6 +277,7 @@ impl DesktopWebHost {
                 page_storage,
                 voice_models,
                 look_now: watch::Sender::new(()),
+                stored: broadcast::Sender::new(64),
                 choose_folder,
                 folder_chooser: Arc::clone(&folder_chooser),
             });
@@ -354,6 +355,8 @@ struct HostContext {
     voice_models: VoiceModels,
     /// Tells the windows to look now, because one of them did something and waits to see it.
     look_now: watch::Sender<()>,
+    /// The messages that the service keeps, by the names that the windows gave them.
+    stored: broadcast::Sender<String>,
     choose_folder: mpsc::UnboundedSender<FolderReply>,
     folder_chooser: Arc<AtomicBool>,
 }
@@ -869,6 +872,7 @@ async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<
     let mut watch_rx = ctx.engine.subscribe_watch();
     let mut direct = ctx.engine.subscribe_direct();
     let mut look_now = ctx.look_now.subscribe();
+    let mut stored = ctx.stored.subscribe();
     let mut view = WindowView::default();
     stream.write_all(next_window_message(ctx, &mut view).as_bytes()).await?;
     stream.flush().await?;
@@ -899,6 +903,14 @@ async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<
                 let Some(chunk) = direct_message(event, &mut direct) else {
                     break;
                 };
+                if stream.write_all(chunk.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+                    break;
+                }
+                false
+            }
+            // The answer to the action says it too, only later, so one that was missed does no harm.
+            Ok(send_id) = stored.recv() => {
+                let chunk = format!("event: stored\ndata: {}\n\n", json!({ "stored": send_id }));
                 if stream.write_all(chunk.as_bytes()).await.is_err() || stream.flush().await.is_err() {
                     break;
                 }
@@ -998,6 +1010,9 @@ enum DesktopBridgeAction {
     SendMessage {
         #[serde(rename = "threadId")]
         thread_id: String,
+        /// The window hears of it by this name when the service keeps the message.
+        #[serde(default, rename = "sendId")]
+        send_id: Option<String>,
         text: String,
         #[serde(default)]
         attachments: Vec<BridgeAttachment>,
@@ -1008,6 +1023,8 @@ enum DesktopBridgeAction {
     Steer {
         #[serde(rename = "threadId")]
         thread_id: String,
+        #[serde(default, rename = "sendId")]
+        send_id: Option<String>,
         text: String,
         #[serde(default)]
         attachments: Vec<BridgeAttachment>,
@@ -1017,6 +1034,8 @@ enum DesktopBridgeAction {
     QueueMessage {
         #[serde(rename = "threadId")]
         thread_id: String,
+        #[serde(default, rename = "sendId")]
+        send_id: Option<String>,
         text: String,
         #[serde(default)]
         attachments: Vec<BridgeAttachment>,
@@ -1685,7 +1704,7 @@ async fn handle_bridge_action(
     follows: bool,
     ctx: &HostContext,
 ) -> Result<(), std::io::Error> {
-    let parsed: DesktopBridgeAction = match serde_json::from_slice(body) {
+    let mut parsed: DesktopBridgeAction = match serde_json::from_slice(body) {
         Ok(act) => act,
         Err(err) => {
             write_json_response(
@@ -1699,6 +1718,12 @@ async fn handle_bridge_action(
         }
     };
 
+    let send_id = match &mut parsed {
+        DesktopBridgeAction::SendMessage { send_id, .. }
+        | DesktopBridgeAction::Steer { send_id, .. }
+        | DesktopBridgeAction::QueueMessage { send_id, .. } => send_id.take(),
+        _ => None,
+    };
     let client_action = match parsed {
         DesktopBridgeAction::SelectThread { thread_id } => ClientAction::SelectThread { thread_id },
         DesktopBridgeAction::MarkThreadRead { thread_id } => {
@@ -1731,6 +1756,7 @@ async fn handle_bridge_action(
             text,
             attachments,
             answers: None,
+            ..
         } => match to_pending_attachments(attachments) {
             Ok(attachments) => ClientAction::SendMessage {
                 thread_id,
@@ -1744,6 +1770,7 @@ async fn handle_bridge_action(
             text,
             attachments,
             answers: None,
+            ..
         } => match to_pending_attachments(attachments) {
             Ok(attachments) => ClientAction::SteerMessage {
                 thread_id,
@@ -1756,6 +1783,7 @@ async fn handle_bridge_action(
             thread_id,
             text,
             attachments,
+            ..
         } => match to_pending_attachments(attachments) {
             Ok(attachments) => ClientAction::QueueMessage {
                 thread_id,
@@ -2341,7 +2369,14 @@ async fn handle_bridge_action(
     );
     // The name only: what an action carries can be private.
     let action: String = format!("{client_action:?}").chars().take_while(char::is_ascii_alphanumeric).collect();
-    match ctx.engine.dispatch(client_action).await {
+    let result = match send_id {
+        Some(send_id) => {
+            let stored = ctx.stored.clone();
+            ctx.engine.dispatch_message(client_action, move || drop(stored.send(send_id.clone()))).await
+        }
+        None => ctx.engine.dispatch(client_action).await,
+    };
+    match result {
         Ok(outcome) => {
             let outcome_json = match outcome {
                 ActionOutcome::Ok => json!({ "kind": "ok" }),
@@ -2966,7 +3001,7 @@ mod tests {
                     body.len()
                 )
             };
-            let (status, _, answer) = raw_http(addr, &act(json!({ "kind": "sendMessage", "threadId": thread, "text": "hello" }))).await;
+            let (status, _, answer) = raw_http(addr, &act(json!({ "kind": "sendMessage", "threadId": thread, "text": "hello", "sendId": "send_a" }))).await;
             assert_eq!(status, 200, "{answer}");
             let answer: Value = serde_json::from_str(&answer).unwrap();
             assert!(answer.get("snapshot").is_none());
@@ -2975,9 +3010,13 @@ mod tests {
             let (_, _, sent) = raw_http(addr, &act(direct)).await;
             let sent: Value = serde_json::from_str(&sent).unwrap();
             assert_eq!(sent, json!({ "ok": true, "outcome": { "kind": "directSent", "undelivered": ["pty_a"] } }));
-            let mut seen = Vec::new();
+            let (mut seen, mut stored) = (Vec::new(), Vec::new());
             loop {
                 let message = next(&mut events).await;
+                if let Some(send_id) = message.get("stored") {
+                    stored.push(send_id.clone());
+                    continue;
+                }
                 assert!(message.get("full").is_none());
                 let look = message["look"].as_u64().unwrap();
                 seen.push(message);
@@ -2985,6 +3024,7 @@ mod tests {
                     break;
                 }
             }
+            assert_eq!(stored, ["send_a"]);
             let change = seen.iter().find_map(|message| message["threadDetails"].get(thread)).expect("the thread changed");
             assert_eq!(change["kept"], before.timeline.len());
             assert!(change["timeline"].to_string().contains("hello"));

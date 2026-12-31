@@ -45,15 +45,21 @@ const redraw = () => demo.setThreadPinned(THREAD, true);
 
 it("shows a message at once, and exactly once when the thread has it", async () => {
   stored().summary.running = false;
+  stored().queued = [];
   const send = held("sendMessage");
   render(<Screen />);
   submit("先看测试");
   expect(await screen.findByTestId("sending-message")).toHaveTextContent(/^先看测试$/);
   expect(composer().value).toBe("");
+  expect(screen.queryByTestId("thread-running-indicator")).not.toBeInTheDocument();
   // The service keeps it. The machine has not answered yet.
   const [, , , , onStored] = vi.mocked<BosunDataSource["sendMessage"]>(demo.sendMessage).mock.calls[0]!;
   act(() => onStored!());
   expect(screen.getByTestId("sending-message")).toHaveTextContent("先看测试已发送");
+  // This line stands under the message until the agent shows something.
+  const line = screen.getByTestId("thread-running-indicator");
+  expect(line).toHaveTextContent(/^思考中$/);
+  expect(screen.getByTestId("sending-message").compareDocumentPosition(line)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 
   await act(async () => {
     stored().items.push({ kind: "user", id: "itm_new", md: "先看测试", ts: Date.now() });
@@ -61,8 +67,7 @@ it("shows a message at once, and exactly once when the thread has it", async () 
   });
   expect(screen.queryByTestId("sending-message")).not.toBeInTheDocument();
   expect(screen.getAllByText("先看测试")).toHaveLength(1);
-  // The machine has it and has not started.
-  expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在准备");
+  expect(screen.getByTestId("thread-running-indicator")).toBe(line);
   await act(async () => send.resolve());
   expect(screen.getAllByText("先看测试")).toHaveLength(1);
 
@@ -70,7 +75,10 @@ it("shows a message at once, and exactly once when the thread has it", async () 
     Object.assign(stored().summary, { running: true, starting: true, waiting: [] });
     await redraw();
   });
-  expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent(/正在启动 \S+/);
+  expect(screen.getByTestId("thread-running-indicator")).toBe(line);
+  expect(line).toHaveTextContent("思考中");
+  // Only a start that takes long says what it waits for.
+  await waitFor(() => expect(line).toHaveTextContent(/正在启动 \S+/), { timeout: 5000 });
 });
 
 it("gives the text back when sending fails, before what was written meanwhile", async () => {

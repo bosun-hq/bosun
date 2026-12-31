@@ -75,7 +75,7 @@ import { ThreadBriefBar } from "../components/ThreadBrief.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
 import { DiffNotesBar } from "../components/DiffNotesBar.tsx";
-import { SendingBubble, sendingState, usePreparing, useSendingMessages } from "../components/SendingMessages.tsx";
+import { SendingBubble, sendingState, StartingLine, usePreparing, useSendingMessages } from "../components/SendingMessages.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { ThreadMobileHeader } from "../components/MobileHeader.tsx";
@@ -655,6 +655,20 @@ export function ThreadScreen({
     (lastRow?.kind === "files" && lastRow.files.some(file => file.status === "running"))
   );
 
+  // From the moment the service has the message something says that the agent is on it, in one place until it answers.
+  const starting = !summary.running && !offline && !findNeedle && limits.held === null &&
+    (preparing || sending.some(message => message.stored || message.delivered));
+  const startsBelow = !summary.running ||
+    (placed.waiting.length === 0 && queued.length === 0 && sending.length === 0 && lastRow?.kind === "user");
+  const runLine = (thinking || (starting && !thinksIn)) && (
+    <div data-row="work">
+      <StartingLine
+        words={!thinking || stage === "starting" ? "思考中" : stage === "thinking" || awaitsImage ? thinkingWords : runStageText(stage, summary.location.runtime)}
+        step={!thinking ? "正在准备" : stage === "starting" ? runStageText(stage, summary.location.runtime) : undefined}
+      />
+    </div>
+  );
+
   const dispatchedGroups = groupDispatched(visibleItems);
 
   const workspaceLabel =
@@ -1085,9 +1099,7 @@ export function ThreadScreen({
             );
           })}
 
-          {(thinking || (preparing && !thinksIn)) && (
-            <div data-row="work"><ThinkingLine label={!thinking ? "已送达，正在准备" : awaitsImage ? thinkingWords : stage === "thinking" ? thinkingWords : runStageText(stage, summary.location.runtime)} /></div>
-          )}
+          {!startsBelow && runLine}
 
           {lastWords && !awaitsImage && !offline && (
             <SilentLine key={`${lastWords.id}:${lastWords.md.length}`} />
@@ -1113,6 +1125,7 @@ export function ThreadScreen({
           {sending.map(message => (
             <SendingBubble key={message.id} text={message.text} files={message.files} state={sendingState(message)} />
           ))}
+          {startsBelow && runLine}
 
           {/* After the requests: above the composer it would push them up under the pointer. */}
           {pendingApprovals.length >= 2 && (

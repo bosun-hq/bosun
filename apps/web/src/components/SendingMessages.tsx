@@ -3,6 +3,7 @@ import type { PendingAttachment, ThreadId, ThreadSnapshot } from "@bosun/client-
 import { keepSentPictures } from "../state/pictures.ts";
 import { FileCard } from "./FileCard.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
+import { ThinkingLine } from "./ToolCalls.tsx";
 
 /** How long a delivered message may take to come back from its machine before it is no longer shown as sending. */
 const ECHO_MS = 10_000;
@@ -10,6 +11,8 @@ const ECHO_MS = 10_000;
 const PREPARING_MS = 30_000;
 /** A message that leaves faster than this never says that it is being sent. */
 const SLOW_MS = 1000;
+/** A start that is over sooner is not told step by step. */
+const LONG_START_MS = 3000;
 
 interface SendingMessage {
   id: number;
@@ -121,7 +124,19 @@ export function usePreparing(snapshot: ThreadSnapshot | undefined): boolean {
 
 /** What to say about a message that the thread does not have yet. Undefined while it is on its way. */
 export const sendingState = ({ stored, delivered }: Pick<SendingMessage, "stored" | "delivered">): string | undefined =>
-  delivered ? "已送达" : stored ? "已发送" : undefined;
+  stored ? "已发送" : delivered ? "已送达" : undefined;
+
+/** What stands under a message from the moment it is sent until the agent shows something. `step` is what it waits for, if the agent does not think yet. */
+export function StartingLine({ step, words }: { step?: string | undefined; words: string }) {
+  const [long, setLong] = useState(false);
+  const waits = step !== undefined;
+  useEffect(() => {
+    if (!waits) return;
+    const timer = setTimeout(() => setLong(true), LONG_START_MS);
+    return () => clearTimeout(timer);
+  }, [waits]);
+  return <ThinkingLine label={long && step ? step : words} />;
+}
 
 export function SendingBubble({ text, files, state }: { text: string; files: readonly PendingAttachment[]; state?: string | undefined }) {
   const [slow, setSlow] = useState(false);

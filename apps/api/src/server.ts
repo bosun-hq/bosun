@@ -328,10 +328,10 @@ export function serveRelay(
   if (Object.values(metaLimits).some(limit => !Number.isSafeInteger(limit) || limit < 1)) {
     throw new Error("invalid metadata retention limits");
   }
-  const maxConnections = opts.maxConnections ?? 3000;
+  const maxConnections = opts.maxConnections ?? 10_000;
   const maxTokenConnections = opts.maxTokenConnections ?? 64;
   const messageBudget = new MessageBudget(
-    { perSecond: opts.messagesPerSecond ?? 10_000, burst: opts.messageBurst ?? 20_000 },
+    { perSecond: opts.messagesPerSecond ?? 30_000, burst: opts.messageBurst ?? 60_000 },
     { perSecond: opts.accountMessagesPerSecond ?? 250, burst: opts.accountMessageBurst ?? 500 },
   );
   // A machine that reconnects sends its whole outbox at once. Below its size the machine would never get past this.
