@@ -121,15 +121,23 @@ const GROUPS: readonly WorkTaskStatus[] = ["needs_you", "running", "review", "to
 const STAGES: readonly WorkTaskStatus[] = ["todo", "running", "review", "done"];
 const isOver = ({ status }: WorkTask) => status === "done" || status === "ended";
 
-type TaskOpeners = Pick<PanelViewProps<"plan">, "onOpenSubtask" | "onOpenArtifact">;
+type TaskOpeners = Pick<PanelViewProps<"plan">, "onOpenSubtask" | "onOpenArtifact"> & {
+  /** Set in the list of subtasks: a press on one opens its session, and the ones that have a tab are marked. */
+  openTabs?: readonly string[];
+};
 
-function TaskItem({ task, source, open, onToggle, onOpenSubtask, onOpenArtifact }: { task: WorkTask; source: BosunDataSource; open: boolean; onToggle: () => void } & TaskOpeners) {
+function TaskItem({ task, source, open, onToggle, onOpenSubtask, onOpenArtifact, openTabs }: { task: WorkTask; source: BosunDataSource; open: boolean; onToggle: () => void } & TaskOpeners) {
   const { openThread } = usePanelOpeners();
   const says = latestLine(task.note ?? task.latest ?? "") || WORK_TASK_STATUS_LABEL[task.status];
   const session = task.subtask ? task.subtask.childThreadId : task.ticket || task.incoming ? undefined : task.threadId;
+  const { subtask } = task;
+  const beside = openTabs?.includes(`child:${subtask?.childThreadId}`);
+  const press = openTabs && subtask
+    ? { "data-testid": `split-subtask-open:${task.id}`, "aria-current": beside || undefined, onClick: () => onOpenSubtask?.(subtask.parentThreadId, subtask) }
+    : { "aria-expanded": open, onClick: onToggle };
   return (
     <div className="plan-task" data-open={open || undefined} data-testid={`plan-task:${task.id}`}>
-      <button type="button" className="plan-task__head" aria-expanded={open} onClick={onToggle}>
+      <button type="button" className="plan-task__head" {...press}>
         <TaskStatusIcon status={task.status} size={16} />
         <span className="plan-task__what">
           <strong title={task.title}>{shortTitle(task.title)}</strong>
@@ -254,6 +262,26 @@ function Plan({ source, snapshot, tab, onOpenSubtask, onOpenArtifact }: PanelVie
         </div>
       </InsideCard.Provider>
     </MatterPlace.Provider>
+  );
+}
+
+/** Only the subtasks of the thread, by state. */
+export function SubtasksPanel({ source, ...props }: PanelViewProps<"subtasks">) {
+  return source ? <Subtasks {...props} source={source} /> : null;
+}
+
+function Subtasks({ source, snapshot, openTabs, onOpenSubtask, onOpenArtifact }: PanelViewProps<"subtasks"> & { source: BosunDataSource }) {
+  const { id } = snapshot.summary;
+  const mine = useWorkTasks(source).filter(task => task.subtask?.parentThreadId === id);
+  const openers = { source, openTabs, ...(onOpenSubtask ? { onOpenSubtask } : {}), ...(onOpenArtifact ? { onOpenArtifact } : {}) };
+  return (
+    <div className="bosun-split-pane__body plan-panel" data-testid="subtasks-panel">
+      {[...GROUPS, "done", "ended"].map(status => {
+        const tasks = mine.filter(task => task.status === status);
+        return tasks.length > 0 && <Fold key={status} title={WORK_TASK_STATUS_LABEL[status as WorkTaskStatus]} count={tasks.length} kept={`subtasks-${status}:${id}`} start testId={`subtasks:${status}`}>{() => <TaskGroup tasks={tasks} {...openers} />}</Fold>;
+      })}
+      {mine.length === 0 && <p className="plan-panel__empty">这个会话还没有子任务。</p>}
+    </div>
   );
 }
 

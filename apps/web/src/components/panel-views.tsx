@@ -21,12 +21,10 @@ import { BrowserPanel, canShowServers } from "./BrowserPanel.tsx";
 import { DiffView, type DiffLayout } from "./DiffView.tsx";
 import { FilePanel } from "./FilePanel.tsx";
 import { mattersOf } from "../state/matters.ts";
-import { PlanPanel } from "./PlanPanel.tsx";
+import { PlanPanel, SubtasksPanel } from "./PlanPanel.tsx";
 import { PrPanel } from "./pr-panel/PrPanel.tsx";
 import { ActionButton } from "./kit.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
-import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
-import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TerminalUnavailable, TerminalView } from "./TerminalPanel.tsx";
 import { useStoredState } from "./useStoredState.ts";
 import { WorkspaceChangesSection } from "./WorkspaceChanges.tsx";
@@ -141,56 +139,6 @@ function DiffPanel({ source, snapshot, tab }: PanelViewProps<"diff">) {
         </div>
       )}
       {source && <WorkspaceChangesSection key={snapshot.summary.id} source={source} thread={snapshot.summary} layout={layout} openerOf={openerOf} />}
-    </div>
-  );
-}
-
-function SubtasksPanel({ snapshot, subtasks, openTabs, onOpenSubtask }: PanelViewProps<"subtasks">) {
-  return (
-    <div className="bosun-split-pane__body">
-      {subtasks.length === 0 ? (
-        <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-          本线程尚无派发子任务。
-        </div>
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {subtasks.map(sub => {
-            const isOpenChild = Boolean(sub.childThreadId && openTabs.includes(`child:${sub.childThreadId}`));
-            return (
-              <button
-                key={sub.id}
-                type="button"
-                data-testid={`split-subtask-open:${sub.id}`}
-                className={`bosun-split-subtask-row${isOpenChild ? " bosun-split-subtask-row--open" : ""}`}
-                onClick={() => onOpenSubtask?.(snapshot.summary.id, sub)}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%" }}>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                    <RuntimeLogo runtime={sub.runtime} size={13} />
-                    <span className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>
-                      {sub.title}
-                    </span>
-                  </span>
-                  <span className="badge badge--neutral">{subtaskStateLabel(sub.state)}</span>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", marginTop: 4 }}>
-                  <span className="truncate" style={{ fontSize: 12, color: "var(--description)" }}>
-                    {sub.machine} · {sub.runtime}
-                  </span>
-                  <span style={{ fontSize: 11.5, color: sub.childThreadId ? "var(--info-fg)" : "var(--helper)", flexShrink: 0 }}>
-                    {isOpenChild ? "已在右侧打开" : sub.childThreadId ? "打开子会话" : "暂未同步"}
-                  </span>
-                </div>
-                {sub.summary && (
-                  <div style={{ fontSize: 12, color: "var(--subtitle)", marginTop: 4, textAlign: "left" }}>
-                    {stripMarkdown(sub.summary)}
-                  </div>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }

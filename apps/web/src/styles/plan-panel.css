@@ -35,7 +35,7 @@
 .plan-matter { min-width: 0; margin: 0 -8px; scroll-margin-top: 12px; border-radius: 8px; }
 .plan-matter[data-highlight] { background: var(--fill-weak); }
 .plan-matter__head, .plan-task__head { width: 100%; min-width: 0; display: flex; align-items: flex-start; gap: 12px; padding: 8px; border-radius: 8px; text-align: left; }
-.plan-matter__head:hover, .plan-task__head:hover { background: var(--fill-weak); }
+.plan-matter__head:hover, .plan-task__head:hover, .plan-task__head[aria-current] { background: var(--fill-weak); }
 .plan-matter__head > svg, .plan-task__head > svg { flex-shrink: 0; margin-top: 2px; }
 .plan-matter__head > svg { color: var(--description); }
 .plan-matter__what, .plan-task__what { flex: 1; min-width: 0; display: flex; flex-direction: column; }
