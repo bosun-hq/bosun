@@ -1,12 +1,10 @@
 import { connectCluster } from "@bosun/cluster";
 import { drizzle } from "drizzle-orm/bun-sql";
 import { PgStore } from "./pg-store.ts";
-import {
-  acquirePostgresRelayLease, createPostgres, isPostgresUnavailable, migratePostgres, PostgresLeaseHeldError,
-  type PostgresLeaseOptions, type PostgresPoolMode,
-} from "./postgres.ts";
+import { createPostgres, isPostgresUnavailable, migratePostgres, type PostgresPoolMode } from "./postgres.ts";
 import { loadPostgresDeletionJournal, restorePostgresDeletions, type PostgresDeletionRestore } from "./postgres-deletion-restore.ts";
 import { RotationPersistence } from "./recovery-checkpoints.ts";
+import { PostgresServing, REPLICAS_OWNER } from "./serving.ts";
 import { serveRelay, type RelayCluster, type RelayOptions } from "./server.ts";
 
 export interface ClusterSettings {
@@ -37,90 +35,78 @@ async function joinCluster(settings: ClusterSettings) {
 export interface PostgresAccountOptions {
   poolMode?: PostgresPoolMode;
   poolMax?: number;
-  /** Optional dedicated direct PostgreSQL URL for holding the session advisory lease. */
-  leaseUrl?: string;
-  leaseHeartbeatIntervalMs?: number;
-  leaseHeartbeatTimeoutMs?: number;
   /** Runs this process as one of several replicas. */
   cluster?: ClusterSettings;
-  /**
-   * Called when this replica starts to wait: for the end of an exclusive holder, such as a release without replica
-   * support, or for PostgreSQL.
-   */
-  onStartupWait?: (reason: "exclusive_instance" | "postgres") => void;
+  /** Called when this process starts to wait for PostgreSQL. */
+  onStartupWait?: () => void;
+  /** Called when this process takes the work over from another one, or loses it to one. */
+  onServingChange?: (serving: boolean) => void;
+  servingCheckMs?: number;
+  servingYieldMs?: number;
 }
 
 export async function startPostgresAccount(
-  options: RelayOptions, url: string, onLeaseLost: () => void,
-  restore?: PostgresDeletionRestore, postgres?: PostgresAccountOptions,
+  options: RelayOptions, url: string, restore?: PostgresDeletionRestore, postgres: PostgresAccountOptions = {},
 ) {
   if (restore && !options.recoveryCheckpointPath) {
     throw new Error("PostgreSQL restore requires the independent recovery witness");
   }
-  if (restore && postgres?.cluster) throw new Error("PostgreSQL restore runs in a single process without Redis");
+  if (restore && postgres.cluster) throw new Error("PostgreSQL restore runs in a single process without Redis");
   const snapshot = restore && await loadPostgresDeletionJournal(restore);
   const client = createPostgres(url, {
-    ...(postgres?.poolMode !== undefined && { poolMode: postgres.poolMode }),
-    ...(postgres?.poolMax !== undefined && { max: postgres.poolMax }),
-  });
-  const leaseOptions: PostgresLeaseOptions | undefined = postgres ? {
     ...(postgres.poolMode !== undefined && { poolMode: postgres.poolMode }),
-    ...(postgres.leaseUrl !== undefined && { leaseUrl: postgres.leaseUrl }),
-    ...(postgres.leaseHeartbeatIntervalMs !== undefined && { heartbeatIntervalMs: postgres.leaseHeartbeatIntervalMs }),
-    ...(postgres.leaseHeartbeatTimeoutMs !== undefined && { heartbeatTimeoutMs: postgres.leaseHeartbeatTimeoutMs }),
-  } : undefined;
-  let closeLease: (() => Promise<void>) | undefined;
+    ...(postgres.poolMax !== undefined && { max: postgres.poolMax }),
+  });
+  const ownership = new PostgresServing(client, postgres.cluster && REPLICAS_OWNER);
   let shared: RelayCluster | undefined;
   const close = async (timeout?: number) => {
-    try {
-      await shared?.cluster.close();
-      await client.close(timeout === undefined ? undefined : { timeout });
-    } finally { await closeLease?.(); }
+    await shared?.cluster.close();
+    await client.close(timeout === undefined ? undefined : { timeout });
   };
   try {
     const db = drizzle(client);
-    if (postgres?.cluster) {
-      const { cluster } = shared = await joinCluster(postgres.cluster);
-      const begin = db.transaction.bind(db);
-      db.transaction = (...args) => {
-        cluster.actors.fence();
-        return begin(...args);
-      };
-    }
-    const store = new PgStore(db, close);
+    if (postgres.cluster) shared = await joinCluster(postgres.cluster);
+    const cluster = shared?.cluster;
+    ownership.guard(db, cluster && (() => cluster.actors.fence()));
+    const store = new PgStore(db, close, ownership.owner);
     if (restore && snapshot) {
       // A restored listener must never bind while the target can still contain
       // readable ciphertext or an uncommitted terminal fence.
-      closeLease = await acquirePostgresRelayLease(url, onLeaseLost, async tx => {
-        await migratePostgres(client);
-        const recovery = new RotationPersistence(store, options.recoveryCheckpointPath);
-        try { await recovery.verify(); } finally { recovery.close(); }
+      await migratePostgres(client);
+      // The restored row names the API that ran when the backup was made.
+      if (!await ownership.claim()) throw new Error("Stop the PostgreSQL account service before restoring");
+      const recovery = new RotationPersistence(store, options.recoveryCheckpointPath);
+      try { await recovery.verify(); } finally { recovery.close(); }
+      await client.begin(async tx => {
+        await tx`SELECT bosun_assert_serving(${ownership.owner})`;
         await restorePostgresDeletions(tx, snapshot, restore.sha256);
-      }, leaseOptions);
+      });
     }
-    const account = serveRelay(options, store, restore ? undefined : async (initialize, stopped) => {
-      let waitingFor: "exclusive_instance" | "postgres" | undefined;
-      for (;;) {
-        let started = false;
-        try {
-          closeLease = await acquirePostgresRelayLease(url, onLeaseLost, async () => {
-            started = true;
-            await migratePostgres(client);
-            await initialize();
-          }, { ...leaseOptions, shared: shared !== undefined });
-          return;
-        } catch (error) {
-          // All replicas restart when PostgreSQL does. Waiting here brings them back at once, while a process that
-          // exits again and again is restarted later each time. A replica can also start before the last
-          // single-instance process has stopped.
-          const reason = error instanceof PostgresLeaseHeldError ? "exclusive_instance"
-            : !started && isPostgresUnavailable(error) ? "postgres" : undefined;
-          if (!shared || stopped() || !reason) throw error;
-          if (waitingFor !== reason) postgres?.onStartupWait?.(waitingFor = reason);
-          await Bun.sleep(250);
+    const account = serveRelay(options, store, {
+      async prepare(stopped) {
+        for (let waiting = false; ;) {
+          try { return await migratePostgres(client); } catch (error) {
+            // Waiting brings the service back as soon as PostgreSQL is, while a process that exits again and again is
+            // restarted later each time, or not at all.
+            if (stopped() || !isPostgresUnavailable(error)) throw error;
+            if (!waiting) postgres.onStartupWait?.();
+            waiting = true;
+            await Bun.sleep(250);
+          }
         }
-      }
-    }, undefined, true, shared);
+      },
+      claim: claimOptions => ownership.claim(claimOptions),
+      check: () => ownership.check(),
+      vacant: () => ownership.vacant(),
+      async release() {
+        // The others still work. When two stop at the same moment, the row stays, which is harmless.
+        if (cluster && await cluster.others() > 0) return;
+        await ownership.release();
+      },
+      ...(postgres.onServingChange && { onChange: postgres.onServingChange }),
+      ...(postgres.servingCheckMs !== undefined && { checkIntervalMs: postgres.servingCheckMs }),
+      ...(postgres.servingYieldMs !== undefined && { yieldMs: postgres.servingYieldMs }),
+    }, undefined, shared);
     void account.ready.catch(() => account.stop()).catch(() => {});
     return account;
   } catch (error) {

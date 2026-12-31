@@ -6,9 +6,7 @@ import { parseBootstrapEmail } from "./accounts.ts";
 import { envSetting, readSecretSetting } from "./config-env.ts";
 import { parseWebOriginsEnv } from "./cors.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
-import {
-  parsePostgresPoolMax, parsePostgresPoolMode, PostgresLeaseConfigError, resolvePostgresLeaseMode,
-} from "./postgres.ts";
+import { parsePostgresPoolMax, parsePostgresPoolMode } from "./postgres.ts";
 import { loadPushServiceFromEnv } from "./push/service.ts";
 import { startRelay, type RelayOptions } from "./server.ts";
 import { StoreIncompatibleError } from "./store.ts";
@@ -35,10 +33,6 @@ const secret = await readSecretFile("BETTER_AUTH_SECRET_FILE", true);
 const origin = envSetting(Bun.env, "BOSUN_API_ORIGIN", "BOSUN_ACCOUNT_ORIGIN");
 const registration = envSetting(Bun.env, "BOSUN_API_REGISTRATION", "BOSUN_ACCOUNT_REGISTRATION") ?? "invite";
 const databaseUrl = await readSecretSetting("BOSUN_API_DATABASE_URL_FILE", "BOSUN_ACCOUNT_DATABASE_URL_FILE");
-const leaseDatabaseUrl = await readSecretSetting("BOSUN_API_PG_LEASE_URL_FILE", "BOSUN_ACCOUNT_PG_LEASE_URL_FILE");
-if (leaseDatabaseUrl && !databaseUrl) {
-  throw new Error("Dedicated PostgreSQL lease URL (BOSUN_API_PG_LEASE_URL_FILE) requires PostgreSQL");
-}
 if (dev && !devToken) throw new Error("BOSUN_API_DEV_TOKEN_FILE (or BOSUN_ACCOUNT_DEV_TOKEN_FILE) is required in shared-token mode");
 if (!dev && (!origin || !secret || !databaseUrl)) {
   throw new Error("API origin, Better Auth secret file and PostgreSQL URL file are required");
@@ -211,14 +205,11 @@ try {
     } : {}),
   };
   if (databaseUrl !== undefined) {
-    relay = await startPostgresAccount(options, databaseUrl, () => {
-      console.error(JSON.stringify({ ev: "postgres_account_lease_lost" }));
-      process.exit(1);
-    }, restore, {
+    relay = await startPostgresAccount(options, databaseUrl, restore, {
       poolMode: pgPoolMode, poolMax: pgPoolMax,
-      ...(leaseDatabaseUrl !== undefined && { leaseUrl: leaseDatabaseUrl }),
       ...(redisUrl && { cluster: { url: redisUrl, ...(redisPrefix && { prefix: redisPrefix }) } }),
-      onStartupWait(reason) { console.log(JSON.stringify({ ev: `waiting_for_${reason}` })); },
+      onStartupWait() { console.log(JSON.stringify({ ev: "waiting_for_postgres" })); },
+      onServingChange(serving) { console.log(JSON.stringify({ ev: serving ? "serving_started" : "serving_taken_over" })); },
     });
   } else {
     relay = startRelay(options);
@@ -228,7 +219,6 @@ try {
   if (databaseUrl !== undefined || restoring) {
     console.error(JSON.stringify({
       ev: e instanceof CoordinationError ? "redis_startup_failed" : restoring ? "postgres_restore_startup_failed" : "postgres_startup_failed",
-      ...(e instanceof PostgresLeaseConfigError && { reason: e.code }),
     }));
     process.exit(2);
   }
@@ -237,17 +227,7 @@ try {
   console.error(JSON.stringify({ ev: "store_incompatible", ...e.detail, action: "check the development SQLite format" }));
   process.exit(2);
 }
-const pgLeaseMode = databaseUrl !== undefined ? resolvePostgresLeaseMode(pgPoolMode, leaseDatabaseUrl) : undefined;
-console.log(JSON.stringify({
-  ev: "listening", port: relay.port, replicas: redisUrl !== undefined, attachments: Boolean(bucket),
-  ...(pgLeaseMode !== undefined && { pgLeaseMode }),
-}));
-if (databaseUrl !== undefined && pgPoolMode === "transaction" && leaseDatabaseUrl === undefined) {
-  console.warn(JSON.stringify({
-    ev: "postgres_lease_transaction_fallback",
-    reason: "BOSUN_API_PG_LEASE_URL_FILE is unset",
-  }));
-}
+console.log(JSON.stringify({ ev: "listening", port: relay.port, replicas: redisUrl !== undefined, attachments: Boolean(bucket) }));
 // Text works without storage, so a setting that is misnamed or empty would otherwise go unnoticed. Names only, never values.
 const unusedStorageSettings = bucket ? [] : Object.keys(Bun.env).filter(name => name.startsWith("S3_")).sort();
 if (unusedStorageSettings.length > 0) {

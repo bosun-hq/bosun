@@ -3,7 +3,7 @@ import { drizzle } from "drizzle-orm/bun-sql";
 import { DeviceList } from "@bosun/identity";
 import { pgOperation } from "./meta-retention.ts";
 import { PgStore } from "./pg-store.ts";
-import { tryPostgresStartupGuard } from "./postgres.ts";
+import { requireStoppedApi } from "./serving.ts";
 import {
   capturedCheckpointCharges, capturedPurgeCharges, mergeRestoredPurgeObjects, purgeBlobCharges, purgeCheckpointCharges,
   reconciledDeletionRows, savedPurgeCharges, verifiedPurgeCharges, verifyRestoredDeletion,
@@ -39,7 +39,7 @@ async function purgeRows(tx: TransactionSQL) {
 
 export function exportPostgresDeletionJournal(client: SQL): Promise<Extract<JournalSnapshot, { version: 2 }>> {
   return client.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
-    if (!await tryPostgresStartupGuard(tx)) throw new Error("Stop the PostgreSQL account service before exporting");
+    if (!await requireStoppedApi(tx)) throw new Error("Stop the PostgreSQL account service before exporting");
     const journal = [...reconciledDeletionRows(await journalRows(tx))];
     const objects = [...mergeRestoredPurgeObjects(await purgeRows(tx))];
     const [schema] = await tx`SELECT to_regclass('thread_purge_charges') IS NOT NULL AS migrated`;
@@ -70,7 +70,7 @@ export async function loadPostgresDeletionJournal({ path, sha256 }: PostgresDele
   return snapshot;
 }
 
-/** Runs in the account startup lease transaction. A lost lease rolls back reconciliation. */
+/** Runs in one transaction that checks that this API serves the database. A takeover rolls back reconciliation. */
 export async function restorePostgresDeletions(tx: TransactionSQL, snapshot: JournalSnapshot, fingerprint: string) {
   const store = new PgStore(drizzle(tx));
   const journal = [...reconciledDeletionRows(snapshot.journal, await journalRows(tx))];

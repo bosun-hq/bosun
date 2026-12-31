@@ -109,7 +109,8 @@ const undelivered = (account: string, recipient: string, now: number) => and(eq(
   eq(mailbox.recipient, recipient), gt(mailbox.expiresAt, now), isNull(mailbox.ackedAt), isNull(mailbox.revokedAt));
 
 export class PgStore {
-  constructor(readonly db: BunSQLDatabase, readonly close = async () => {}) {}
+  /** `serving` is the owner that writes outside of a transaction require. The transactions of `db` check it themselves. */
+  constructor(readonly db: BunSQLDatabase, readonly close = async () => {}, private readonly serving?: string) {}
 
   readonly deletions = {
     lookup: (account: string, thread: string) => deletionRow(this.db, account, thread),
@@ -263,7 +264,8 @@ export class PgStore {
       const [created] = await this.db.execute<{ n: number }>(sql`
         INSERT INTO ${mailbox} (account, id, recipient, sender, envelope, created_at, expires_at)
         SELECT ${account}, ${id}, ${recipient}, ${sender}, ${envelope}, ${now}::bigint, ${now + ttlMs}::bigint
-        WHERE (SELECT count(*) < ${MAILBOX_MAX_COUNT} AND ${mailboxBytes} + ${Buffer.byteLength(envelope)} <= ${MAILBOX_MAX_BYTES}
+        WHERE ${this.serving === undefined ? sql`true` : sql`bosun_assert_serving(${this.serving})`}
+          AND (SELECT count(*) < ${MAILBOX_MAX_COUNT} AND ${mailboxBytes} + ${Buffer.byteLength(envelope)} <= ${MAILBOX_MAX_BYTES}
           FROM ${mailbox} WHERE ${undelivered(account, recipient, now)})
         ON CONFLICT DO NOTHING RETURNING n`);
       if (created) return { result: "queued", n: Number(created.n) };
@@ -325,14 +327,15 @@ export class PgStore {
   }
 
   expireDevice(account: string, device: string, now: number) {
-    return expireDevice(this.db, account, device, now);
+    return this.db.transaction(tx => expireDevice(tx, account, device, now));
   }
 
   async expired(now: number) {
-    const rows = await this.db.delete(mailbox).where(lte(mailbox.expiresAt, now)).returning({
+    // In a transaction, because only the API that serves can tell the senders.
+    const rows = await this.db.transaction(tx => tx.delete(mailbox).where(lte(mailbox.expiresAt, now)).returning({
       account: mailbox.account, id: mailbox.id, sender: mailbox.sender, recipient: mailbox.recipient,
       ackedAt: mailbox.ackedAt, revokedAt: mailbox.revokedAt,
-    });
+    }));
     return rows.filter(row => row.ackedAt === null && row.revokedAt === null)
       .map(({ account, id, sender, recipient }) => ({ account, id, sender, recipient }));
   }
@@ -478,10 +481,10 @@ export class PgStore {
   }
 
   async discPut(account: string, author: string, seq: number, envelope: string, now: number) {
-    const [row] = await this.db.insert(discovery).values({ account, author, seq, envelope, receivedAt: now }).onConflictDoUpdate({
+    const [row] = await this.db.transaction(tx => tx.insert(discovery).values({ account, author, seq, envelope, receivedAt: now }).onConflictDoUpdate({
       target: [discovery.account, discovery.author], set: { seq, envelope, receivedAt: now },
       setWhere: sql`${discovery.seq} < excluded.seq`,
-    }).returning({ seq: discovery.seq });
+    }).returning({ seq: discovery.seq }));
     return !!row;
   }
 

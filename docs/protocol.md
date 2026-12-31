@@ -9530,7 +9530,7 @@ disable. Generation can also be derived from the authoritative list in that
 transaction. In the single-process account deployment, serialization holds
 because one authoritative process owns the per-account actor lock
 (`acc:<account>`), the per-account database transaction lock (plus the
-PostgreSQL serving lease in PostgreSQL mode), and the independent checkpoint
+PostgreSQL check that this process still serves the database), and the independent checkpoint
 witness. Account service replicas ([high availability](high-availability.md))
 MUST serialize commits, aborts and `dev` appends through the per-account lock
 they share and the per-account database transaction lock, and MUST use one
@@ -10112,9 +10112,9 @@ Account-issued keys and machine keys cannot replace that signature.
 The account service MUST reuse the Drizzle migrations, `pg-*` schemas and
 adapters, account admission guards and PostgreSQL lease logic from #373 and
 subsequent fixes. It MUST preserve applied migration history and hashes and
-the legacy ownership lock identity. It MUST acquire that lease before adopting
-or migrating an existing PostgreSQL store and retain it while serving durable
-sync. For a SQLite source, the importer MUST extend the read-only #373 importer
+the legacy ownership lock identity. It MUST take over the database before it
+serves durable sync, and every write MUST check in its own transaction, under
+that lock in shared mode, that no other process has taken over since. For a SQLite source, the importer MUST extend the read-only #373 importer
 to handle optional account policy and push tables, including `push_registrations`,
 `push_token_owners` and `push_wake_dedupe`. The importer MUST use a consistent
 snapshot, a dedicated empty PostgreSQL target, a versioned allowlist, a dry run,
