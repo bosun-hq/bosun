@@ -31,12 +31,21 @@ button.msg-chip--artifact:hover { background: var(--fill); }
 .msg-action[data-result="copied"] { color: var(--success-fg); }
 .msg-action[data-result="failed"] { color: var(--danger); }
 
-.task-result { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 12px; }
-.task-result__head { display: flex; align-items: center; gap: 6px; align-self: flex-start; min-width: 0; max-width: 100%; border-radius: 6px; color: var(--description); font-size: 12px; line-height: 16px; white-space: nowrap; }
-button.task-result__head:hover { background: var(--fill-weak); }
-.task-result__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--subtitle); font-weight: 500; }
+.task-result { border: 1px solid var(--hairline); border-radius: 12px; }
+.task-result__row { position: relative; display: flex; align-items: center; gap: 4px; padding-right: 10px; border-radius: 11px; }
+.task-result__row:has(.task-result__open:hover) { background: var(--fill-weak); }
+.task-result__open { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; padding: 10px 4px 10px 12px; border-radius: 11px; text-align: left; }
+.task-result__open > svg, .task-result__open > img { flex-shrink: 0; }
+.task-result__text { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.task-result__text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-result__title { color: var(--title); font-size: 13px; font-weight: 500; line-height: 20px; }
+.task-result__latest { color: var(--description); font-size: 12px; line-height: 16px; }
+.task-result__detail { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--hairline); }
 /* Room for the marks of a list, which stand left of the text. */
 .task-result__body[data-folded] { max-height: 220px; margin-left: -24px; padding-left: 24px; overflow: hidden; }
+.timeline--phone .task-result__title { font-size: 15px; }
+.timeline--phone .task-result__latest { font-size: 13px; line-height: 18px; }
+.timeline--phone .task-result .msg-action { width: 36px; height: 36px; }
 .msg-more { height: 24px; padding: 0 4px; border-radius: 6px; color: var(--description); font-size: 12px; }
 .msg-more:hover { background: var(--fill-weak); }
 

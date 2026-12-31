@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { ArrowUp, Check, Pencil, X } from "lucide-react";
 import type { QueuedMessage } from "@bosun/client-core";
 import { ActionButton } from "./kit.tsx";
+import { MarkdownBody } from "./MarkdownBody.tsx";
 
 /**
  * Exact faithful port of `apps/client/src/ui/QueuedBubbles.tsx`:
@@ -123,7 +124,7 @@ export function QueuedBubbles({
             <div className="bosun-queued-bubble-col">
               <div className="bosun-queued-bubble" data-testid={`queued-bubble:${idx}`}>
                 <div className="bosun-queued-bubble__text" data-testid={`queued-text:${idx}`}>
-                  {item.text}
+                  <MarkdownBody markdown={item.text} typed />
                 </div>
               </div>
               <div className="bosun-queued-bubble__actions">

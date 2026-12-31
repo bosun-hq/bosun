@@ -5287,6 +5287,7 @@ button.status-list__line:hover,
   flex-direction: column;
   align-items: flex-end;
   gap: 5px;
+  min-width: 0;
   max-width: 80%;
 }
 
@@ -5312,7 +5313,6 @@ button.status-list__line:hover,
   font-size: 14px;
   line-height: 22px;
   color: var(--description);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

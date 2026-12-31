@@ -26,7 +26,7 @@ export function QaText({ questions, md }: Pick<Asked, "questions" | "md">) {
           {!md && answer(question.answer || "未回答")}
         </div>
       ))}
-      {md && answer(<MarkdownBody markdown={md} />)}
+      {md && answer(<MarkdownBody markdown={md} typed />)}
     </div>
   );
 }

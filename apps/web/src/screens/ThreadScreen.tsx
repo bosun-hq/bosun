@@ -115,12 +115,6 @@ function userText(items: readonly TimelineItem[], { md, subtaskResult }: UserIte
   return subtaskResult?.failed ? taskEndText(md) : { text: md };
 }
 
-function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<UserItem["subtaskResult"]>): string {
-  const { failed } = result;
-  const task = subtaskOf(items, result);
-  return `子任务${task ? `“${task.title}”` : ""}${failed ? "没有完成" : "的结果"}`;
-}
-
 /** How far a row stands from the next one. */
 function rowSpacing(row: TimelineRow): "message" | "work" | "card" {
   const { kind } = row;
@@ -835,7 +829,6 @@ export function ThreadScreen({
               phone={!desktop}
               md={said.text}
               {...(said.original ? { original: said.original } : {})}
-              title={subtaskResultTitle(items, item.subtaskResult)}
               {...(task ? { task } : {})}
               {...(onOpenThread ? { onOpenThread: openTaskThread } : {})}
             />

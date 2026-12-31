@@ -11,6 +11,7 @@ import { extractMath, markMath, MATH_ELEMENT, restoreMath } from "../markdown/ma
 import { closeOpenMarks } from "../markdown/writing.ts";
 import { MessageImage } from "../markdown/MessageImage.tsx";
 import { MessageLink } from "../markdown/MessageLink.tsx";
+import { fencePastedCode } from "../markdown/pasted.ts";
 import { Icon } from "./Icon.tsx";
 import "../styles/markdown.css";
 
@@ -76,17 +77,19 @@ const components: Components & Record<string, unknown> = {
 const keepUrl = (url: string) => url;
 
 /** Parsing is slow, and the app draws every message again whenever anything changes. */
-export const MarkdownBody = React.memo(function MarkdownBody({ markdown, streaming = false, size }: {
+export const MarkdownBody = React.memo(function MarkdownBody({ markdown, streaming = false, typed = false, size }: {
   markdown: string;
   /** The message is still being written. */
   streaming?: boolean;
+  /** A person typed it. Code that they pasted without a fence is shown as code. */
+  typed?: boolean;
   /** "card" is the smaller text inside a card. */
   size?: "card";
 }) {
   const message = useMemo(() => {
-    const { text, formulas } = extractMath(markdown, streaming);
+    const { text, formulas } = extractMath(typed ? fencePastedCode(markdown) : markdown, streaming);
     return { text: fenceTables(streaming ? closeOpenMarks(text) : text), formulas, streaming };
-  }, [markdown, streaming]);
+  }, [markdown, streaming, typed]);
   const { text, formulas } = message;
   const open = useMemo(() => (streaming ? openFence(text) : null), [streaming, text]);
   const plugins = useMemo(

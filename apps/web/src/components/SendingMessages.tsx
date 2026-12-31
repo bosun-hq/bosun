@@ -121,7 +121,7 @@ export function SendingBubble({ text, files, state = "正在发送…" }: { text
     <div className="msg--user" data-testid="sending-message" style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
       {text && (
         <div className="user-bubble" style={{ fontSize: 14 }}>
-          <MarkdownBody markdown={text} />
+          <MarkdownBody markdown={text} typed />
         </div>
       )}
       {pictures.length > 0 && (
