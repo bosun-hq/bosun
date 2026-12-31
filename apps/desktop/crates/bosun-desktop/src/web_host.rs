@@ -3011,18 +3011,17 @@ mod tests {
             let sent: Value = serde_json::from_str(&sent).unwrap();
             assert_eq!(sent, json!({ "ok": true, "outcome": { "kind": "directSent", "undelivered": ["pty_a"] } }));
             let (mut seen, mut stored) = (Vec::new(), Vec::new());
-            loop {
+            let mut look = 0;
+            // The two kinds of messages come in any order.
+            while look <= answer["look"].as_u64().unwrap() || stored.is_empty() {
                 let message = next(&mut events).await;
                 if let Some(send_id) = message.get("stored") {
                     stored.push(send_id.clone());
                     continue;
                 }
                 assert!(message.get("full").is_none());
-                let look = message["look"].as_u64().unwrap();
+                look = message["look"].as_u64().unwrap();
                 seen.push(message);
-                if look > answer["look"].as_u64().unwrap() {
-                    break;
-                }
             }
             assert_eq!(stored, ["send_a"]);
             let change = seen.iter().find_map(|message| message["threadDetails"].get(thread)).expect("the thread changed");
