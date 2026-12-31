@@ -261,7 +261,7 @@ jobs:
         run: |
           set -euo pipefail
           files="$(bun scripts/ci-scope.ts --tests replica-tests)"
-          xargs bun test ./apps/relay/src/cluster.test.ts ./apps/api/src/postgres.test.ts ./apps/api/src/shared-state.test.ts ./apps/api/src/*-replicas.test.ts <<< "$files"
+          xargs bun test ./apps/relay/src/cluster.test.ts ./apps/api/src/postgres.test.ts ./apps/api/src/serving.test.ts ./apps/api/src/shared-state.test.ts ./apps/api/src/*-replicas.test.ts <<< "$files"
   relay-postgres:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest

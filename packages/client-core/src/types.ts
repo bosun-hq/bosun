@@ -1409,9 +1409,13 @@ export interface BosunDataSource {
   readonly sendsFiles?: boolean;
   /** Stores a file of a draft for its thread. The message that is sent with it then does not wait for the upload. */
   uploadAttachment?(threadId: ThreadId, attachment: PendingAttachment, options?: UploadOptions): Promise<void>;
-  sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void>;
-  steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void>;
-  queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
+  /**
+   * These three end when the machine has taken the message. `onStored` is called before that, when the service keeps it,
+   * from where it cannot get lost any more. A source that does not learn of it never calls it.
+   */
+  sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply, onStored?: () => void): Promise<void>;
+  steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply, onStored?: () => void): Promise<void>;
+  queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], onStored?: () => void): Promise<void>;
   editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void>;
   removeQueued(threadId: ThreadId, queuedId: string): Promise<void>;
   /** Messages that an offline machine has not received yet. */

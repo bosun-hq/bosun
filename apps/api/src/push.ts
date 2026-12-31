@@ -390,9 +390,10 @@ export class RelayPush {
 
   private async claimWake(account: string, writer: string, kind: string, id: string, now: number): Promise<boolean> {
     if (this.store instanceof PgStore) {
-      return (await this.store.db.execute(sql`INSERT INTO push_wake_dedupe VALUES (${account}, ${writer}, ${kind}, ${id}, ${now})
+      return (await this.store.db.transaction(tx => tx.execute(sql`INSERT INTO push_wake_dedupe
+        VALUES (${account}, ${writer}, ${kind}, ${id}, ${now})
         ON CONFLICT(account, writer, kind, id) DO UPDATE SET at = excluded.at
-        WHERE push_wake_dedupe.at <= ${now - WAKE_DEDUPE_MS} RETURNING id`)).length > 0;
+        WHERE push_wake_dedupe.at <= ${now - WAKE_DEDUPE_MS} RETURNING id`))).length > 0;
     }
     return !!this.store.db.query(`INSERT INTO push_wake_dedupe VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(account, writer, kind, id) DO UPDATE SET at = excluded.at
@@ -403,7 +404,7 @@ export class RelayPush {
     const now = this.now();
     if (now < this.time) return;
     this.states.prune(now);
-    if (this.store instanceof PgStore) await this.store.db.execute(sql`DELETE FROM push_wake_dedupe WHERE at <= ${now - WAKE_DEDUPE_MS}`);
+    if (this.store instanceof PgStore) await this.store.db.transaction(tx => tx.execute(sql`DELETE FROM push_wake_dedupe WHERE at <= ${now - WAKE_DEDUPE_MS}`));
     else this.store.db.query("DELETE FROM push_wake_dedupe WHERE at <= ?").run(now - WAKE_DEDUPE_MS);
   }
 

@@ -1236,8 +1236,9 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           for (const frame of frames) {
             const data = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
             if (!data) continue;
-            const message = JSON.parse(data) as BridgeChanges | { direct: DesktopDirectEvent[] };
+            const message = JSON.parse(data) as BridgeChanges | { direct: DesktopDirectEvent[] } | { stored: string };
             if ("direct" in message) this.direct?.receive(message.direct);
+            else if ("stored" in message) this.sends.get(message.stored)?.();
             else this.applyChanges(message);
           }
         }
@@ -2808,12 +2809,16 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     return Boolean(machine && !machine.online && !machine.presenceUnknown);
   }
 
+  /** The messages on their way, by the names under which the app says that the service keeps them. */
+  private readonly sends = new Map<string, () => void>();
+
   private async deliver(
     kind: "sendMessage" | "steer" | "queueMessage",
     threadId: ThreadId,
     text: string,
     files: readonly PendingAttachment[] = [],
     answers?: QuestionReply,
+    onStored?: () => void,
   ): Promise<void> {
     const attachments = await this.filesFor(threadId, files);
     const sentAt = Date.now();
@@ -2822,12 +2827,15 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       this.waiting.push(message);
       this.emit({ type: "thread", threadId });
     };
-    const sent = this.dispatchAction({ kind, threadId, text, attachments, ...(answers ? { answers } : {}) }).catch(async (err: unknown) => {
+    const sendId = crypto.randomUUID();
+    if (onStored) this.sends.set(sendId, onStored);
+    const body = { kind, threadId, text, ...(onStored && { sendId }) };
+    const sent = this.dispatchAction({ ...body, attachments, ...(answers ? { answers } : {}) }).catch(async (err: unknown) => {
       if (!(err instanceof Error) || !err.message.includes("(missing_bytes)")) throw err;
       // The app started again since it stored the files.
       for (const { blob } of files) if (blob) this.uploads.forget(threadId, blob);
-      return this.dispatchAction({ kind, threadId, text, attachments: await this.filesFor(threadId, files) });
-    });
+      return this.dispatchAction({ ...body, attachments: await this.filesFor(threadId, files) });
+    }).finally(() => this.sends.delete(sendId));
     try {
       if (!this.machineIsOffline(threadId)) {
         await sent;
@@ -2861,18 +2869,18 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     }
   }
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply, onStored?: () => void): Promise<void> {
     // A thread that was moved leaves its questions behind.
-    await this.mover.deliver(threadId, target => this.deliver("sendMessage", target, text, attachments, target === threadId ? answers : undefined));
+    await this.mover.deliver(threadId, target => this.deliver("sendMessage", target, text, attachments, target === threadId ? answers : undefined, onStored));
   }
 
-  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply, onStored?: () => void): Promise<void> {
     // The run this was meant for ended with the move.
-    await this.mover.deliver(threadId, (target, moved) => this.deliver(moved ? "sendMessage" : "steer", target, text, attachments, target === threadId ? answers : undefined));
+    await this.mover.deliver(threadId, (target, moved) => this.deliver(moved ? "sendMessage" : "steer", target, text, attachments, target === threadId ? answers : undefined, onStored));
   }
 
-  async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    await this.mover.deliver(threadId, target => this.deliver("queueMessage", target, text, attachments));
+  async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], onStored?: () => void): Promise<void> {
+    await this.mover.deliver(threadId, target => this.deliver("queueMessage", target, text, attachments, undefined, onStored));
   }
 
   moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {

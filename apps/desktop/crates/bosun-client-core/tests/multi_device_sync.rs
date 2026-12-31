@@ -58,6 +58,8 @@ struct RelayState {
     drop_commands: usize,
     /// The relay refuses every command with this code.
     refuse_commands: Option<&'static str>,
+    /// The relay keeps commands and the machine does not answer.
+    machine_is_slow: bool,
     deletions: Vec<Value>,
     /// Replaces fields of the machine's answer.
     reply: Value,
@@ -485,6 +487,8 @@ async fn serve(
                                 hang_up = true;
                             } else if let Some(code) = relay.refuse_commands {
                                 out.push(json!({ "v": 0, "t": "error", "code": code, "id": msg["id"] }).to_string());
+                            } else if relay.machine_is_slow {
+                                out.push(json!({ "v": 0, "t": "queued", "id": msg["id"] }).to_string());
                             } else {
                                 let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
                                 let mut reply = json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" });
@@ -657,6 +661,22 @@ async fn a_command_the_relay_refuses_fails_at_once_with_its_reason() {
         .await
         .expect("the refusal must not wait for the command timeout");
     assert!(result.unwrap_err().to_string().contains("mailbox_full"));
+}
+
+#[tokio::test]
+async fn a_message_is_stored_before_its_machine_answers() {
+    let h = Harness::new().await;
+    let engine = h.connect().await;
+    h.relay.lock().unwrap().machine_is_slow = true;
+    let (stored, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let message = ClientAction::SendMessage { thread_id: h.thread.clone(), text: "hi".into(), attachments: vec![] };
+    let sent = engine.dispatch_message(message, move || stored.send(()).unwrap());
+    tokio::pin!(sent);
+    tokio::select! {
+        result = &mut sent => panic!("no machine answered, but {result:?}"),
+        told = told.recv() => told.expect("the relay keeps it"),
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("nobody said that the relay keeps it"),
+    }
 }
 
 #[tokio::test]

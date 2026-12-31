@@ -77,6 +77,8 @@ type StartOptions = {
   /** Another checkout, to run an older version. It is started without Redis settings. */
   source?: string;
   env?: Record<string, string>;
+  /** False runs an API on its own, without Redis. */
+  redis?: boolean;
   /** Resolve once the process runs, not once it is ready. */
   waitReady?: boolean;
 };
@@ -89,16 +91,7 @@ export async function startReplicas({ apis = 2, relays = 2, databaseRoundTripMs 
   if (pooler) databaseUrl.host = new URL(pooler).host;
   const providers = startProviders();
   const redis = await tcpProxy();
-  const postgresMain = await tcpProxy(databaseUrl.href);
-  const postgresLease = pooler ? await tcpProxy(database.url) : undefined;
-  const postgres = {
-    url: postgresMain.url,
-    cut() { postgresMain.cut(); postgresLease?.cut(); },
-    freeze() { postgresMain.freeze(); postgresLease?.freeze(); },
-    distant(ms: number) { postgresMain.distant(ms); postgresLease?.distant(ms); },
-    heal() { postgresMain.heal(); postgresLease?.heal(); },
-    close() { postgresMain.close(); postgresLease?.close(); },
-  };
+  const postgres = await tcpProxy(databaseUrl.href);
   if (databaseRoundTripMs) postgres.distant(databaseRoundTripMs);
   const prefix = testPrefix();
   const balancers = { api: await startBalancer(), relay: await startBalancer() };
@@ -120,10 +113,7 @@ export async function startReplicas({ apis = 2, relays = 2, databaseRoundTripMs 
       ...common,
       BETTER_AUTH_SECRET_FILE: file("auth-secret", crypto.randomUUID() + crypto.randomUUID()),
       BOSUN_API_DATABASE_URL_FILE: file("database-url", postgres.url),
-      ...(pooler && postgresLease && {
-        BOSUN_API_PG_POOL_MODE: "transaction",
-        BOSUN_API_PG_LEASE_URL_FILE: file("database-lease-url", postgresLease.url),
-      }),
+      ...(pooler && { BOSUN_API_PG_POOL_MODE: "transaction" }),
       BOSUN_API_REGISTRATION: "open",
       BOSUN_WEB_ORIGINS: "http://localhost:5173",
       BOSUN_API_EMAIL_FROM: "bosun@example.test",
@@ -148,7 +138,7 @@ export async function startReplicas({ apis = 2, relays = 2, databaseRoundTripMs 
   process.on("exit", () => { for (const replica of running.values()) replica.process.kill("SIGKILL"); });
   let created = 0;
 
-  async function start(service: Service, { source, env = {}, waitReady = true }: StartOptions = {}): Promise<Replica> {
+  async function start(service: Service, { source, env = {}, redis: withRedis = true, waitReady = true }: StartOptions = {}): Promise<Replica> {
     const name = `${service}-${++created}`;
     const logs: string[] = [];
     // The process has to know its port before it listens: the balancer checks it from the start.
@@ -156,7 +146,7 @@ export async function startReplicas({ apis = 2, relays = 2, databaseRoundTripMs 
     const child = Bun.spawn([
       Bun.which("bun")!, "--no-env-file", ...(service === "api" ? ["--preload", join(import.meta.dir, "providers.preload.ts")] : []),
       join(source ?? root, `apps/${service}/src/main.ts`),
-    ], { cwd: dir, env: { ...environment[service], ...(source === undefined && shared[service]), PORT: String(port), ...env }, stdout: "pipe", stderr: "pipe" });
+    ], { cwd: dir, env: { ...environment[service], ...(source === undefined && withRedis && shared[service]), PORT: String(port), ...env }, stdout: "pipe", stderr: "pipe" });
     const collect = async (stream: ReadableStream<Uint8Array>) => {
       const decoder = new TextDecoder();
       for await (const chunk of stream) logs.push(...decoder.decode(chunk, { stream: true }).split("\n").filter(Boolean));

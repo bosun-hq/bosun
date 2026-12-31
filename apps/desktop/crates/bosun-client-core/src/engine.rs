@@ -1969,7 +1969,16 @@ struct DeferredMeta {
     retry_at: Option<u64>,
 }
 
+type OnStored = Arc<dyn Fn() + Send + Sync>;
+
+tokio::task_local! {
+    /// Called when the service keeps the command that this task sends.
+    static ON_STORED: OnStored;
+}
+
 struct PendingCommand {
+    /// Runs while the engine's data is locked, so it only passes the news on.
+    on_stored: Option<OnStored>,
     waiter: oneshot::Sender<Result<Value, CommandFailure>>,
     /// The signed envelope of a command in the outbox, once handed to the relay. It is sent again under the
     /// same id after a reconnect, and the relay drops the copy it already has.
@@ -3946,6 +3955,28 @@ impl ClientEngine {
     ) -> Pin<Box<dyn Future<Output = Result<ActionOutcome, EngineError>> + Send + '_>> {
         // Its state is large: on the heap it does not fill the stack of whoever waits for it.
         Box::pin(self.carry_out(action))
+    }
+
+    /// The same for a message to a machine. `on_stored` is called when the service keeps it, which is before the
+    /// machine has answered. It must not call the engine.
+    pub async fn dispatch_message(
+        &self,
+        action: ClientAction,
+        on_stored: impl Fn() + Send + Sync + 'static,
+    ) -> Result<ActionOutcome, EngineError> {
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tell: OnStored = {
+            let told = Arc::clone(&told);
+            Arc::new(move || {
+                if !told.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    on_stored();
+                }
+            })
+        };
+        let outcome = ON_STORED.scope(Arc::clone(&tell), self.dispatch(action)).await?;
+        // A machine on this computer can answer without the service.
+        tell();
+        Ok(outcome)
     }
 
     async fn carry_out(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
@@ -9455,6 +9486,7 @@ impl ClientEngine {
             guard.pending_cmd_acks.insert(
                 cmd_id.clone(),
                 PendingCommand {
+                    on_stored: ON_STORED.try_with(Arc::clone).ok(),
                     waiter: tx,
                     resend: None,
                     created: std::time::Instant::now(),
@@ -10140,6 +10172,11 @@ impl ClientEngine {
                         self.answer_sign_in(d, rv, device, role, expires_at);
                     }
                     RelayWireMessage::CmdAck { id, accepted, .. } => {
+                        if accepted
+                            && let Some(on_stored) = d.pending_cmd_acks.get_mut(&id).and_then(|pending| pending.on_stored.take())
+                        {
+                            on_stored();
+                        }
                         if accepted
                             && let Ok(store_guard) = self.inner.store.lock()
                             && let Some(store) = store_guard.as_ref()

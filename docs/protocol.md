@@ -7246,11 +7246,11 @@ defaults. Clients handle refusal responses even when a relay uses different
 limits.
 The live relay's connection and send-buffer limits are defined in §11.13.
 
-- The relay allows 128 WebSocket connections total, including sockets awaiting
+- The account service allows 10,000 WebSocket connections total, including sockets awaiting
   `hello`, and 64 authenticated connections for the shared token (§11.6).
   Socket limits count connections even when they claim the same device.
-- The token has one shared bucket of 1,000 messages per second with a burst of
-  2,000. Authenticated messages and admitted `hello` messages spend from it.
+- All connections share a bucket of 30,000 messages per second with a burst of
+  60,000. Authenticated messages and admitted `hello` messages spend from it.
   WebSocket control frames do not consume the bucket. Reconnecting does not
   refill it.
 - A socket can have up to 32 messages or 4 MiB of message payload pending.
@@ -9766,7 +9766,7 @@ disable. Generation can also be derived from the authoritative list in that
 transaction. In the single-process account deployment, serialization holds
 because one authoritative process owns the per-account actor lock
 (`acc:<account>`), the per-account database transaction lock (plus the
-PostgreSQL serving lease in PostgreSQL mode), and the independent checkpoint
+PostgreSQL check that this process still serves the database), and the independent checkpoint
 witness. Account service replicas ([high availability](high-availability.md))
 MUST serialize commits, aborts and `dev` appends through the per-account lock
 they share and the per-account database transaction lock, and MUST use one
@@ -10348,9 +10348,9 @@ Account-issued keys and machine keys cannot replace that signature.
 The account service MUST reuse the Drizzle migrations, `pg-*` schemas and
 adapters, account admission guards and PostgreSQL lease logic from #373 and
 subsequent fixes. It MUST preserve applied migration history and hashes and
-the legacy ownership lock identity. It MUST acquire that lease before adopting
-or migrating an existing PostgreSQL store and retain it while serving durable
-sync. For a SQLite source, the importer MUST extend the read-only #373 importer
+the legacy ownership lock identity. It MUST take over the database before it
+serves durable sync, and every write MUST check in its own transaction, under
+that lock in shared mode, that no other process has taken over since. For a SQLite source, the importer MUST extend the read-only #373 importer
 to handle optional account policy and push tables, including `push_registrations`,
 `push_token_owners` and `push_wake_dedupe`. The importer MUST use a consistent
 snapshot, a dedicated empty PostgreSQL target, a versioned allowlist, a dry run,
@@ -10433,7 +10433,7 @@ and [WebSocket splice](https://github.com/stablyai/orca/blob/7030f25385059a1e03d
 #### Admission and fairness
 
 The relay MUST apply the following configurable limits. These replace the
-128-socket total and 4 MiB per-socket send budget on the live relay only.
+10,000-socket total and 4 MiB per-socket send budget on the live relay only.
 
 | Runtime setting | Default |
 | --- | --- |

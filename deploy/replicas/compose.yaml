@@ -30,7 +30,6 @@ services:
       BETTER_AUTH_SECRET_FILE: /run/secrets/auth-secret
       BOSUN_API_DATABASE_URL_FILE: /run/secrets/database-url
       BOSUN_API_PG_POOL_MODE: transaction
-      BOSUN_API_PG_LEASE_URL_FILE: /run/secrets/database-lease-url
       BOSUN_API_REDIS_URL_FILE: /run/secrets/redis-url
       BOSUN_API_SHUTDOWN_DELAY_SECONDS: "5"
       BOSUN_API_RELAY_TRANSPORT: "1"

@@ -584,7 +584,7 @@ describe("drafts of a project", () => {
     expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("第一条消息没有发送成功");
     expect(input()).toHaveValue("先看内存");
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() => expect(send).toHaveBeenCalledWith(chat.dataset.threadId, "先看内存", []));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(chat.dataset.threadId, "先看内存", [], undefined, expect.any(Function)));
     expect(create).toHaveBeenCalledTimes(1);
   });
 

@@ -4,11 +4,16 @@ import { keepSentPictures } from "../state/pictures.ts";
 import { FileCard } from "./FileCard.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import { SendingPicture, SEVERAL, SEVERAL_ON_PHONE } from "./Pictures.tsx";
+import { ThinkingLine } from "./ToolCalls.tsx";
 
 /** How long a delivered message may take to come back from its machine before it is no longer shown as sending. */
 const ECHO_MS = 10_000;
 /** A machine that has the message and still says nothing after this time is not called busy with it. */
 const PREPARING_MS = 30_000;
+/** A message that leaves faster than this never says that it is being sent. */
+const SLOW_MS = 1000;
+/** A start that is over sooner is not told step by step. */
+const LONG_START_MS = 3000;
 
 interface SendingMessage {
   id: number;
@@ -16,6 +21,9 @@ interface SendingMessage {
   files: readonly PendingAttachment[];
   /** What the thread held when the message was sent. */
   before: ReadonlySet<string>;
+  /** The service keeps it, so it is sent, whatever the machine does. */
+  stored?: boolean;
+  /** The machine has it. */
   delivered: boolean;
   /** The message of the thread that this one became. */
   shownAs?: string;
@@ -80,12 +88,12 @@ export function useSendingMessages(threadId: ThreadId, snapshot: ThreadSnapshot 
     }));
   }, [found]);
 
-  const track = async (text: string, files: readonly PendingAttachment[], send: () => Promise<void>): Promise<void> => {
+  const track = async (text: string, files: readonly PendingAttachment[], send: (onStored: () => void) => Promise<void>): Promise<void> => {
     const id = next.current++;
     keepSentPictures(files);
     setMessages(list => [...list, { id, text, files, before: new Set(there.keys()), delivered: false }]);
     try {
-      await send();
+      await send(() => setMessages(list => list.map(message => (message.id === id ? { ...message, stored: true } : message))));
     } catch (err) {
       drop(id);
       throw err;
@@ -115,16 +123,37 @@ export function usePreparing(snapshot: ThreadSnapshot | undefined): boolean {
   return waits;
 }
 
-export function SendingBubble({ text, files, phone = false, delivered = false }: { text: string; files: readonly PendingAttachment[]; phone?: boolean; delivered?: boolean }) {
+/** What to say about a message that the thread does not have yet. Undefined while it is on its way. */
+export const sendingState = ({ stored, delivered }: Pick<SendingMessage, "stored" | "delivered">): string | undefined =>
+  stored ? "已发送" : delivered ? "已送达" : undefined;
+
+/** What stands under a message from the moment it is sent until the agent shows something. `step` is what it waits for, if the agent does not think yet. */
+export function StartingLine({ step, words }: { step?: string | undefined; words: string }) {
+  const [long, setLong] = useState(false);
+  const waits = step !== undefined;
+  useEffect(() => {
+    if (!waits) return;
+    const timer = setTimeout(() => setLong(true), LONG_START_MS);
+    return () => clearTimeout(timer);
+  }, [waits]);
+  return <ThinkingLine label={long && step ? step : words} />;
+}
+
+export function SendingBubble({ text, files, phone = false, state }: { text: string; files: readonly PendingAttachment[]; phone?: boolean; state?: string | undefined }) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSlow(true), SLOW_MS);
+    return () => clearTimeout(timer);
+  }, []);
   const pictures = files.filter(file => file.kind === "image" && file.previewUrl);
   const others = files.filter(file => !pictures.includes(file));
   const frame = pictures.length > 1 ? (phone ? SEVERAL_ON_PHONE : SEVERAL) : undefined;
   return (
     <div className="msg msg--user" data-testid="sending-message">
-      {pictures.length > 0 && <div className="pics">{pictures.map(file => <SendingPicture key={file.id} file={file} frame={frame} sending={!delivered} />)}</div>}
+      {pictures.length > 0 && <div className="pics">{pictures.map(file => <SendingPicture key={file.id} file={file} frame={frame} sending={!state} />)}</div>}
       {others.length > 0 && <div className="msg-chips">{others.map(file => <FileCard key={file.id} name={file.name} bytes={file.bytes} />)}</div>}
       {text && <div className="user-bubble"><MarkdownBody markdown={text} typed /></div>}
-      <div className="msg-footer"><span role="status" className="msg-time">{delivered ? "已送达" : "正在发送…"}</span></div>
+      <div className="msg-footer"><span role="status" className="msg-time">{state ?? (slow && "正在发送…")}</span></div>
     </div>
   );
 }

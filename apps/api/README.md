@@ -17,8 +17,7 @@ Provision PostgreSQL and the runtime secrets below before starting the service.
 > **Configuration compatibility:** `bosun-api` prefers `BOSUN_API_*` environment
 > variables and retains backwards compatibility with existing non-gateway
 > `BOSUN_ACCOUNT_*` variables (for example `BOSUN_ACCOUNT_ORIGIN`,
-> `BOSUN_ACCOUNT_DATABASE_URL_FILE`, `BOSUN_ACCOUNT_PG_LEASE_URL_FILE`,
-> `BOSUN_ACCOUNT_SQLITE_PATH`,
+> `BOSUN_ACCOUNT_DATABASE_URL_FILE`, `BOSUN_ACCOUNT_SQLITE_PATH`,
 > `BOSUN_ACCOUNT_REGISTRATION`, `BOSUN_ACCOUNT_EMAIL_FROM`,
 > `BOSUN_ACCOUNT_GITHUB_*`, `BOSUN_ACCOUNT_GOOGLE_*`,
 > `BOSUN_ACCOUNT_RELAY_TRANSPORT`, `BOSUN_ACCOUNT_SIGNING_*`,
@@ -35,20 +34,19 @@ ownership of its database objects so startup can apply versioned Drizzle
 migrations and create indexes in the target's `public` schema. Set
 `BOSUN_API_DATABASE_URL_FILE` to a mounted secret file containing the URL. Configure the connection to verify the server's
 certificate when using TLS and use the hostname covered by that certificate.
-Without Redis, run exactly one replica. The process holds an exclusive PostgreSQL
-advisory lock for its lifetime, and a second one waits until it ends.
+The service uses short queries and transactions only, so the URL can lead through
+PgBouncer. Set `BOSUN_API_PG_POOL_MODE=transaction` if that is in transaction mode.
+
+Without Redis, run exactly one replica. A deployment may start the new version
+beside the old one (blue-green): the new one takes over with the first request
+it gets, and the old one then refuses every write and closes its connections.
+Read [One API without Redis](../../docs/high-availability.md#one-api-without-redis).
 
 To run several replicas, set `BOSUN_API_REDIS_URL_FILE` to a mounted file with
-the URL of the Redis they share. They then hold the lock together and share
-socket routing, subscriptions, pairing and limits. Behind PgBouncer in
-transaction mode, set `BOSUN_API_PG_POOL_MODE=transaction` and mount
-`BOSUN_API_PG_LEASE_URL_FILE` pointing directly to the same PostgreSQL primary
-so the serving lease uses an idle direct session lock instead of a long-lived
-read-only transaction on the pooler (which would otherwise block PgBouncer
-`PAUSE` and maintenance pre-checks). Read
+the URL of the Redis they share. They then share socket routing, subscriptions,
+pairing and limits. Read
 [Running several replicas](../../docs/high-availability.md) for the settings,
-verification checks, fallback limitations, updates, failures and the first
-change from a single instance.
+updates, failures and the first change from a single instance.
 
 Production account sign-in also requires `BOSUN_API_ORIGIN` and
 `BETTER_AUTH_SECRET_FILE`. The sign-in and attachment options below list the
@@ -169,13 +167,13 @@ account's capability available.
 
 | Default | Result when exceeded |
 | --- | --- |
-| 128 WebSocket connections total, including sockets waiting for hello | HTTP 503 before upgrading |
+| 10,000 WebSocket connections total, including sockets waiting for hello (`BOSUN_API_MAX_CONNECTIONS`) | HTTP 503 before upgrading |
 | 64 authenticated connections for the shared token | `1013 token connection limit` |
-| 32 pair sockets globally and 10 per peer IP with the default 128-socket relay limit | `1013 pair connection limit` |
+| 2,500 pair sockets globally (a quarter of all connections) and 10 per peer IP | `1013 pair connection limit` |
 | 5 seconds for an admitted pair socket to open or join a rendezvous | `1008 pair admission timeout` |
 | 32 incoming messages/second per pair socket, burst 32 | `1013 message rate limit` |
 | 250 admitted messages/second per account (or for the shared-token development namespace), burst 500 | `1013 message rate limit` |
-| 1,000 admitted messages/second across those namespaces, burst 2,000 | `1013 message rate limit` |
+| 30,000 admitted messages/second across those namespaces, burst 60,000 (`BOSUN_API_MESSAGES_PER_SECOND`) | `1013 message rate limit` |
 | 256 pending handlers or 4 MiB of pending message payload per socket | `1013 pending message limit` |
 | 4096 thread and account subscriptions combined per socket, named as `maxSubscriptions` in `welcome` | Scoped `subscription_limit` error with existing subscriptions still active |
 | 1 MiB inbound WebSocket message, or 2 MiB for device-authenticated `meta_publish` | WebSocket message rejected |
@@ -355,7 +353,7 @@ The account service offers recovery-code rotation after verifying an independent
 checkpoint witness. Mount a private persistent directory owned by the account
 service. Keep it outside the PostgreSQL backup and restore boundary. The service
 needs write access to that directory for the witness's rollback journal. Use
-one serving writer under the existing PostgreSQL advisory lease, or replicas on
+one API, or replicas on
 one host that all mount this directory from its local disk. With replicas on
 several hosts, leave the witness unset. Rotation is then not offered.
 

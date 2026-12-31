@@ -26,7 +26,7 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
       return (await db.select().from(relayInvites).where(eq(relayInvites.email, email.toLowerCase())).limit(1)).length !== 0;
     },
     async addInvite(email: string) {
-      await db.insert(relayInvites).values({ email: email.toLowerCase() }).onConflictDoNothing();
+      await db.transaction(tx => tx.insert(relayInvites).values({ email: email.toLowerCase() }).onConflictDoNothing());
     },
     async webAccount(userId: string) {
       return (await db.select().from(relayAccountsTable).where(eq(relayAccountsTable.userId, userId)).limit(1))[0] ?? null;
@@ -134,14 +134,12 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
       });
     },
     async deleteVault(accountId: string, slot?: string) {
-      if (slot) {
-        await db.delete(accountKeyVaults).where(and(eq(accountKeyVaults.account, accountId), eq(accountKeyVaults.slot, slot)));
-      } else {
-        await db.delete(accountKeyVaults).where(eq(accountKeyVaults.account, accountId));
-      }
+      await db.transaction(tx => tx.delete(accountKeyVaults)
+        .where(and(eq(accountKeyVaults.account, accountId), slot ? eq(accountKeyVaults.slot, slot) : undefined)));
     },
     async pruneVaults(accountId: string, minGeneration: number) {
-      await db.delete(accountKeyVaults).where(and(eq(accountKeyVaults.account, accountId), lt(accountKeyVaults.generation, minGeneration)));
+      await db.transaction(tx => tx.delete(accountKeyVaults)
+        .where(and(eq(accountKeyVaults.account, accountId), lt(accountKeyVaults.generation, minGeneration))));
     },
   };
 }

@@ -119,9 +119,9 @@ test.skipIf(!testPostgresUrl)("a native PG restore reconciles trusted deletion e
       const recoveryCheckpointPath = join(dir, "separate-recovery-witness");
       initializeRecoveryCheckpointLedger(recoveryCheckpointPath);
       const start = (evidence: typeof trusted, port = 0) =>
-        startPostgresAccount({ ...options, port, recoveryCheckpointPath }, target!.url, () => {}, evidence);
+        startPostgresAccount({ ...options, port, recoveryCheckpointPath }, target!.url, evidence);
       try {
-        await expect(startPostgresAccount({ ...options, port: occupied.port! }, target.url, () => {}, trusted))
+        await expect(startPostgresAccount({ ...options, port: occupied.port! }, target.url, trusted))
           .rejects.toThrow("requires the independent recovery witness");
         const divergentWitness = join(dir, "later-recovery-witness");
         initializeRecoveryCheckpointLedger(divergentWitness);
@@ -131,7 +131,7 @@ test.skipIf(!testPostgresUrl)("a native PG restore reconciles trusted deletion e
             .run(account, 3, 1, new Uint8Array(32));
         }
         await expect(startPostgresAccount({ ...options, port: occupied.port!, recoveryCheckpointPath: divergentWitness },
-          target.url, () => {}, trusted)).rejects.toThrow("Recovery witness disagrees");
+          target.url, trusted)).rejects.toThrow("Recovery witness disagrees");
         // Invalid evidence wins over EADDRINUSE because startup has not attempted to bind.
         await expect(start({ ...trusted, sha256: "0".repeat(64) }, occupied.port)).rejects.toThrow("trusted SHA-256");
         await expect(start({ ...trusted, path: join(dir, "missing") }, occupied.port)).rejects.toThrow();

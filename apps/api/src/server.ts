@@ -33,6 +33,7 @@ import { MAX_RECOVERY_SUPPORT, readRecoveryAbortBody, readRecoveryBody, RECOVERY
 import { RotationPersistence } from "./recovery-checkpoints.ts";
 import { Store } from "./store.ts";
 import { stagingDeletionFixtureEmail, stagingEmailHeader, stagingOtpHeader, stagingTestersHeader } from "./staging-otp.ts";
+import { isNotServing } from "./serving.ts";
 import { ThreadPurge } from "./thread-purge.ts";
 import { deletionReply, readDeletionMarker, type DeletionRow } from "./thread-deletion-journal.ts";
 import { Websites, WEBSITES_PATH, WEBSITES_FINALIZE_PATH, WEBSITES_DELETE_PATH, type WebsiteOptions } from "./websites.ts";
@@ -187,6 +188,11 @@ function blobMember(ws: WS) {
 }
 
 const PAGE = 200;
+const DATABASE_ANSWER_MS = 5_000;
+class NoAnswer extends Error {}
+/** What a health check or a browser asks for on its own is not work, so it must not make a waiting API take over. */
+const isWork = (req: Request, path: string) => req.method !== "OPTIONS" && path !== "/v0/capabilities" && path !== VAPID_PUBLIC_KEY_PATH &&
+  (path === "/ws" || path === "/admin" || /^\/(api|v0|v1|m|admin)\//.test(path));
 const SEVEN_DAYS = 7 * 24 * 3600 * 1000;
 const MAILBOX_CHUNK = 8;
 const MIB = 1024 * 1024;
@@ -205,12 +211,28 @@ export function startRelay(opts: RelayOptions) {
   }
 }
 
+/** Decides which of several APIs on one database works. Without it, this is the only one. */
+export interface RelayServing {
+  /** Runs until the database can be used. Nothing else is asked before it ends. */
+  prepare(stopped: () => boolean): Promise<void>;
+  claim(options?: { vacant?: boolean }): Promise<boolean>;
+  check(): Promise<"serving" | "restarted" | "lost">;
+  release(): Promise<void>;
+  /** Replaces connections that do not answer any more. */
+  renew(): Promise<void>;
+  /** True once the API that took over has stopped in an orderly way. */
+  vacant(): Promise<boolean>;
+  onChange?(serving: boolean): void;
+  checkIntervalMs?: number;
+  /** How long an API that was replaced leaves the work to the other one, even if requests still reach it. */
+  yieldMs?: number;
+}
+
 export function serveRelay(
   opts: RelayOptions, store: Store | PgStore,
-  withStartupFence?: (initialize: () => Promise<void>, stopped: () => boolean) => Promise<void>,
+  ownership?: RelayServing,
   // The fixture can enable disposable accounts that are allocated after startup.
   pendingDeletionFixture?: "loopback-fixture",
-  recoveryServingLease = false,
   shared?: RelayCluster,
 ) {
   const cluster = shared?.cluster;
@@ -255,7 +277,7 @@ export function serveRelay(
   if (deletionFixture && (opts.hostname !== "127.0.0.1" || opts.accountAuth || opts.origin)) {
     throw new Error("Thread deletion fixtures require a loopback server without production authentication");
   }
-  if (opts.recoveryCheckpointPath !== undefined && (store instanceof PgStore ? !recoveryServingLease : opts.hostname !== "127.0.0.1")) {
+  if (opts.recoveryCheckpointPath !== undefined && (store instanceof PgStore ? !ownership : opts.hostname !== "127.0.0.1")) {
     throw new Error("Recovery rotation requires a single account writer or an isolated loopback fixture");
   }
   const deletionAccounts = new Set(opts.threadDeletionAccounts);
@@ -282,6 +304,7 @@ export function serveRelay(
   const actors: ActorHost = opts.actors ?? (cluster ? {
     run: (key, fn) => key.startsWith("acc:") ? cluster.actors.run(key.slice(4), fn) : localActors.run(key, fn),
   } : localActors);
+  const yieldMs = ownership?.yieldMs ?? 15_000;
   const now = opts.now ?? Date.now;
   const rotation = new RotationPersistence(store, opts.recoveryCheckpointPath, cluster !== undefined);
   const recoveryLimits = new RecoveryRateLimits(now, cluster);
@@ -308,10 +331,10 @@ export function serveRelay(
   if (Object.values(metaLimits).some(limit => !Number.isSafeInteger(limit) || limit < 1)) {
     throw new Error("invalid metadata retention limits");
   }
-  const maxConnections = opts.maxConnections ?? 128;
+  const maxConnections = opts.maxConnections ?? 10_000;
   const maxTokenConnections = opts.maxTokenConnections ?? 64;
   const messageBudget = new MessageBudget(
-    { perSecond: opts.messagesPerSecond ?? 1000, burst: opts.messageBurst ?? 2000 },
+    { perSecond: opts.messagesPerSecond ?? 30_000, burst: opts.messageBurst ?? 60_000 },
     { perSecond: opts.accountMessagesPerSecond ?? 250, burst: opts.accountMessageBurst ?? 500 },
   );
   // A machine that reconnects sends its whole outbox at once. Below its size the machine would never get past this.
@@ -348,6 +371,15 @@ export function serveRelay(
   const directAnswers = new Map<string, (ok: boolean) => void>();
   let accepting = true;
   let draining = false;
+  /** False while another API works on this database, and until this one has caught up with it. */
+  let serving = false;
+  let activation: Promise<boolean> | undefined;
+  let yieldUntil = 0;
+  let databaseAnswers = true;
+  /** True after this API failed to start working. It is not ready until it could, or until another API works. */
+  let broken = false;
+  let failures = 0;
+  let retryAt = 0;
   let closingStore = false;
   let authenticated = 0;
   let devConnections = 0;
@@ -408,9 +440,10 @@ export function serveRelay(
   }
 
   const isOpen = (ws: WS) => ws.readyState === 1 && !ws.data.closing;
-  const canRead = (ws: WS) => accepting && isOpen(ws);
+  const canRead = (ws: WS) => accepting && serving && isOpen(ws);
   const blobs = opts.blobs && new BlobService(store.db, {
-    ...opts.blobs, now, managed: threadDeletion, replicated: cluster !== undefined,
+    ...opts.blobs, now, managed: threadDeletion, // Also without Redis two processes overlap during a deployment, and the new one must not reset an upload of the old one.
+    replicated: cluster !== undefined || ownership !== undefined,
     async active({ account, device }) {
       return accepting && (await relayAccount(store, account))?.disabled === 0 && (await listOf(account)).isActive(device);
     },
@@ -1950,11 +1983,12 @@ export function serveRelay(
       try { updated.append(entry); } catch (error) { return recoveryError(errorCode(error), 400); }
       let outcome;
       try { outcome = await rotation.commit(entry, hash, envelope, at); }
-      catch {
+      catch (error) {
+        if (isNotServing(error)) throw error;
         // The independent witness can be ahead after an ambiguous database commit.
-        // Prevent further operations until a guarded startup verifies both copies.
+        // Prevent further operations until both copies are verified again.
         // With several replicas the witness itself refuses any other rotation of this account.
-        if (!cluster) void stop().catch(() => {});
+        if (!cluster) pauseForRecovery();
         return recoveryError("unavailable", 503);
       }
       if (outcome !== "stored") return recoveryError(outcome, outcome === "disabled" ? 403 : 409);
@@ -1993,11 +2027,12 @@ export function serveRelay(
       }
       let outcome;
       try { outcome = await rotation.abort(entry, hash, envelope, now()); }
-      catch {
+      catch (error) {
+        if (isNotServing(error)) throw error;
         // The independent witness can be ahead after an ambiguous database write.
-        // Prevent further operations until a guarded startup verifies both copies.
+        // Prevent further operations until both copies are verified again.
         // With several replicas the witness itself refuses any other rotation of this account.
-        if (!cluster) void stop().catch(() => {});
+        if (!cluster) pauseForRecovery();
         return recoveryError("unavailable", 503);
       }
       return Response.json(outcome, { headers: { "Cache-Control": "no-store" } });
@@ -2075,16 +2110,23 @@ export function serveRelay(
   let initialized = false;
 
   async function initialize() {
-    accounts = createAccounts();
-    await accounts?.ready;
+    if (accounts) await accounts.prepareAgain();
+    else {
+      accounts = createAccounts();
+      await accounts?.ready;
+    }
     await rotation.verify();
     await purge.reconcile();
-    await blobs?.collect();
+    // A request can be waiting for this. The object store is slower than the database, and nothing depends on it.
+    if (ownership) void trackWrite(blobs?.collect() ?? Promise.resolve()).catch(() => { stats.handler_errors_total++; });
+    else await blobs?.collect();
+    if (push) return;
     if (opts.push && pushAnyEnabled) {
-      push = new RelayPush(store, opts.push, now, withPushAccount, work => {
+      const next = new RelayPush(store, opts.push, now, withPushAccount, work => {
         void trackWrite(work).catch(() => { stats.handler_errors_total++; });
       }, opts.allowLoopbackWebPush ?? false, cluster);
-      await push.ready;
+      await next.ready;
+      push = next;
     }
   }
 
@@ -2510,19 +2552,131 @@ export function serveRelay(
   const retryLater = () => new Response("unavailable", { status: 503, headers: { "Retry-After": "2", "Cache-Control": "no-store" } });
   const failure = (error: unknown) => {
     stats.handler_errors_total++;
+    if (isNotServing(error)) {
+      suspend();
+      return retryLater();
+    }
     return error instanceof CoordinationError ? retryLater() : new Response("relay operation failed", { status: 500 });
   };
   const coordinated = () => !cluster || cluster.held();
   function health(path: string) {
     // Liveness only says that the process answers. A restart does not help while a dependency is down.
     if (path === "/health/live") return new Response("ok", { headers: { "Cache-Control": "no-store" } });
-    if (!initialized || !accepting || draining || !coordinated()) return unavailable();
+    // An API that has not taken over yet is ready: requests make it take over. See `activate`.
+    if (!initialized || !accepting || draining || !coordinated() || !databaseAnswers || broken || performance.now() < yieldUntil) return unavailable();
     return new Response("ok", opts.accountAuth?.stagingFixedOtp ? {
       headers: { [stagingOtpHeader]: "1", "Cache-Control": "no-store",
         ...(opts.accountAuth.testerOtp && { [stagingTestersHeader]: "2" }),
         ...(opts.accountAuth.sendEmail && { [stagingEmailHeader]: "resend" }) },
     } : undefined);
   }
+  function handle(req: Request, srv: Bun.Server<Conn>, url: URL): Response | Promise<Response> | undefined {
+    const clientIp = () => {
+      const forwarded = opts.pairIpHeader ? req.headers.get(opts.pairIpHeader) : null;
+      return forwarded && isIP(forwarded) ? forwarded : srv.requestIP(req)?.address ?? "";
+    };
+    if (url.pathname === "/ws") {
+      if (!accepting || !coordinated()) return unavailable();
+      if (corsEnabled) {
+        const reqOrigin = req.headers.get("Origin");
+        if (reqOrigin !== null && !allowedWsOrigins.has(reqOrigin) && reqOrigin !== url.origin) {
+          return Response.json({ error: "forbidden" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+        }
+      }
+      if (connections.size >= maxConnections) {
+        stats.connection_limit_total++;
+        return unavailable();
+      }
+      const data: Conn = {
+        ip: clientIp(),
+        relay: opts.origin ?? url.origin.replace(/^http/, "ws"),
+        subs: new Map(), threadWork: new Map(), accounts: new Map(), closing: false,
+        pendingMessages: 0, pendingBytes: 0, helloBy: performance.now() + helloTimeoutMs, nextPing: 0,
+      };
+      if (srv.upgrade(req, { data })) return;
+      return new Response("upgrade failed", { status: 400 });
+    }
+    const isAdminRoute = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
+    const reqOrigin = req.headers.get("Origin");
+    if (corsEnabled && !isAdminRoute && req.method === "OPTIONS" && reqOrigin !== null) {
+      return corsPreflightResponse(reqOrigin, allowedCorsOrigins);
+    }
+    const routeHttp = (): Response | Promise<Response> => {
+      if (url.pathname === "/v1/push" || url.pathname === "/v1/push/") {
+        return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+      }
+      if (url.pathname === VAPID_PUBLIC_KEY_PATH) {
+        if (!accepting) return unavailable();
+        if (!webPushPublicKey) {
+          return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+        }
+        if (req.method !== "GET") {
+          return Response.json(
+            { error: "method_not_allowed" },
+            { status: 405, headers: { Allow: "GET", "Cache-Control": "no-store" } },
+          );
+        }
+        return Response.json({ publicKey: webPushPublicKey }, { headers: { "Cache-Control": "no-store" } });
+      }
+      if (url.pathname.startsWith(BLOB_UPLOAD_PATH) || url.pathname === BETTER_UPLOAD_PATH ||
+          url.pathname === BETTER_UPLOAD_COMMIT_PATH || url.pathname === BETTER_UPLOAD_DOWNLOAD_PATH) {
+        if (!accepting) return unavailable();
+        if (!blobs) {
+          return Response.json({ code: "storage_unavailable" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+        }
+        if (url.pathname.startsWith(BLOB_UPLOAD_PATH)) return trackWrite(blobs.upload(req));
+        if (url.pathname === BETTER_UPLOAD_PATH) {
+          return trackWrite(blobs.handleBetterUpload(req, authenticateUploadDevice(clientIp())));
+        }
+        if (url.pathname === BETTER_UPLOAD_COMMIT_PATH) {
+          return trackWrite(blobs.handleBetterUploadCommit(req, authenticateUploadDevice(clientIp())));
+        }
+        return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
+      }
+      if (url.pathname === WEBSITES_PATH || url.pathname === WEBSITES_FINALIZE_PATH || url.pathname === WEBSITES_DELETE_PATH) {
+        if (!accepting) return unavailable();
+        if (!websites) return Response.json({ code: "not_configured" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+        return trackWrite(websites.handleRequest(req, url.pathname, authenticateUploadDevice(clientIp())));
+      }
+      if (url.pathname === "/health") return health(url.pathname);
+      // What this deployment can do, for whoever set it up. It says nothing about how it is configured.
+      if (url.pathname === "/v0/capabilities" && req.method === "GET") {
+        return Response.json({ attachments: blobs !== undefined, ...(websites && { websites: true }) }, { headers: { "Cache-Control": "no-store" } });
+      }
+      if (url.pathname === "/metrics") {
+        if (opts.metrics === false) return new Response(null, { status: 404 });
+        const metrics = { websocket_connections: connections.size, authenticated_connections: authenticated, ...stats };
+        const body = Object.entries(metrics).map(([name, value]) => `bosun_relay_${name} ${value}\n`).join("");
+        return new Response(body, { headers: { "Content-Type": "text/plain; version=0.0.4", "Cache-Control": "no-store" } });
+      }
+      if ((url.pathname === "/v0/join-announcements" ||
+          url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/")) && !accounts) {
+        return new Response(null, { status: 404 });
+      }
+      if (accounts && url.pathname === RECOVERY_ROTATE_ABORT_PATH) {
+        if (closingStore) return unavailable();
+        return trackWrite(accounts.fetch(req, url.pathname, clientIp())).catch(failure);
+      }
+      if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" || url.pathname === "/v0/accounts/reset" ||
+          url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
+          url.pathname.startsWith("/v0/auth/") ||
+          url.pathname === "/m/pair" ||
+          url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/") ||
+          url.pathname === "/admin" || url.pathname.startsWith("/admin/") ||
+          url.pathname === "/v0/join-announcements" || url.pathname.startsWith("/v0/machine-sign-in/") ||
+          url.pathname === RECOVERY_ROTATE_PATH)) {
+        if (!accepting) return unavailable();
+        return accounts.fetch(req, url.pathname, clientIp()).catch(failure);
+      }
+      return new Response("bosun-api\n");
+    };
+    const result = routeHttp();
+    if (!corsEnabled || isAdminRoute) return result;
+    return result instanceof Promise
+      ? result.then(response => applyCorsHeaders(response, reqOrigin, allowedCorsOrigins))
+      : applyCorsHeaders(result, reqOrigin, allowedCorsOrigins);
+  }
+
   const server = Bun.serve<Conn, never>({
     port: opts.port ?? 0,
     ...(opts.hostname !== undefined && { hostname: opts.hostname }),
@@ -2532,110 +2686,8 @@ export function serveRelay(
       const url = new URL(req.url);
       if (url.pathname === "/health/live" || url.pathname === "/health/ready") return health(url.pathname);
       if (!initialized) return unavailable();
-      const clientIp = () => {
-        const forwarded = opts.pairIpHeader ? req.headers.get(opts.pairIpHeader) : null;
-        return forwarded && isIP(forwarded) ? forwarded : srv.requestIP(req)?.address ?? "";
-      };
-      if (url.pathname === "/ws") {
-        if (!accepting || !coordinated()) return unavailable();
-        if (corsEnabled) {
-          const reqOrigin = req.headers.get("Origin");
-          if (reqOrigin !== null && !allowedWsOrigins.has(reqOrigin) && reqOrigin !== url.origin) {
-            return Response.json({ error: "forbidden" }, { status: 403, headers: { "Cache-Control": "no-store" } });
-          }
-        }
-        if (connections.size >= maxConnections) {
-          stats.connection_limit_total++;
-          return unavailable();
-        }
-        const data: Conn = {
-          ip: clientIp(),
-          relay: opts.origin ?? url.origin.replace(/^http/, "ws"),
-          subs: new Map(), threadWork: new Map(), accounts: new Map(), closing: false,
-          pendingMessages: 0, pendingBytes: 0, helloBy: performance.now() + helloTimeoutMs, nextPing: 0,
-        };
-        if (srv.upgrade(req, { data })) return;
-        return new Response("upgrade failed", { status: 400 });
-      }
-      const isAdminRoute = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
-      const reqOrigin = req.headers.get("Origin");
-      if (corsEnabled && !isAdminRoute && req.method === "OPTIONS" && reqOrigin !== null) {
-        return corsPreflightResponse(reqOrigin, allowedCorsOrigins);
-      }
-      const routeHttp = (): Response | Promise<Response> => {
-        if (url.pathname === "/v1/push" || url.pathname === "/v1/push/") {
-          return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
-        }
-        if (url.pathname === VAPID_PUBLIC_KEY_PATH) {
-          if (!accepting) return unavailable();
-          if (!webPushPublicKey) {
-            return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
-          }
-          if (req.method !== "GET") {
-            return Response.json(
-              { error: "method_not_allowed" },
-              { status: 405, headers: { Allow: "GET", "Cache-Control": "no-store" } },
-            );
-          }
-          return Response.json({ publicKey: webPushPublicKey }, { headers: { "Cache-Control": "no-store" } });
-        }
-        if (url.pathname.startsWith(BLOB_UPLOAD_PATH) || url.pathname === BETTER_UPLOAD_PATH ||
-            url.pathname === BETTER_UPLOAD_COMMIT_PATH || url.pathname === BETTER_UPLOAD_DOWNLOAD_PATH) {
-          if (!accepting) return unavailable();
-          if (!blobs) {
-            return Response.json({ code: "storage_unavailable" }, { status: 404, headers: { "Cache-Control": "no-store" } });
-          }
-          if (url.pathname.startsWith(BLOB_UPLOAD_PATH)) return trackWrite(blobs.upload(req));
-          if (url.pathname === BETTER_UPLOAD_PATH) {
-            return trackWrite(blobs.handleBetterUpload(req, authenticateUploadDevice(clientIp())));
-          }
-          if (url.pathname === BETTER_UPLOAD_COMMIT_PATH) {
-            return trackWrite(blobs.handleBetterUploadCommit(req, authenticateUploadDevice(clientIp())));
-          }
-          return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
-        }
-        if (url.pathname === WEBSITES_PATH || url.pathname === WEBSITES_FINALIZE_PATH || url.pathname === WEBSITES_DELETE_PATH) {
-          if (!accepting) return unavailable();
-          if (!websites) return Response.json({ code: "not_configured" }, { status: 404, headers: { "Cache-Control": "no-store" } });
-          return trackWrite(websites.handleRequest(req, url.pathname, authenticateUploadDevice(clientIp())));
-        }
-        if (url.pathname === "/health") return health(url.pathname);
-        // What this deployment can do, for whoever set it up. It says nothing about how it is configured.
-        if (url.pathname === "/v0/capabilities" && req.method === "GET") {
-          return Response.json({ attachments: blobs !== undefined, ...(websites && { websites: true }) }, { headers: { "Cache-Control": "no-store" } });
-        }
-        if (url.pathname === "/metrics") {
-          if (opts.metrics === false) return new Response(null, { status: 404 });
-          const metrics = { websocket_connections: connections.size, authenticated_connections: authenticated, ...stats };
-          const body = Object.entries(metrics).map(([name, value]) => `bosun_relay_${name} ${value}\n`).join("");
-          return new Response(body, { headers: { "Content-Type": "text/plain; version=0.0.4", "Cache-Control": "no-store" } });
-        }
-        if ((url.pathname === "/v0/join-announcements" ||
-            url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/")) && !accounts) {
-          return new Response(null, { status: 404 });
-        }
-        if (accounts && url.pathname === RECOVERY_ROTATE_ABORT_PATH) {
-          if (closingStore) return unavailable();
-          return trackWrite(accounts.fetch(req, url.pathname, clientIp())).catch(failure);
-        }
-        if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" || url.pathname === "/v0/accounts/reset" ||
-            url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
-            url.pathname.startsWith("/v0/auth/") ||
-            url.pathname === "/m/pair" ||
-            url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/") ||
-            url.pathname === "/admin" || url.pathname.startsWith("/admin/") ||
-            url.pathname === "/v0/join-announcements" || url.pathname.startsWith("/v0/machine-sign-in/") ||
-            url.pathname === RECOVERY_ROTATE_PATH)) {
-          if (!accepting) return unavailable();
-          return accounts.fetch(req, url.pathname, clientIp()).catch(failure);
-        }
-        return new Response("bosun-api\n");
-      };
-      const result = routeHttp();
-      if (!corsEnabled || isAdminRoute) return result;
-      return result instanceof Promise
-        ? result.then(response => applyCorsHeaders(response, reqOrigin, allowedCorsOrigins))
-        : applyCorsHeaders(result, reqOrigin, allowedCorsOrigins);
+      if (!serving && isWork(req, url.pathname)) return activate().then(active => active ? handle(req, srv, url) : retryLater(), failure);
+      return handle(req, srv, url);
     },
     websocket: {
       idleTimeout: 960, // Native fallback; the relay's timers send an explicit close much sooner.
@@ -2679,7 +2731,8 @@ export function serveRelay(
           await trackWrite(dispatch(ws, text, bytes));
         } catch (error) {
           stats.handler_errors_total++;
-          if (error instanceof CoordinationError) closeSocket(ws, 1013, "coordination unavailable");
+          if (isNotServing(error)) suspend();
+          else if (error instanceof CoordinationError) closeSocket(ws, 1013, "coordination unavailable");
           else closeSocket(ws, 1011, "relay operation failed");
         } finally {
           ws.data.pendingMessages--;
@@ -2730,11 +2783,145 @@ export function serveRelay(
 
   // Binding can fail independently of storage. Do it before guarded startup,
   // and expose neither HTTP work nor WebSocket upgrades until it completes.
-  const ready = (withStartupFence ? withStartupFence(initialize, () => !accepting) : initialize()).then(() => {
-    initialized = true;
-    if (accepting) schedulePurge();
-  });
+  const ready = start().then(() => { initialized = true; });
   void ready.catch(() => {});
+
+  async function start() {
+    if (!ownership) {
+      serving = true;
+      await initialize();
+      if (accepting) schedulePurge();
+      return;
+    }
+    await ownership.prepare(() => !accepting);
+    if (await activate(true)) return;
+    // Another API works, or one crashed. A blue-green deployment sends requests here once this reports ready, so find
+    // out now what would keep it from working.
+    await rehearse();
+  }
+
+  /** The API that works can still change what is compared here, so taking over repeats it. */
+  async function rehearse() {
+    try { await rotation.verify(); } catch (error) { if (!isNotServing(error)) throw error; } finally { rotation.close(); }
+  }
+
+  /**
+   * Takes the work over from another API, which then refuses every write. The first request does it, not the start: a
+   * deployment that fails its health checks never gets one, and after a rollback requests reach the previous API again.
+   */
+  function activate(starting = false): Promise<boolean> {
+    if (serving) return Promise.resolve(true);
+    if (!ownership || !accepting) return Promise.resolve(false);
+    if (performance.now() < retryAt) return Promise.resolve(false);
+    return activation ??= (async () => {
+      // One that has just failed must not take the work from an API that can do it.
+      const vacant = starting || broken || performance.now() < yieldUntil;
+      if (!await ownership.claim({ vacant })) return false;
+      // The other API may have changed everything since this one last worked.
+      forgetAll();
+      rotation.close();
+      try {
+        await initialize();
+        // Also learns which PostgreSQL process answers.
+        if (await ownership.check() === "lost") return false;
+      } catch (error) {
+        if (!isNotServing(error)) {
+          failed();
+          await ownership.release().catch(() => {});
+        }
+        throw error;
+      }
+      yieldUntil = 0;
+      broken = false;
+      failures = 0;
+      serving = true;
+      ownership.onChange?.(true);
+      if (accepting) schedulePurge();
+      return true;
+    })().finally(() => { activation = undefined; });
+  }
+
+  function failed() {
+    broken = true;
+    retryAt = performance.now() + Math.min(30_000, 500 * 2 ** failures++);
+  }
+
+  function forgetAll() {
+    known.clear();
+    lists.clear();
+  }
+
+  /** Another API took over. Clients reconnect, reach that one and resume from their cursors in the database. */
+  function suspend(yieldFor = yieldMs) {
+    if (!serving || !ownership) return;
+    serving = false;
+    databaseAnswers = true;
+    unanswered = false;
+    yieldUntil = performance.now() + yieldFor;
+    forgetAll();
+    for (const ws of connections) closeSocket(ws, 1012, "another instance took over");
+    ownership.onChange?.(false);
+  }
+
+  function pauseForRecovery() {
+    if (ownership) {
+      broken = true;
+      suspend(0);
+    } else void stop().catch(() => {});
+  }
+
+  let checking = false;
+  let unanswered = false;
+  const servingCheck = ownership && setInterval(async () => {
+    if (checking) return;
+    if (!serving) {
+      // After a rollback this one is needed at once, not when it has waited long enough.
+      if (performance.now() < yieldUntil && await ownership.vacant().catch(() => false)) yieldUntil = 0;
+      if (broken && initialized && accepting && performance.now() >= retryAt) await recover().catch(() => {});
+      return;
+    }
+    checking = true;
+    try {
+      // A pooled connection can have ended while it was idle. Only a second failure in a row says something.
+      const result = await answered().catch(() => answered());
+      if (!serving) return;
+      databaseAnswers = true;
+      if (result === "lost") return suspend();
+      if (result === "restarted" || unanswered) {
+        // Work whose outcome is unknown, or a standby that is behind: what is remembered here may be wrong.
+        forgetAll();
+        for (const ws of connections) closeSocket(ws, 1012, "database restarted");
+      }
+      unanswered = false;
+    } catch (error) {
+      if (!serving) return;
+      databaseAnswers = false;
+      unanswered = true;
+      if (error instanceof NoAnswer) await ownership.renew();
+    } finally {
+      checking = false;
+    }
+  }, ownership.checkIntervalMs ?? 2_000);
+
+  async function answered() {
+    const check = ownership!.check();
+    check.catch(() => {});
+    let timer: Timer | undefined;
+    try {
+      return await Promise.race([check, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new NoAnswer("PostgreSQL does not answer")), DATABASE_ANSWER_MS);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+
+  /** Nothing sends requests to an API that is not ready, so it finds out itself when it can work again. */
+  async function recover() {
+    if (await activate() || !broken || activation) return;
+    // Takes the place of an activation, because the two must not use the witness at the same time.
+    activation = rehearse().then(() => { broken = false; return false; }, () => { failed(); return false; })
+      .finally(() => { activation = undefined; });
+    await activation;
+  }
 
   const heartbeat = setInterval(() => {
     const at = performance.now();
@@ -2769,13 +2956,13 @@ export function serveRelay(
   }, Math.min(1000, helloTimeoutMs, heartbeatIntervalMs, heartbeatTimeoutMs));
 
   const sweeper = setInterval(() => {
-    if (initialized && accepting) void trackWrite(sweep());
+    if (initialized && serving && accepting) void trackWrite(sweep());
   }, 60_000);
 
   const pushSweeps = new Set<string>();
   const pushSweeper = pushAnyEnabled ? setInterval(() => {
     const activePush = push;
-    if (!activePush || !initialized || !accepting) return;
+    if (!activePush || !initialized || !serving || !accepting) return;
     void trackWrite((async () => {
       for (const account of await activePush.accounts()) {
         if (pushSweeps.has(account)) continue;
@@ -2834,8 +3021,9 @@ export function serveRelay(
       clearInterval(sweeper);
       clearInterval(pushSweeper);
       clearInterval(checkpointer);
+      clearInterval(servingCheck);
     };
-    const delay = initialized ? opts.shutdownDelayMs ?? 0 : 0;
+    const delay = initialized && serving ? opts.shutdownDelayMs ?? 0 : 0;
     if (!delay) shutDown();
     stopping = (async () => {
       if (delay) {
@@ -2852,12 +3040,16 @@ export function serveRelay(
       try {
         await stopped;
         await ready.catch(() => {});
+        await activation?.catch(() => {});
         while (writes.size) await Promise.allSettled(writes);
         checkpoint("TRUNCATE");
       } finally {
         clearTimeout(deadline);
         closingStore = true;
-        try { rotation.close(); } finally { await store.close(); }
+        try {
+          rotation.close();
+          await ownership?.release().catch(() => {});
+        } finally { await store.close(); }
       }
     })();
     return stopping;

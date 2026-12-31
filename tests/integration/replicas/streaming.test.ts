@@ -53,6 +53,20 @@ describe.skipIf(!canRunReplicas)(`the database is ${ROUND_TRIP_MS} ms away`, () 
     expect(result.steps).toBeGreaterThan(PARTS / 4);
   }, 60_000);
 
+  test("a message counts as sent when the service keeps it, before the machine answers", async () => {
+    const thread = await both.create("start");
+    await until(() => both.answers(thread).length === 1, 15_000, "the first answer");
+    await Bun.sleep(2000);
+    const from = performance.now();
+    let storedMs = Infinity;
+    await both.session.sendMessage(thread, "hello", undefined, undefined, () => { storedMs = Math.round(performance.now() - from); });
+    const takenMs = Math.round(performance.now() - from);
+    console.log(JSON.stringify({ databaseRoundTripMs: ROUND_TRIP_MS, storedMs, takenMs }));
+    // One statement, while the answer of the machine needs several.
+    expect(storedMs).toBeLessThan(takenMs / 2);
+    await until(() => both.answers(thread).length === 2, 15_000, "the second answer");
+  }, 60_000);
+
   test("the first reply of a new conversation", async () => {
     const result = await follow(() => both.create(`stream ${PARTS} 40`));
     expect(result.lastLagMs).toBeLessThan(400);

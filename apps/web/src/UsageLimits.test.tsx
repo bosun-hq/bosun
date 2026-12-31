@@ -63,7 +63,7 @@ it("holds messages while the thread is paused, and offers to go on after the res
   expect(input).toHaveAttribute("placeholder", "现在发送会排队，重置后按顺序发出");
   fireEvent.change(input, { target: { value: "跑完后开 PR" } });
   await press("queue-btn");
-  expect(queue).toHaveBeenCalledWith(template.id, "跑完后开 PR", []);
+  expect(queue).toHaveBeenCalledWith(template.id, "跑完后开 PR", [], expect.any(Function));
   expect([steer, send].some(spy => spy.mock.calls.length > 0)).toBe(false);
 
   await act(async () => { fireEvent.click(within(screen.getByTestId("limit-queued:0")).getByRole("button", { name: "取消这条排队" })); });
