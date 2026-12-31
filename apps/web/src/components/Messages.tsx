@@ -94,6 +94,10 @@ function ArtifactChip({ label: [from, title, version], onOpen }: { label: readon
     : <span className="msg-chip msg-chip--artifact" data-testid="user-via-artifact">{text}</span>;
 }
 
+/** Pictures that were sent together all have this size. One alone keeps its shape. */
+const SEVERAL = { width: 172, height: 129 };
+const SEVERAL_ON_PHONE = { width: 146, height: 110 };
+
 /** What the user said, on the right. `last`: the newest message keeps its actions in view. */
 export function UserMessage({ item, asked, last, phone = false, artifact, onQuote, onFork }: {
   item: UserItem;
@@ -116,7 +120,7 @@ export function UserMessage({ item, asked, last, phone = false, artifact, onQuot
       {artifact && <ArtifactChip {...artifact} />}
       {(asked || item.md) && <div className="user-bubble" ref={text}>{asked ? <QaText {...asked} /> : <MarkdownBody markdown={item.md} />}</div>}
       {onQuote && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
-      {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} />}
+      {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} frame={item.attachments.filter(file => file.kind === "image").length > 1 ? phone ? SEVERAL_ON_PHONE : SEVERAL : undefined} />}
       <div className="msg-footer">
         <span className="msg-actions" data-shown={last || undefined}>
           <Time ts={item.ts} {...(item.from ? { from: item.from } : {})} />

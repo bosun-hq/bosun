@@ -139,6 +139,28 @@ it("shows the plan, the agents with their state, and what is over, folded", () =
   expect(screen.getByTestId(`plan-task-open:${task!.id}`)).toBeInTheDocument();
 });
 
+it("names the choices of a question that waits, and says what became of one that was ignored", () => {
+  show([
+    ask("f1", "先备份吗？", { questions: [{ id: "q", header: "", prompt: "先备份吗？", options: [pick("备份 (Recommended)"), pick("不备份")], multiSelect: false, allowOther: true }] }),
+    ask("f2", "用哪种字体？", { state: "skipped" }),
+  ], { keep: false });
+  expect(screen.getByTestId("question-line:f1")).toHaveTextContent("先备份吗？等你回答 · 备份、不备份");
+  const ignored = screen.getByTestId("question-line:f2");
+  expect(ignored).toHaveTextContent("已忽略");
+  expect(ignored.querySelector("svg")).toBeInTheDocument();
+});
+
+it("shows pictures that were sent together in one size", () => {
+  const file = (id: string, width: number, height: number) => ({ id, name: `${id}.png`, bytes: 9, kind: "image" as const, mime: "image/png", width, height });
+  show([
+    { kind: "user", id: "u1", md: "看图", ts: 1, attachments: [file("a", 1600, 400), file("b", 300, 900)] },
+    { kind: "user", id: "u2", md: "这张", ts: 2, attachments: [file("c", 300, 900)] },
+  ], { keep: false });
+  const shape = (id: string) => screen.getByTestId(`picture:${id}`).style.cssText;
+  expect(shape("a")).toBe(shape("b"));
+  expect(shape("c")).not.toBe(shape("a"));
+});
+
 it("says so when there is nothing", () => {
   show([], { keep: false, thread: "thr_kv_cache" });
   expect(screen.queryByTestId("needs-you")).toBeNull();

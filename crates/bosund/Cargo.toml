@@ -2,7 +2,7 @@
 
 [package]
 name = "bosund"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2021"
 description = "Bosun native daemon for Claude Code, Codex, and Antigravity"
 license = "MIT"

@@ -2,6 +2,7 @@ import { useContext, type ReactNode } from "react";
 import { answeredQuestions, answeredText, type AnsweredQuestion, type QuestionItem, type QuestionReply } from "@bosun/client-core";
 import { matterTitle } from "../state/matters.ts";
 import { MatterPlace, useItemPlace } from "./cards/Card.tsx";
+import { optionName } from "./cards/QuestionCard.tsx";
 import { Clamped } from "./Clamped.tsx";
 import { Icon } from "./Icon.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
@@ -30,23 +31,40 @@ export function QaText({ questions, md }: Pick<Asked, "questions" | "md">) {
   );
 }
 
-/** The place of a question in the conversation: one line that leads to where it is answered, or to its answer. */
+/** What can be answered, so that the person knows it before they open it. */
+function choicesOf({ questions }: QuestionItem): string {
+  const [first] = questions;
+  if (questions.length !== 1 || !first) return "";
+  return first.options.map(option => optionName(option.label)).join("、");
+}
+
+/** The place of a question in the conversation. It leads to where it is answered, or to its answer. */
 export function QuestionLine({ item, highlighted, onJump }: { item: QuestionItem; highlighted: boolean; onJump: (itemId: string) => void }) {
   const place = useItemPlace(item.id);
   const { open } = useContext(MatterPlace);
   const waiting = item.state === "waiting";
   const answer = item.answeredBy ?? item.followedBy;
-  const [said, does, act] = waiting ? ["等你回答", "去回答", open && (() => open(item.id))] as const
-    : item.state === "skipped" ? [item.followUp ? "已忽略" : "已跳过", "查看", open && (() => open(item.id))] as const
-    : [item.answeredBy || !item.followedBy ? "已回答" : "已回复", answer ? item.answeredBy ? "查看回答" : "查看后续消息" : "查看", answer ? () => onJump(answer) : open && (() => open(item.id))] as const;
-  const face = (
+  const inPanel = open && (() => open(item.id));
+  const [said, does, act] = waiting ? ["等你回答", "去回答", inPanel] as const
+    : item.state === "skipped" ? [item.followUp ? "已忽略" : "已跳过", "查看", inPanel] as const
+    : [item.answeredBy || !item.followedBy ? "已回答" : "已回复", answer ? item.answeredBy ? "查看回答" : "查看后续消息" : "查看", answer ? () => onJump(answer) : inPanel] as const;
+  const choices = waiting ? choicesOf(item) : "";
+  const face = waiting ? (
     <>
-      <Icon name="help" size={14} />
+      <span className="ask-link__what">
+        <strong className="ask-link__title">{matterTitle(item)}</strong>
+        <span className="ask-link__state"><i className="ask-link__dot" /><span className="truncate">{choices ? `${said} · ${choices}` : said}</span></span>
+      </span>
+      {act && <span className="ask-link__go">回答</span>}
+    </>
+  ) : (
+    <>
+      <Icon name={item.state === "skipped" ? "circle-minus" : "check"} size={14} />
       <span className="ask-link__state">{said}</span>
       <span className="ask-link__title">{matterTitle(item)}</span>
-      {act && <span className="ask-link__go">{does}<Icon name="chevron-right" size={14} /></span>}
+      {act && <Icon name="chevron-right" size={14} />}
     </>
   );
   const props = { ...place, className: "ask-link", "data-testid": `question-line:${item.id}`, "data-waiting": waiting || undefined, "data-highlight": highlighted || undefined };
-  return act ? <button type="button" {...props} onClick={act}>{face}</button> : <div {...props}>{face}</div>;
+  return act ? <button type="button" {...props} title={does} onClick={act}>{face}</button> : <div {...props}>{face}</div>;
 }

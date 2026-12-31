@@ -6321,6 +6321,30 @@ button.status-list__line:hover,
   padding: 10px 12px 0;
 }
 
+.bosun-attachments__list {
+  flex: 0 0 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 8px;
+}
+
+.bosun-attachments__list > .bosun-attachment {
+  width: auto;
+}
+
+/* On a phone the files stay in one row, so the message box keeps its place. */
+@media (max-width: 767px) {
+  .bosun-attachments__list {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .bosun-attachments__list > .bosun-attachment {
+    flex: 0 0 208px;
+  }
+}
+
 .bosun-attachments__notice {
   flex: 0 0 100%;
   font-size: 12px;
@@ -6334,7 +6358,7 @@ button.status-list__line:hover,
 
 .bosun-attachment {
   position: relative;
-  width: 200px;
+  width: 232px;
   max-width: 100%;
   height: 56px;
   padding: 0 6px 0 8px;
@@ -6351,66 +6375,32 @@ button.status-list__line:hover,
   border-color: var(--danger-border);
 }
 
-.bosun-attachment--picture {
-  width: 72px;
-  height: 72px;
-  padding: 0;
-}
-
 .bosun-attachment__open {
-  width: 100%;
-  height: 100%;
+  flex: 0 0 40px;
+  height: 40px;
+  border-radius: 8px;
   cursor: zoom-in;
 }
 
 .bosun-attachment__open:focus-visible {
   outline: 2px solid var(--ring);
-  outline-offset: -2px;
-}
-
-.bosun-attachment--picture .bosun-attachment__thumb {
-  width: 100%;
-  height: 100%;
-  border-radius: 0;
-}
-
-.bosun-attachment__veil {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: color-mix(in srgb, var(--surface) 64%, transparent);
-  color: var(--title);
-  pointer-events: none;
+  outline-offset: 1px;
 }
 
 .bosun-attachment__retry {
-  flex: 0 0 auto;
-  min-width: 28px;
+  flex: 0 0 28px;
+  width: 28px;
   height: 28px;
-  padding: 0 7px;
-  border-radius: 999px;
+  margin-right: -6px;
+  border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  background: var(--surface);
   color: var(--danger);
-  font-size: 12px;
-  pointer-events: auto;
 }
 
 .bosun-attachment__retry:hover {
   background: var(--fill);
-}
-
-.bosun-attachment--picture > .bosun-attachment__remove {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  background: var(--surface);
-  box-shadow: 0 0 0 1px var(--hairline);
 }
 
 /* A larger place for a finger than the button shows. */

@@ -73,7 +73,7 @@ function Thumb({ from, itemId, file, large, frame, onReady, onOpen }: {
 
 export interface Frame { width: number; height: number }
 
-/** The files of a message or a tool: pictures as thumbnails that open, the others by name. With a `frame`, each picture stands whole in a box of that size. */
+/** The files of a message or a tool: pictures as thumbnails that open, the others by name. With a `frame`, each picture has a box of that size. */
 export function MessageFiles({ itemId, files, large = false, frame }: { itemId: string; files: readonly AttachmentMeta[]; large?: boolean; frame?: Frame | undefined }) {
   const { pictures: from } = useContext(MessageLinksContext);
   const ready = useRef(new Map<string, Picture>());

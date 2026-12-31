@@ -23,12 +23,14 @@
 .plan-group__fold:hover { background: var(--fill-weak); }
 .plan-group__fold > svg, .plan-matter__arrow { transition: transform 200ms ease-out; color: var(--description); }
 .plan-group__fold[aria-expanded="true"] > svg, .plan-matter__head[aria-expanded="true"] > .plan-matter__arrow { transform: rotate(90deg); }
-.plan-group > .kit-btn, .plan-matter__body > .kit-btn, .plan-task__body > .kit-btn { align-self: flex-start; margin-left: -8px; }
+.plan-group > .kit-btn, .plan-matter__body > .kit-btn, .plan-task__body > .kit-btn { align-self: flex-start; margin-left: -12px; }
+.plan-matter__aside { display: flex; margin-left: -14px; }
 
 .plan-matter { min-width: 0; scroll-margin-top: 12px; border-radius: 12px; }
 .plan-matter[data-waiting] { border: 1px solid var(--hairline); background: var(--surface); }
 .plan-group--waiting { gap: 8px; }
-.plan-matter[data-highlight] { outline: 2px solid var(--focus); outline-offset: 1px; }
+.plan-matter[data-highlight] { background: var(--fill); }
+.plan-matter[data-waiting][data-highlight] { border-color: var(--primary); background: var(--surface); }
 .plan-matter__head, .plan-task__head { width: 100%; min-width: 0; display: flex; align-items: flex-start; gap: 8px; padding: 8px; border-radius: 12px; text-align: left; }
 .plan-matter[data-waiting] > .plan-matter__head { padding: 12px; }
 .plan-matter__head:hover, .plan-task__head:hover { background: var(--fill-weak); }
@@ -72,7 +74,7 @@
   .needs-you__item { min-width: 120px; }
   .plan-group__fold { min-height: 44px; }
   /* A phone has no keys to press. */
-  .plan-panel .ask__kbd, .plan-panel .ask-question__keys { display: none; }
+  .plan-panel .ask__kbd { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .plan-group__fold > svg, .plan-matter__arrow { transition: none; }

@@ -19,6 +19,7 @@ import { usePanelOpeners } from "../state/panel-openers.ts";
 import { askedOf, QaText } from "./Answered.tsx";
 import { InsideCard, MatterPlace } from "./cards/Card.tsx";
 import { MatterCard, takesAnswers } from "./cards/MatterCard.tsx";
+import { textOnly } from "./cards/QuestionCard.tsx";
 import { Icon } from "./Icon.tsx";
 import { Button, Spinner } from "./kit.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
@@ -57,6 +58,14 @@ function MatterRow({ source, snapshot, item, open, highlighted, keys, onToggle }
   const waits = item.state === "waiting" || item.state === "pending";
   const time = messageTimeParts(item.ts);
   const answered = item.kind === "question" && item.state === "answered" && item.answer;
+  // A question that takes an answer here has a row of buttons, and this one stands in it.
+  const inRow = item.kind === "question" && waits && takesAnswers(summary) && !textOnly(item);
+  const show = showInChat && (
+    <Button
+      testId={`show-in-chat:${item.id}`} label={answered ? "查看完整回答" : "在对话中查看"} variant="tertiary" compact={!inRow}
+      onClick={() => showInChat(summary.id, item.kind === "question" && item.answeredBy ? item.answeredBy : item.id)}
+    />
+  );
   return (
     <div className="plan-matter" data-testid={`plan-matter:${item.id}`} data-waiting={waits || undefined} data-open={open || undefined} data-highlight={highlighted || undefined}>
       <button type="button" className="plan-matter__head" aria-expanded={open} data-testid={`plan-matter-toggle:${item.id}`} onClick={onToggle}>
@@ -71,13 +80,8 @@ function MatterRow({ source, snapshot, item, open, highlighted, keys, onToggle }
         <div className="plan-matter__body">
           {answered ? <QaText {...askedOf({ questions: item.questions, answer: item.answer! }, snapshot.items.flatMap(entry => (entry.kind === "user" && entry.id === item.answeredBy ? [entry.md] : [])).at(0))} />
             : waits && !takesAnswers(summary) ? <p className="ask__small">这个会话已经不在这里继续，不能再处理。</p>
-            : <MatterCard source={source} summary={summary} item={item} keys={keys} />}
-          {showInChat && (
-            <Button
-              testId={`show-in-chat:${item.id}`} label={answered ? "查看完整回答" : "在对话中查看"} variant="tertiary" compact
-              onClick={() => showInChat(summary.id, item.kind === "question" && item.answeredBy ? item.answeredBy : item.id)}
-            />
-          )}
+            : <MatterPlace.Provider value={{ panel: true, aside: inRow && show ? <span className="plan-matter__aside">{show}</span> : undefined }}><MatterCard source={source} summary={summary} item={item} keys={keys} /></MatterPlace.Provider>}
+          {!inRow && show}
         </div>
       )}
     </div>

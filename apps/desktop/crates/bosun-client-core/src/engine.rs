@@ -473,6 +473,11 @@ pub enum ClientAction {
         thread_id: String,
         queued_id: String,
     },
+    /// Sends a queued message into the turn that is running.
+    PromoteQueued {
+        thread_id: String,
+        queued_id: String,
+    },
     InterruptRun {
         thread_id: String,
     },
@@ -871,6 +876,11 @@ impl std::fmt::Debug for ClientAction {
                 queued_id,
             } => f
                 .debug_struct("RemoveQueued")
+                .field("thread_id", thread_id)
+                .field("queued_id", queued_id)
+                .finish(),
+            Self::PromoteQueued { thread_id, queued_id } => f
+                .debug_struct("PromoteQueued")
                 .field("thread_id", thread_id)
                 .field("queued_id", queued_id)
                 .finish(),
@@ -4451,6 +4461,26 @@ impl ClientEngine {
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
                 })
+            }
+
+            ClientAction::PromoteQueued { thread_id, queued_id } => {
+                let (mode, machine_id, run) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone(), guard.active_run_items.get(&thread_id).cloned())
+                };
+                if mode == EngineMode::Live {
+                    let run = run.ok_or_else(|| EngineError::CommandRejected("stale_run".into()))?;
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({ "op": "queue_edit", "thread": thread_id, "queuedItem": queued_id, "promote": true, "expectedRun": run }),
+                    )
+                    .await?;
+                }
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::InterruptRun { thread_id } => {

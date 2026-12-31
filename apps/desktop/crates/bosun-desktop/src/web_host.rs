@@ -1034,6 +1034,13 @@ enum DesktopBridgeAction {
         #[serde(rename = "queuedId")]
         queued_id: String,
     },
+    /// Sends a queued message into the turn that is running.
+    PromoteQueued {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "queuedId")]
+        queued_id: String,
+    },
     Interrupt {
         #[serde(rename = "threadId")]
         thread_id: String,
@@ -1773,6 +1780,7 @@ async fn handle_bridge_action(
             thread_id,
             queued_id,
         },
+        DesktopBridgeAction::PromoteQueued { thread_id, queued_id } => ClientAction::PromoteQueued { thread_id, queued_id },
         DesktopBridgeAction::Interrupt { thread_id } => ClientAction::InterruptRun { thread_id },
         DesktopBridgeAction::Approve {
             thread_id,

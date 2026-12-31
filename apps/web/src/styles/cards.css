@@ -146,15 +146,23 @@
 .clamped__more { min-height: 24px; font-size: 12px; line-height: 18px; color: var(--subtitle); text-decoration: underline; text-underline-offset: 2px; }
 .clamped__more:hover { color: var(--title); }
 
-.ask-link { width: 100%; min-width: 0; min-height: 32px; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 8px; text-align: left; font-size: 13px; line-height: 20px; color: var(--description); }
+.ask-link { width: fit-content; max-width: calc(100% + 16px); min-width: 0; min-height: 32px; margin: 0 -8px; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 8px; text-align: left; font-size: 13px; line-height: 20px; color: var(--description); }
 .ask-link > svg { flex-shrink: 0; }
 button.ask-link:hover { background: var(--fill-weak); }
-.ask-link[data-waiting] { padding: 8px 12px; border: 1px solid var(--info-border); border-radius: 12px; background: var(--surface); color: var(--subtitle); }
-.ask-link[data-highlight] { outline: 2px solid var(--focus); outline-offset: 2px; }
+button.ask-link:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.ask-link[data-highlight] { background: var(--fill); }
 .ask-link__state { flex-shrink: 0; }
-.ask-link__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--subtitle); }
-.ask-link[data-waiting] .ask-link__title { color: var(--title); font-weight: 500; }
-.ask-link__go { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.ask-link__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--subtitle); }
+/* One that waits is a card: the question first, then what can be said to it. */
+.ask-link[data-waiting] { width: 100%; max-width: none; margin: 0; gap: 16px; padding: 12px 16px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow-default); }
+button.ask-link[data-waiting]:hover { border-color: var(--border); background: var(--surface); }
+.ask-link[data-waiting][data-highlight] { border-color: var(--primary); }
+.ask-link__what { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ask-link[data-waiting] .ask-link__title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; font-size: 14px; font-weight: 500; color: var(--title); }
+.ask-link[data-waiting] .ask-link__state { min-width: 0; display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; }
+.ask-link__dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--warning); }
+.ask-link__go { flex-shrink: 0; height: 32px; display: inline-flex; align-items: center; padding: 0 16px; border-radius: 999px; background: var(--fill); font-size: 13px; font-weight: 500; color: var(--title); }
+button.ask-link:hover .ask-link__go { background: var(--fill-strong); }
 @media (max-width: 767px) {
   .ask-link { min-height: 44px; }
   .ask__panel { width: 36px; height: 36px; margin: -7px -8px -7px 0; }

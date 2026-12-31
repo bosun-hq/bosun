@@ -125,7 +125,7 @@ export function SendingBubble({ text, files, state = "正在发送…" }: { text
         </div>
       )}
       {pictures.length > 0 && (
-        <div className="pics">{pictures.map(file => <span key={file.id} className="pic pic--sending"><img src={file.previewUrl} alt={file.name} /></span>)}</div>
+        <div className="pics" data-several={pictures.length > 1 || undefined}>{pictures.map(file => <span key={file.id} className="pic pic--sending"><img src={file.previewUrl} alt={file.name} /></span>)}</div>
       )}
       {others.length > 0 && <div className="msg-chips">{others.map(file => <FileCard key={file.id} name={file.name} bytes={file.bytes} />)}</div>}
       <span role="status" style={{ fontSize: 11, color: "var(--helper)" }}>{state}</span>

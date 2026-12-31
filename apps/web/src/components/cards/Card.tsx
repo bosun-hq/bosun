@@ -16,8 +16,8 @@ export interface CardOrigin {
 /** Set where a request stands inside another card, which has the frame and says who asks. */
 export const InsideCard = createContext(false);
 
-/** Where a request stands. In the panel it is not the item's place in the conversation, and there it opens nothing. */
-export const MatterPlace = createContext<{ panel?: boolean; open?: ((itemId: string) => void) | undefined }>({});
+/** Where a request stands. In the panel it is not the item's place in the conversation, and there it opens nothing. `aside` stands beside the buttons of a question. */
+export const MatterPlace = createContext<{ panel?: boolean; aside?: ReactNode; open?: ((itemId: string) => void) | undefined }>({});
 
 /** Makes an element the place of an item, so that a link can jump there. */
 export function useItemPlace(id: string | undefined): { id?: string } {

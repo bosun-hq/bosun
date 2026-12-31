@@ -10,7 +10,7 @@ import { Card, CardError, Choice, errorText, Indicator, Kbd, MatterPlace, useSet
 import { matterTitle } from "../../state/matters.ts";
 
 /** Such a question lists no options and no field of its own: the next message is the answer. */
-const textOnly = (item: QuestionItem) => item.questions.every(q => q.options.length === 0 && !q.allowOther) && !item.followUp;
+export const textOnly = (item: QuestionItem) => item.questions.every(q => q.options.length === 0 && !q.allowOther) && !item.followUp;
 
 /** The agent does not wait for a follow-up, and one press can be the whole reply. */
 const onePress = (item: QuestionItem) => item.followUp === true && item.questions.length === 1 && !item.questions[0]!.multiSelect;
@@ -64,6 +64,7 @@ const editable = (target: EventTarget | null) =>
 
 /** Codex says it at the end of the label. The answer keeps the label as it is. */
 const SAYS_RECOMMENDED = /\s*[(（](?:recommended|推荐)[)）]$/i;
+export const optionName = (label: string) => label.replace(SAYS_RECOMMENDED, "");
 
 function WaitingQuestion({ item, at, onMove, onAnswer, keys }: {
   item: QuestionItem;
@@ -162,7 +163,8 @@ function WaitingQuestion({ item, at, onMove, onAnswer, keys }: {
   }, [keys]);
 
   // In the panel the line above it already says a short question.
-  const named = useContext(MatterPlace).panel && questions.length === 1 && question.prompt.trim() === matterTitle(item);
+  const { panel, aside } = useContext(MatterPlace);
+  const named = panel && questions.length === 1 && question.prompt.trim() === matterTitle(item);
   const caption = [questions.length > 1 ? "" : question.header, question.multiSelect ? "可多选" : ""].filter(Boolean).join(" · ");
   const shown = question.options.find(option => picked(question).includes(option.label)) ?? question.options.find(option => option.recommended) ?? question.options[0];
   const preview = question.options.some(option => option.preview) ? shown?.preview ?? "" : undefined;
@@ -179,7 +181,7 @@ function WaitingQuestion({ item, at, onMove, onAnswer, keys }: {
           >
             <Indicator checked={on} multi={question.multiSelect} />
             <span className="ask-option__text">
-              <strong>{option.label.replace(SAYS_RECOMMENDED, "")}{(option.recommended || SAYS_RECOMMENDED.test(option.label)) && <span className="ask-option__good">推荐</span>}</strong>
+              <strong>{optionName(option.label)}{(option.recommended || SAYS_RECOMMENDED.test(option.label)) && <span className="ask-option__good">推荐</span>}</strong>
               {option.description && preview === undefined && <span>{option.description}</span>}
             </span>
             {keys && <Kbd>{index + 1}</Kbd>}
@@ -213,17 +215,17 @@ function WaitingQuestion({ item, at, onMove, onAnswer, keys }: {
         </div>
       )}
       <div ref={page} className="ask-question">
-        <div>
+        {(caption || !named) && <div>
           {caption && <span className="ask__small">{caption}</span>}
           {!named && <Clamped><div className="ask-question__prompt"><MarkdownBody markdown={question.prompt} size="card" /></div></Clamped>}
-        </div>
+        </div>}
         {preview === undefined ? options : <div className="ask-question__both">{options}<div className="ask__code">{preview}</div></div>}
       </div>
       {error && <CardError testId={`question-error:${id}`}>{error}</CardError>}
       <div className="ask__row">
         {at > 0 && <Choice testId={`question-back:${id}`} label="上一题" variant="tertiary" onClick={() => onMove(at - 1)} />}
+        {aside}
         <span className="ask__space" />
-        {keys && questions.length === 1 && <span className="ask__small ask-question__keys">数字键选择 · ↵ 提交</span>}
         {(item.followUp ? item.linked : last) && (
           <Choice testId={`question-skip:${id}`} label={item.followUp ? "忽略" : "跳过"} title={item.followUp ? "不回答这个问题，智能体不会收到消息" : "告诉智能体你不回答，让它自己决定"} variant="tertiary" busy={sending === "skip"} disabled={!settled || sending !== undefined} onClick={() => send(null)} />
         )}

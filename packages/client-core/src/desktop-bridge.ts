@@ -2886,6 +2886,10 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     await this.dispatchAction({ kind: "removeQueued", threadId, queuedId });
   }
 
+  async promoteQueued(threadId: ThreadId, queuedId: string): Promise<void> {
+    await this.dispatchAction({ kind: "promoteQueued", threadId, queuedId });
+  }
+
   async interrupt(threadId: ThreadId): Promise<void> {
     await this.dispatchAction({ kind: "interrupt", threadId });
   }
