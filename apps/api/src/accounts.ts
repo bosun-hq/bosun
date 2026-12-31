@@ -15,7 +15,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { emailOTP } from "better-auth/plugins";
 import { Store } from "./store.ts";
 import type { PgStore } from "./pg-store.ts";
-import { pgAccountDb, pgRelayAccount } from "./pg-account-db.ts";
+import { pgAccountDb } from "./pg-account-db.ts";
 import { sqliteAuthSchema } from "./sqlite-accounts-schema.ts";
 import { pgAuthAdapter } from "./pg-auth-adapter.ts";
 import { RECOVERY_ROTATE_ABORT_PATH, RECOVERY_ROTATE_PATH, recoveryError } from "./recovery-admission.ts";
@@ -148,7 +148,7 @@ const iso = (at: number | undefined) => at === undefined || at > 8.64e15 ? "—"
 export function relayAccount(store: Store, account: string): RelayAccount | null;
 export function relayAccount(store: Store | PgStore, account: string): Awaitable<RelayAccount | null>;
 export function relayAccount(store: Store | PgStore, account: string): Awaitable<RelayAccount | null> {
-  if (!(store instanceof Store)) return pgRelayAccount(store.db, account);
+  if (!(store instanceof Store)) return store.relayAccount(account);
   return store.db.query<RelayAccount, [string]>("SELECT * FROM relay_accounts WHERE accountId = ?").get(account);
 }
 

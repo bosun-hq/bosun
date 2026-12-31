@@ -113,7 +113,7 @@ export async function startPostgresAccount(
     return account;
   } catch (error) {
     await ownership.release().catch(() => {});
-    await close(0).catch(() => {});
+    await close(0.001).catch(() => {});
     throw error;
   }
 }

@@ -114,7 +114,8 @@ export function renewablePostgres(url: string, options?: PostgresClientOptions, 
       const answer = next`SELECT 1`.then(() => true, () => false);
       const old = await Promise.race([answer, Bun.sleep(answerMs)]) ? current : next;
       if (old === current) current = next;
-      void old.close({ timeout: 0 }).catch(() => {});
+      // Bun 1.4.3 takes 0 as "no limit" and would leave the queries hanging.
+      void old.close({ timeout: 0.001 }).catch(() => {});
     },
   };
 }

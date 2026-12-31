@@ -417,8 +417,9 @@ test.skipIf(!testPostgresUrl)("a connection that was cut without a word does not
     const through = Object.assign(new URL(world.url), { port: String((proxy.address() as { port: number }).port) }).href;
     const api = await world.start("a", true, {}, through);
     for (const [near, far] of pairs.splice(0)) { near.unpipe(far); far.unpipe(near); near.pause(); far.pause(); }
-    await until(async () => await world.health(api) === 503, 15_000);
-    await until(async () => await world.health(api) === 200, 25_000);
+    // Hangs on a dead connection until the API replaces it.
+    await until(() => storeOf(api).setLastSeen("one", "dev", 1).then(() => true, () => false), 30_000);
+    await until(async () => await world.health(api) === 200);
     await world.admin`UPDATE relay_serving SET owner = 'another API'`;
     await until(() => world.events.includes("a stopped"), 15_000);
     for (const pair of pairs) for (const socket of pair) socket.destroy();

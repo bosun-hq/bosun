@@ -4,7 +4,7 @@
 // and in order, and nothing of another account. Prints one line of JSON.
 //
 //   BOSUN_TEST_POSTGRES_URL=… [BOSUN_TEST_POSTGRES_POOLER_URL=…] bun apps/api/scripts/load.ts
-//   USERS=200 SECONDS=30 RECORDS=0.5 FRAMES=1 COMMANDS=0.1 (each per user and second) WORKERS=4 POOL=6 MESSAGES=20000 (the API's limit per second)
+//   USERS=200 SECONDS=30 RECORDS=0.5 FRAMES=1 COMMANDS=0.1 (each per user and second) WORKERS=4 POOL=6 MESSAGES=20000 (the API's limit per second) STAY=1 (no deployment)
 import { addEntry, createAccount, createDevice, DeviceList, deviceSigner, entryHash, genesisEntry, joinRequest, threadKey } from "@bosun/identity";
 import { b64u, buildRecord, genesisHash, relayAuthResponse } from "@bosun/protocol";
 import { drizzle } from "drizzle-orm/bun-sql";
@@ -19,6 +19,8 @@ const number = (name: string, fallback: number) => Number(Bun.env[name] ?? fallb
 const USERS = number("USERS", 200), SECONDS = number("SECONDS", 30), WORKERS = number("WORKERS", 2), POOL = number("POOL", 6);
 const RECORDS = number("RECORDS", 0.5), FRAMES = number("FRAMES", 1), COMMANDS = number("COMMANDS", 0.1);
 const RAMP_MS = number("RAMP_MS", 5000);
+/** Measures without a deployment in the middle. */
+const STAY = Bun.env.STAY === "1";
 const CATCH_UP_MS = number("CATCH_UP_MS", 30_000);
 const random = (bytes: number) => b64u(crypto.getRandomValues(new Uint8Array(bytes)));
 const sorted = (values: number[]) => values.sort((a, b) => a - b);
@@ -293,12 +295,14 @@ async function main() {
     const before = await measure(SECONDS / 2);
     // The deployment: the new version is healthy, the traffic moves, the old one is stopped a little later.
     const old = api;
-    api = await startApi();
-    tell({ port: api.port });
-    await fetch(`http://127.0.0.1:${api.port}/v0/anything`);
+    if (!STAY) {
+      api = await startApi();
+      tell({ port: api.port });
+      await fetch(`http://127.0.0.1:${api.port}/v0/anything`);
+    }
     const after = await measure(SECONDS / 2);
-    old.child.kill("SIGTERM");
-    const oldExit = await old.child.exited;
+    if (!STAY) old.child.kill("SIGTERM");
+    const oldExit = STAY ? null : await old.child.exited;
     tell({ send: false });
     tell({ finish: true });
     const all = await Promise.all(results);
