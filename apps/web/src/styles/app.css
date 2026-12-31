@@ -6328,6 +6328,10 @@ button.status-list__line:hover,
   color: var(--description);
 }
 
+.bosun-attachments__notice--failed {
+  color: var(--danger);
+}
+
 .bosun-attachment {
   position: relative;
   width: 200px;
@@ -6345,6 +6349,94 @@ button.status-list__line:hover,
 
 .bosun-attachment--failed {
   border-color: var(--danger-border);
+}
+
+.bosun-attachment--picture {
+  width: 72px;
+  height: 72px;
+  padding: 0;
+}
+
+.bosun-attachment__open {
+  width: 100%;
+  height: 100%;
+  cursor: zoom-in;
+}
+
+.bosun-attachment__open:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+.bosun-attachment--picture .bosun-attachment__thumb {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+
+.bosun-attachment__veil {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--surface) 64%, transparent);
+  color: var(--title);
+  pointer-events: none;
+}
+
+.bosun-attachment__retry {
+  flex: 0 0 auto;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: var(--surface);
+  color: var(--danger);
+  font-size: 12px;
+  pointer-events: auto;
+}
+
+.bosun-attachment__retry:hover {
+  background: var(--fill);
+}
+
+.bosun-attachment--picture > .bosun-attachment__remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--hairline);
+}
+
+/* A larger place for a finger than the button shows. */
+@media (pointer: coarse) {
+  .bosun-attachment__remove::after {
+    content: "";
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    width: 40px;
+    height: 40px;
+  }
+}
+
+.file-card {
+  text-align: left;
+  color: var(--description);
+}
+
+button.file-card:hover:not(:disabled) {
+  background: var(--fill-weak);
+}
+
+.file-card > svg {
+  flex: 0 0 auto;
+  margin-right: 6px;
 }
 
 .bosun-attachment__thumb,
@@ -6439,26 +6531,6 @@ button.status-list__line:hover,
 
 .bosun-attachment__remove:hover:not(:disabled) {
   background: var(--fill-medium);
-}
-
-.bosun-attachment__progress {
-  position: absolute;
-  inset: auto 0 0;
-  height: 3px;
-  background: linear-gradient(90deg, transparent, var(--info), transparent) 0 0 / 50% 100% no-repeat;
-  animation: bosun-attachment-progress 1.2s linear infinite;
-}
-
-@keyframes bosun-attachment-progress {
-  from { background-position: -100% 0; }
-  to { background-position: 200% 0; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .bosun-attachment__progress {
-    animation: none;
-    background: var(--info);
-  }
 }
 
 .bosun-composer-note {

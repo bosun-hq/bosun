@@ -36,9 +36,11 @@ import {
   type PermissionMode,
   type WorkspaceMode,
 } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { QuoteChips } from "./ComposerDrafts.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { shortcutHint } from "../state/shortcuts.ts";
+import type { UploadAttachment } from "../state/attachment-uploads.ts";
 import { recentFiles, recordRecentFile } from "../state/recent-files.ts";
 import { AttachmentTray } from "./AttachmentTray.tsx";
 import { caretPosition } from "./caretPosition.ts";
@@ -243,6 +245,8 @@ export interface MobileComposerProps {
   attachIcon?: "plus" | "paperclip";
   /** False where the session cannot send files. The composer then takes text only. */
   sendsFiles?: boolean;
+  /** Stores a file as soon as it is added. Without it, files go along with the message. */
+  onUpload?: UploadAttachment | undefined;
   /** Minimum input rows on desktop (NewThread uses taller 64px input). */
   tallInput?: boolean;
   /** Focus composer input automatically on initial mount (used by NewThread). */
@@ -318,6 +322,7 @@ export function MobileComposer({
   drafts,
   attachIcon = "plus",
   sendsFiles = true,
+  onUpload,
   tallInput = false,
   autoFocusOnMount = false,
   focusRequest = 0,
@@ -710,16 +715,19 @@ export function MobileComposer({
     const dt = e.clipboardData;
     if (!dt) return;
 
-    if (dt.files && dt.files.length > 0) {
+    // Some web views hand a copied picture out only as an item.
+    const pastedFiles = dt.files?.length ? Array.from(dt.files)
+      : Array.from(dt.items ?? []).flatMap(item => (item.kind === "file" ? item.getAsFile() ?? [] : []));
+    if (pastedFiles.length > 0) {
       e.preventDefault();
       if (!sendsFiles) {
         setPasteNotice("这里暂时不能附带文件");
         return;
       }
       const added: PendingAttachment[] = [];
-      const { fits, notice: over } = tooLargeText(Array.from(dt.files));
+      const { fits, notice: over } = tooLargeText(pastedFiles);
       setPasteNotice(over);
-      for (const file of Array.from(dt.files).filter(fits)) {
+      for (const file of pastedFiles.filter(fits)) {
         added.push(createPendingAttachmentFromFile(file, "clipboard-image.png"));
       }
       setAttachments(prev => [...prev, ...added]);
@@ -814,7 +822,7 @@ export function MobileComposer({
   // - `sendKey === "enter"`: Enter = primary, Shift+Enter = newline, Mod+Enter / Mod+Shift+Enter = alternate (queue <-> steer)
   // - `sendKey === "mod+enter"`: Enter = newline, Mod+Enter = primary, Mod+Shift+Enter = alternate
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || dispatchPicker.onKey(e)) return;
+    if (composes(e) || dispatchPicker.onKey(e)) return;
 
     if (menuMode) {
       if (e.key === "Escape") {
@@ -939,6 +947,7 @@ export function MobileComposer({
             <AttachmentTray
               attachments={attachments}
               state={sending ? "sending" : sendError ? "failed" : "idle"}
+              upload={onUpload}
               onRemove={id => setAttachments(prev => prev.filter(a => a.id !== id))}
             />
             {pasteNotice && <p className="bosun-composer-note" role="status">{pasteNotice}</p>}

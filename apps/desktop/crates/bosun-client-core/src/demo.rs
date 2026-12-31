@@ -345,6 +345,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 files: vec![],
                 steer: false,
                 via: None,
+                answers: None,
                 ts_ms: DEMO_BASE_TS - 240_000,
             },
             TimelineItemView::Reasoning {
@@ -462,6 +463,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 questions: vec![],
                 skipped: false,
                 follow_up: false,
+                linked: false,
+                resolved_at: None,
                 prompt: "How should GPUI Desktop open HTML/site artifacts when clicked?".into(),
                 multi_select: false,
                 options: vec![
@@ -554,6 +557,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             text: "After tests pass, print the public Rust API table for Track 3.".into(),
             attachment_count: 0,
             queued_at_ms: DEMO_BASE_TS - 10_000,
+            answers: None,
         }],
         context_used_tokens: 72_513,
         context_limit_tokens: 200_000,
@@ -608,6 +612,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 files: vec![],
                 steer: false,
                 via: None,
+                answers: None,
                 ts_ms: DEMO_BASE_TS - 90_000,
             },
             TimelineItemView::AssistantMessage {
@@ -672,6 +677,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 files: vec![],
                 steer: false,
                 via: None,
+                answers: None,
                 ts_ms: DEMO_BASE_TS - 3_700_000,
             },
             TimelineItemView::AssistantMessage {

@@ -103,6 +103,8 @@ import {
   type UsageController,
 } from "./screens/UsageTab.tsx";
 import { clearPictures } from "./state/pictures.ts";
+import { clearKept } from "./state/kept.ts";
+import { jumpIn } from "./state/jump.ts";
 import { clearFilePreviews } from "./files/useFilePreview.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { openArtifactStorage } from "./state/artifact-storage.ts";
@@ -769,6 +771,7 @@ function BosunShell({
     if (activeSource?.accountId) clearDrafts();
     clearRecentFiles();
     clearPictures();
+    clearKept();
     clearFilePreviews();
     setActiveThreadId(null);
     setFocusItemId(null);
@@ -1690,6 +1693,21 @@ function BosunShell({
 
   const showTab = (threadId: ThreadId, tab: PhoneTab) => (isDesktop ? openInPanel(threadId, tab) : setPhonePages(pages => [...pages, tab]));
   const panelOpeners: PanelOpeners = {
+    openPlan: (threadId, itemId) => {
+      const tab = { kind: "plan" as const, threadId, ...(itemId ? { itemId } : {}) };
+      // On the phone it stays the same page when something else in it is asked for.
+      if (isDesktop) openInPanel(threadId, tab);
+      else setPhonePages(pages => [...pages.filter(page => page.kind !== "plan"), tab]);
+    },
+    showInChat: (threadId, itemId) => {
+      setPhonePages([]);
+      changePanel(threadId, panel => (panel.expanded || windowWidth < PANEL_DRAWER_BREAKPOINT ? hidePanel(panel) : panel));
+      if (!jumpIn(threadId, itemId)) openThread(threadId, itemId);
+    },
+    openThread: (threadId, itemId) => {
+      setPhonePages([]);
+      openThread(threadId, itemId);
+    },
     ...(source.githubPreviews ? { openGitHub: (threadId, target, inThread = threadId) => showTab(inThread, { ...target, threadId }) } : {}),
     openFile: (threadId, path, line) => showTab(threadId, { kind: "files", threadId, ...(path ? { path } : {}), ...(line !== undefined ? { line } : {}) }),
     openDiff: (threadId, path) => showTab(threadId, { kind: "diff", threadId, ...(path ? { path } : {}) }),

@@ -323,7 +323,7 @@ impl UsageMeter {
     }
 }
 
-/// Questions Codex adds to a message. It does not wait: the answer is the person's next message.
+/// Questions Codex adds to a message. It does not wait: the answer is a message that names the question.
 pub(super) fn follow_up_questions(own: &str, params: &Value, runtime_gen: &str) -> Vec<TurnEvent> {
     let item = &params["item"];
     let id = item["id"].as_str().unwrap_or("message");
@@ -334,7 +334,7 @@ pub(super) fn follow_up_questions(own: &str, params: &Value, runtime_gen: &str) 
             .map(|label| json!({ "label": label })).collect();
         Some((text(question, "title")?, options))
     }).collect();
-    // The next message answers all of them, so they share a card. One card holds up to four.
+    // One message answers all of them, so they share a card. One card holds up to four.
     asked.chunks(4).enumerate().filter_map(|(index, asked)| {
         let request = format!("question:{id}:{index}");
         let questions: Value = asked.iter().enumerate().map(|(n, (prompt, options))| {
@@ -347,7 +347,7 @@ pub(super) fn follow_up_questions(own: &str, params: &Value, runtime_gen: &str) 
             kind: "question".to_owned(),
             status: "completed".to_owned(),
             data: json!({ "request": request, "questions": questions, "answer": null,
-                "runtimeGen": runtime_gen, "delivery": "follow_up", "bind": bind }),
+                "runtimeGen": runtime_gen, "delivery": "follow_up", "linked": true, "bind": bind }),
             native: Some(native(own, params, item)),
             images: Vec::new(),
         })

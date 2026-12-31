@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ArtifactItem, ThreadId } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { shortcutHint } from "../state/shortcuts.ts";
 import {
   activeTab,
@@ -36,7 +37,7 @@ function Launcher({ context, onOpen, onHide }: { context: PanelContext; onOpen: 
   const entries = PANEL_VIEWS.filter(entry => entry.available(context));
   const press = useRef<(event: KeyboardEvent) => void>(() => {});
   press.current = event => {
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || isEditing(event.target)) return;
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || composes(event) || isEditing(event.target)) return;
     if (document.querySelector('[aria-modal="true"], [role="menu"], [role="listbox"]')) return;
     const entry = entries.find(candidate => candidate.shortcut === event.key.toLowerCase());
     if (!entry) return;

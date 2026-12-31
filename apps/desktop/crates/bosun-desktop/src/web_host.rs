@@ -989,12 +989,21 @@ enum DesktopBridgeAction {
         thread_id: String,
         archived: bool,
     },
+    /// Stores a file as soon as it is added to a message, which then names it without its content.
+    UploadAttachment {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        attachment: BridgeAttachment,
+    },
     SendMessage {
         #[serde(rename = "threadId")]
         thread_id: String,
         text: String,
         #[serde(default)]
         attachments: Vec<BridgeAttachment>,
+        /// The follow-up question that it answers. Such a message has no attachments.
+        #[serde(default)]
+        answers: Option<serde_json::Value>,
     },
     Steer {
         #[serde(rename = "threadId")]
@@ -1002,6 +1011,8 @@ enum DesktopBridgeAction {
         text: String,
         #[serde(default)]
         attachments: Vec<BridgeAttachment>,
+        #[serde(default)]
+        answers: Option<serde_json::Value>,
     },
     QueueMessage {
         #[serde(rename = "threadId")]
@@ -1696,10 +1707,23 @@ async fn handle_bridge_action(
             thread_id,
             archived,
         },
+        DesktopBridgeAction::UploadAttachment { thread_id, attachment } => {
+            match to_pending_attachments(vec![attachment]) {
+                Ok(mut attachments) => ClientAction::UploadAttachment { thread_id, attachment: attachments.remove(0) },
+                Err(reason) => return write_invalid_attachment(stream, &reason).await,
+            }
+        }
+        DesktopBridgeAction::SendMessage { thread_id, text, answers: Some(answers), .. } => {
+            ClientAction::SendReply { thread_id, text, answers, steer: false }
+        }
+        DesktopBridgeAction::Steer { thread_id, text, answers: Some(answers), .. } => {
+            ClientAction::SendReply { thread_id, text, answers, steer: true }
+        }
         DesktopBridgeAction::SendMessage {
             thread_id,
             text,
             attachments,
+            answers: None,
         } => match to_pending_attachments(attachments) {
             Ok(attachments) => ClientAction::SendMessage {
                 thread_id,
@@ -1712,6 +1736,7 @@ async fn handle_bridge_action(
             thread_id,
             text,
             attachments,
+            answers: None,
         } => match to_pending_attachments(attachments) {
             Ok(attachments) => ClientAction::SteerMessage {
                 thread_id,

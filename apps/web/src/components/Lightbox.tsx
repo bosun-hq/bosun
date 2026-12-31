@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { formatBytes, type BosunDataSource } from "@bosun/client-core";
 
+import { composes } from "./composing.ts";
 import { saveBlob } from "../files/save.ts";
 import { useFlash } from "../markdown/CodeBlock.tsx";
 import type { Picture } from "../state/pictures.ts";
@@ -28,7 +29,7 @@ async function copyPicture({ blob }: Picture): Promise<void> {
 }
 
 /** The pictures of one message over the whole window: the next and the one before, larger and smaller, copy and save. */
-export function Lightbox({ shown, at, source, onClose }: { shown: readonly Shown[]; at: number; source: BosunDataSource; onClose: () => void }) {
+export function Lightbox({ shown, at, source, onClose }: { shown: readonly Shown[]; at: number; /** Without it there is nothing to save: the file is on this device. */ source?: BosunDataSource; onClose: () => void }) {
   const [index, setIndex] = useState(at);
   const [view, setView] = useState({ zoom: 1, x: 0, y: 0 });
   const [said, say] = useFlash<string>();
@@ -58,7 +59,7 @@ export function Lightbox({ shown, at, source, onClose }: { shown: readonly Shown
 
   const keys = useRef((_: KeyboardEvent) => {});
   keys.current = event => {
-    if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (composes(event) || event.metaKey || event.ctrlKey || event.altKey) return;
     const act = ({
       Escape: onClose, ArrowLeft: () => step(-1), ArrowRight: () => step(1),
       "+": () => zoomBy(1.25), "=": () => zoomBy(1.25), "-": () => zoomBy(0.8), 0: () => place(1, 0, 0),
@@ -122,9 +123,9 @@ export function Lightbox({ shown, at, source, onClose }: { shown: readonly Shown
         <ActionButton aria-label="复制图片" title="复制图片" onClick={() => copyPicture(picture).then(() => say("已复制图片"), () => say("无法复制"))}>
           <Icon name="copy" size={15} />
         </ActionButton>
-        <ActionButton aria-label="保存" title="保存" onClick={() => saveBlob(source, name, picture.blob).then(here => { if (here) say("已保存到“下载”"); }, () => say("保存失败"))}>
+        {source && <ActionButton aria-label="保存" title="保存" onClick={() => saveBlob(source, name, picture.blob).then(here => { if (here) say("已保存到“下载”"); }, () => say("保存失败"))}>
           <Icon name="download" size={15} />
-        </ActionButton>
+        </ActionButton>}
         <button type="button" aria-label="关闭" title="关闭" onClick={onClose}><Icon name="x" size={14} /></button>
       </div>
       <div className="lightbox__body">

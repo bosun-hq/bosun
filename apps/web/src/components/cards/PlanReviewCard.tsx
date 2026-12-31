@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import { PERMISSION_MODE_META, type PermissionMode, type PlanReviewItem } from "@bosun/client-core";
+import { keptValue, useKept } from "../../state/kept.ts";
 import { MarkdownBody } from "../MarkdownBody.tsx";
 import { Icon } from "../Icon.tsx";
 import { Menu } from "../Menu.tsx";
@@ -26,15 +27,15 @@ export function PlanReviewCard({ item, highlighted, onReview }: {
   onReview: (itemId: string, decision: PlanDecision) => Promise<void>;
 }) {
   const { id } = item;
-  const [feedback, setFeedback] = useState("");
+  const kept = `plan:${item.requestId ?? id}:`;
+  const [feedback, setFeedback] = useKept(`${kept}feedback`, "");
   // Only what the person changed is kept here, so that a new copy of the item changes nothing they did.
-  const [draft, setDraft] = useState<string[]>();
-  const [editing, setEditing] = useState(false);
-  const [chosen, setChosen] = useState<Record<string, string>>({});
+  const [draft, setDraft] = useKept<string[] | undefined>(`${kept}steps`, undefined);
+  const [editing, setEditing] = useKept(`${kept}editing`, false);
+  const [chosen, setChosen] = useKept<Record<string, string>>(`${kept}chosen`, {});
   const [menu, setMenu] = useState(false);
-  const [sending, setSending] = useState<"start" | "revise">();
-  const inFlight = useRef(false);
-  const [error, setError] = useState<string>();
+  const [sending, setSending] = useKept<"start" | "revise" | undefined>(`${kept}sending`, undefined);
+  const [error, setError] = useKept<string | undefined>(`${kept}error`, undefined);
   const modes = useRef<HTMLSpanElement>(null);
   const settled = useSettled(`${item.requestId ?? id}|${item.bindDigest ?? ""}`);
 
@@ -51,8 +52,7 @@ export function PlanReviewCard({ item, highlighted, onReview }: {
   const done = item.stepStates?.filter(state => state === "done").length ?? 0;
 
   const send = async (decision: PlanDecision) => {
-    if (inFlight.current) return;
-    inFlight.current = true;
+    if (keptValue(`${kept}sending`)) return;
     setSending(decision.start ? "start" : "revise");
     setError(undefined);
     try {
@@ -62,7 +62,6 @@ export function PlanReviewCard({ item, highlighted, onReview }: {
     } catch (reason) {
       setError(errorText(reason));
     } finally {
-      inFlight.current = false;
       setSending(undefined);
     }
   };
@@ -123,7 +122,7 @@ export function PlanReviewCard({ item, highlighted, onReview }: {
             const now = chosen[fork.id] ?? fork.chosen ?? fork.recommended ?? fork.options[0];
             return (
               <div key={fork.id} className="ask-options">
-                <p className="ask-question__prompt">{fork.question}</p>
+                <p className="ask-question__prompt">{/^d\d+$/i.test(fork.id) && <span className="qa__label">决策 {fork.id.toLowerCase()}：</span>}{fork.question}</p>
                 {waiting ? (
                   <div className="ask-choices">
                     {fork.options.map(option => (

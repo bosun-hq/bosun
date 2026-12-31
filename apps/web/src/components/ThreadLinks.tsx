@@ -16,6 +16,7 @@ import {
   type ThreadSummary,
   type WorkTaskStatus,
 } from "@bosun/client-core";
+import { composes } from "./composing.ts";
 import { SearchInput } from "./FormControls.tsx";
 import { useWorkTasks } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
@@ -112,7 +113,7 @@ export function LinkThreadsDialog({
   useModalFocus(dialog);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing) onClose();
+      if (e.key === "Escape" && !composes(e)) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

@@ -20,6 +20,8 @@ import { canBrowseFiles, pathInProject } from "../files/paths.ts";
 import { BrowserPanel, canShowServers } from "./BrowserPanel.tsx";
 import { DiffView, type DiffLayout } from "./DiffView.tsx";
 import { FilePanel } from "./FilePanel.tsx";
+import { mattersOf } from "../state/matters.ts";
+import { PlanPanel } from "./PlanPanel.tsx";
 import { PrPanel } from "./pr-panel/PrPanel.tsx";
 import { ActionButton } from "./kit.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
@@ -287,6 +289,16 @@ const view = <K extends PanelKind>(entry: PanelView<K>) => entry as unknown as P
 
 /** The views of 打开面板, in its order. A new view is one more entry. */
 export const PANEL_VIEWS: readonly PanelView[] = [
+  view({
+    kind: "plan",
+    label: "计划",
+    icon: "list",
+    shortcut: "l",
+    available: () => true,
+    count: ({ snapshot }) => mattersOf(snapshot.items).open.length,
+    open: ({ snapshot }) => ({ kind: "plan", threadId: snapshot.summary.id }),
+    View: PlanPanel,
+  }),
   view({
     kind: "browser",
     label: "浏览器",

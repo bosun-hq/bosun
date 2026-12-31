@@ -1,4 +1,4 @@
-//! Questions that the agent does not wait for. The person's next message is the answer.
+//! Questions that the agent does not wait for. A message of the person is the answer.
 
 use super::*;
 
@@ -19,8 +19,24 @@ pub(super) fn reply(questions: &[Value], answers: &BTreeMap<String, QuestionAnsw
     }
 }
 
-/// A follow-up question is open until the person's next message. The outcome of a subtask is no such message.
-pub(super) fn settle(timeline: &mut [TimelineItemView]) {
+/// The question that a message says it answers. Anything else in the field is not shown.
+pub(super) fn answers_of(data: &Value) -> Option<Value> {
+    let answers = &data["answers"];
+    (answers["question"].is_string() && answers["questions"].is_array() && answers["answer"].is_object()).then(|| answers.clone())
+}
+
+/// A follow-up question is open until a message answers it by its ID. The machines of before did not say which question a
+/// message answers: there the person's next message closes it. The outcome of a subtask is no such message.
+pub(super) fn settle(timeline: &mut [TimelineItemView], queued: &[QueuedMessageView]) {
+    let named: HashSet<String> = timeline
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItemView::UserMessage { answers, .. } => answers.as_ref(),
+            _ => None,
+        })
+        .chain(queued.iter().filter_map(|message| message.answers.as_ref()))
+        .filter_map(|answers| answers["question"].as_str().map(str::to_owned))
+        .collect();
     let mut replied = false;
     for item in timeline.iter_mut().rev() {
         match item {
@@ -28,11 +44,14 @@ pub(super) fn settle(timeline: &mut [TimelineItemView]) {
                 replied |= !id.starts_with("itm_task_result_");
             }
             TimelineItemView::QuestionCard {
+                id,
                 follow_up: true,
                 skipped: false,
                 answered,
+                linked,
+                resolved_at,
                 ..
-            } => *answered = replied,
+            } => *answered = resolved_at.is_some() || named.contains(id) || (!*linked && replied),
             _ => {}
         }
     }
@@ -43,7 +62,7 @@ mod tests {
     use super::*;
 
     fn message(id: &str) -> TimelineItemView {
-        TimelineItemView::UserMessage { id: id.into(), text: "x".into(), attachments: vec![], files: vec![], steer: false, via: None, ts_ms: 1 }
+        TimelineItemView::UserMessage { id: id.into(), text: "x".into(), attachments: vec![], files: vec![], steer: false, via: None, answers: None, ts_ms: 1 }
     }
 
     fn question(follow_up: bool) -> TimelineItemView {
@@ -61,12 +80,14 @@ mod tests {
             answered: true,
             skipped: false,
             follow_up,
+            linked: false,
+            resolved_at: None,
             ts_ms: 1,
         }
     }
 
     fn answered(mut timeline: Vec<TimelineItemView>) -> bool {
-        settle(&mut timeline);
+        settle(&mut timeline, &[]);
         timeline
             .iter()
             .any(|item| matches!(item, TimelineItemView::QuestionCard { answered: true, .. }))
@@ -78,6 +99,37 @@ mod tests {
         assert!(!answered(vec![question(true), message("itm_task_result_tsk_1.a1")]));
         assert!(answered(vec![question(true), message("itm_2")]));
         assert!(answered(vec![question(false)]));
+    }
+
+    #[test]
+    fn a_linked_question_is_open_until_a_message_names_it() {
+        let linked = || {
+            let mut item = question(true);
+            if let TimelineItemView::QuestionCard { linked, .. } = &mut item {
+                *linked = true;
+            }
+            item
+        };
+        let naming = |id: &str| {
+            let mut item = message("itm_2");
+            if let TimelineItemView::UserMessage { answers, .. } = &mut item {
+                *answers = answers_of(&json!({ "answers": { "question": id, "questions": [], "answer": {} } }));
+            }
+            item
+        };
+        assert!(!answered(vec![linked(), message("itm_2")]));
+        assert!(!answered(vec![linked(), naming("other")]));
+        assert!(answered(vec![linked(), naming("q")]));
+        // While the reply waits in the queue, too. Taken back, it answers nothing.
+        let waiting = QueuedMessageView {
+            id: "m".into(), text: "x".into(), attachment_count: 0, queued_at_ms: 2,
+            answers: Some(json!({ "question": "q" })),
+        };
+        let mut timeline = vec![linked()];
+        settle(&mut timeline, &[waiting]);
+        assert!(matches!(timeline[0], TimelineItemView::QuestionCard { answered: true, .. }));
+        settle(&mut timeline, &[]);
+        assert!(matches!(timeline[0], TimelineItemView::QuestionCard { answered: false, .. }));
     }
 
     #[test]

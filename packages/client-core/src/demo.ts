@@ -10,6 +10,8 @@ import { createDevice } from "@bosun/identity";
 import { b64u, ProtocolError, type FolderNavigation, type MachineTaskPolicy, type PermissionMode, type ProjectFolders, type TicketMark, type WorkspaceCleanupAfter, type WorkStatus } from "@bosun/protocol";
 import { stampReplacements, type MachineReplacementMap, type ReplacementChanges } from "./models/machine-roster.ts";
 import { formatClock } from "./models/format.ts";
+import type { UploadOptions } from "./models/attachment-uploads.ts";
+import { followUpReply, questionRecord, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -58,6 +60,7 @@ import type {
   PendingAttachment,
   ProjectInfo,
   QuestionAnswer,
+  QuestionReply,
   QuotaLimitItem,
   RuntimeId,
   RuntimeLabel,
@@ -2325,15 +2328,19 @@ export function deriveWebPushCekAndNonce(
 
   readonly sendsFiles = true;
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    await this.mover.deliver(threadId, target => this.receive(target, text, attachments));
+  async uploadAttachment(_threadId: ThreadId, _attachment: PendingAttachment, { onProgress }: UploadOptions = {}): Promise<void> {
+    onProgress?.(0.5);
   }
 
-  private async receive(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
+    await this.mover.deliver(threadId, target => this.receive(target, text, attachments, target === threadId ? answers : undefined));
+  }
+
+  private async receive(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
     const snap = this.getThreadOrThrow(threadId);
     const ts = this.now();
     if (this.machinesList.find(m => m.id === snap.summary.location.machineId)?.online === false) {
-      const message = { id: `cmd_${ts.toString(36)}_${this.waitingMessages(threadId).length}`, text, files: attachments?.length ?? 0, sentAt: ts };
+      const message = { id: `cmd_${ts.toString(36)}_${this.waitingMessages(threadId).length}`, text, files: attachments?.length ?? 0, sentAt: ts, ...(answers ? { answers } : {}) };
       this.waiting.set(threadId, [...this.waitingMessages(threadId), message]);
       this.emit({ type: "thread", threadId });
       return;
@@ -2344,6 +2351,7 @@ export function deriveWebPushCekAndNonce(
       md: text,
       ts,
       from: "这台设备",
+      ...(answers ? { answers } : {}),
       ...(attachments?.length
         ? {
             attachments: attachments.map(a => ({
@@ -2358,6 +2366,7 @@ export function deriveWebPushCekAndNonce(
           }
         : {}),
     });
+    settleFollowUps(snap.items, snap.queued);
     snap.summary.running = true;
     snap.summary.updatedAt = ts;
     snap.summary.unread = 0;
@@ -2423,7 +2432,7 @@ export function deriveWebPushCekAndNonce(
     this.streamTimers.push(timer);
   }
 
-  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
     const snap = this.getThreadOrThrow(threadId);
     const ts = this.now();
     snap.items.push({
@@ -2433,6 +2442,7 @@ export function deriveWebPushCekAndNonce(
       steer: true,
       ts,
       from: "插话 · 这台设备",
+      ...(answers ? { answers } : {}),
       ...(attachments?.length
         ? {
             attachments: attachments.map(a => ({
@@ -2441,10 +2451,12 @@ export function deriveWebPushCekAndNonce(
               bytes: a.bytes,
               kind: a.kind,
               mime: a.mime,
+              ...(a.previewUrl ? { previewUrl: a.previewUrl } : {}),
             })),
           }
         : {}),
     });
+    if (answers) settleFollowUps(snap.items, snap.queued);
     snap.summary.updatedAt = ts;
     this.recomputeSummary(snap);
     this.emit({ type: "thread", threadId });
@@ -2533,7 +2545,12 @@ export function deriveWebPushCekAndNonce(
     const snap = this.getThreadOrThrow(threadId);
     const item = snap.items.find(i => i.kind === "question" && i.id === itemId);
     if (!item || item.kind !== "question") return;
+    if (item.followUp && answer) {
+      const answers = { question: questionRecord(item), questions: item.questions.map(({ id, header, prompt }) => ({ id, header, prompt })), answer };
+      return sendFollowUpReply(this, threadId, snap.summary.running, followUpReply(item, answer), answers);
+    }
     const at = this.now();
+    item.resolvedAt = at;
     item.state = answer === null ? "skipped" : "answered";
     if (answer !== null) item.answer = answer;
     item.resolution = answer === null

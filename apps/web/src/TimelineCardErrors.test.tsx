@@ -107,7 +107,7 @@ describe("Refused card actions", () => {
     fireEvent.click(screen.getByRole("button", { name: "跳过" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("invalid_answer");
     fireEvent.click(screen.getByRole("radio", { name: "SQLite" }));
-    fireEvent.click(screen.getByRole("button", { name: "确定" }));
+    fireEvent.click(screen.getByRole("button", { name: "回答" }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(onAnswer.mock.calls).toEqual([
       ["req_1", null],
@@ -130,13 +130,13 @@ describe("Refused card actions", () => {
     const { rerender } = render(<QuestionCard item={question} onAnswer={onAnswer} />);
     expect(screen.getByText("用哪种颜色？")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "跳过" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "确定" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "回答" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("radio", { name: "蓝" }));
     expect(onAnswer).toHaveBeenLastCalledWith("q_follow", { c: { selected: ["蓝"], other: null } });
-    rerender(<QuestionCard key="again" item={question} onAnswer={onAnswer} />);
+    rerender(<QuestionCard key="again" item={{ ...question, id: "q_next" }} onAnswer={onAnswer} />);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "绿" } });
-    fireEvent.click(screen.getByRole("button", { name: "确定" }));
-    expect(onAnswer).toHaveBeenLastCalledWith("q_follow", { c: { selected: [], other: "绿" } });
+    fireEvent.click(screen.getByRole("button", { name: "回答" }));
+    expect(onAnswer).toHaveBeenLastCalledWith("q_next", { c: { selected: [], other: "绿" } });
   });
 
   it("shows an answered question with its answer, and one without a known answer only as answered", () => {

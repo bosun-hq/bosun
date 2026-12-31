@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { composes } from "./composing.ts";
 import { shortcutHint } from "../state/shortcuts.ts";
 import { otherTaskView } from "./OrchestrationMapView.tsx";
 import {
@@ -1184,7 +1185,7 @@ export function CommandPalette({
     const onWinEscape = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (e.key === "Escape") {
-        if (composingRef.current || e.isComposing || e.keyCode === 229) return;
+        if (composingRef.current || composes(e)) return;
         e.preventDefault();
         e.stopPropagation();
         if (filterOpen) {
@@ -1228,7 +1229,7 @@ export function CommandPalette({
   }, [open, filterOpen, closePalette]);
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (composingRef.current || composes(e)) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       const next = moveSelection(allKeys, selectedKey, 1);

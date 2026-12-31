@@ -375,7 +375,7 @@ export function NewThreadScreen({
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const [starting, setStarting] = useState<{ text: string; files: number } | null>(null);
+  const [starting, setStarting] = useState<{ text: string; files: readonly PendingAttachment[] } | null>(null);
   /** What the new thread is created with, whatever it is asked to do. */
   const threadInput = (title: string) => ({
     machineId: activeMachine!.id,
@@ -403,7 +403,7 @@ export function NewThreadScreen({
     setSent(true);
     checkTarget();
     onCreateState?.("creating");
-    setStarting({ text, files: attachments.length });
+    setStarting({ text, files: attachments });
     rememberModel(effectiveChoice!);
     workspace.remember();
     const id = await source.createThread({ ...threadInput(threadTitle(text, attachments)), text, attachments }).catch((err: unknown) => {
@@ -418,7 +418,7 @@ export function NewThreadScreen({
       return null;
     });
     if (id === null) return;
-    keepFirstMessage(id, text, attachments.length);
+    keepFirstMessage(id, text, attachments);
     onCreateState?.("done");
     if (mounted.current || !onCreatedLate) onCreated(id);
     else onCreatedLate(id, threadTitle(text, attachments));

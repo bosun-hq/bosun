@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FileNode } from "@bosun/client-core";
 import { PreferencesProvider } from "../state/preferences.tsx";
+import type { UploadAttachment } from "../state/attachment-uploads.ts";
 import { clearRecentFiles } from "../state/recent-files.ts";
 import { MobileComposer } from "./MobileComposer.tsx";
 import type { ProjectFiles } from "./useProjectFiles.ts";
@@ -12,7 +13,7 @@ const tree: FileNode[] = [
   { name: "README.md", path: "README.md", kind: "file" },
 ];
 
-function open(files: Partial<ProjectFiles> = {}, onSend = vi.fn(async () => {})) {
+function open(files: Partial<ProjectFiles> = {}, onSend = vi.fn(async () => {}), onUpload?: UploadAttachment) {
   render(
     <PreferencesProvider>
       <MobileComposer
@@ -25,6 +26,7 @@ function open(files: Partial<ProjectFiles> = {}, onSend = vi.fn(async () => {}))
         onModelChange={() => {}}
         onModeChange={() => {}}
         onSend={onSend}
+        onUpload={onUpload}
       />
     </PreferencesProvider>,
   );
@@ -88,5 +90,50 @@ describe("attachments in the composer", () => {
     expect(within(screen.getByTestId("attachment-tray")).getByRole("group")).toHaveTextContent("未发送");
     fireEvent.click(screen.getByRole("button", { name: /^移除附件/ }));
     expect(screen.queryByTestId("attachment-tray")).not.toBeInTheDocument();
+  });
+
+  it("uploads a pasted picture at once, tries again on request and sends it along", async () => {
+    let settle!: (error?: Error) => void;
+    const upload = vi.fn<UploadAttachment>(() => new Promise((resolve, reject) => { settle = error => (error ? reject(error) : resolve()); }));
+    const { input, type, onSend } = open({}, undefined, upload);
+    const file = new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
+    // The desktop web view hands it out only as an item.
+    fireEvent.paste(input, { clipboardData: { files: [], items: [{ kind: "file", getAsFile: () => file }], getData: () => "" } });
+    expect(upload).toHaveBeenCalledTimes(1);
+    const chip = screen.getByTestId("attachment-chip:shot.png");
+    expect(chip).toHaveAccessibleName(/上传中/);
+    settle(new Error("附件上传失败，请检查网络后重试。"));
+    expect(await screen.findByText("附件上传失败，请检查网络后重试。")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重新上传 shot.png" }));
+    expect(upload).toHaveBeenCalledTimes(2);
+    settle();
+    await waitFor(() => expect(chip).toHaveAccessibleName(/已上传/));
+    type("看这张图");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith("看这张图", [expect.objectContaining({ name: "shot.png", blob: file })]));
+    expect(upload).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops the upload of a file that is taken out", () => {
+    const upload = vi.fn<UploadAttachment>(() => new Promise(() => {}));
+    const { input } = open({}, undefined, upload);
+    fireEvent.paste(input, { clipboardData: { files: [new File(["x"], "a.log", { type: "text/plain" })], getData: () => "" } });
+    fireEvent.click(screen.getByRole("button", { name: "移除附件 a.log" }));
+    expect(upload.mock.calls[0]![1].signal!.aborted).toBe(true);
+    expect(screen.queryByTestId("attachment-tray")).not.toBeInTheDocument();
+  });
+});
+
+describe("Enter while an input method chooses words", () => {
+  it.each([
+    ["Chrome, during the composition", { isComposing: true, keyCode: 13 }],
+    ["Safari and the desktop app, after its end", { isComposing: false, keyCode: 229 }],
+  ])("does not send: %s", async (_, key) => {
+    const { input, type, onSend } = open();
+    type("这些 image");
+    fireEvent.keyDown(input, { key: "Enter", ...key });
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
   });
 });

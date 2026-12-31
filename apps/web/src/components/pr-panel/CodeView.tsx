@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { github, parseUnifiedDiffText, type UnifiedFileDiff } from "@bosun/client-core";
+import { composes } from "../composing.ts";
 import { DiffView } from "../DiffView.tsx";
 import { Icon } from "../Icon.tsx";
 import { CopyButton } from "../kit.tsx";
@@ -81,7 +82,7 @@ export function CodeView({ ctx }: { ctx: PrPanelContext }) {
   };
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || composes(event)) return;
       const target = event.target instanceof HTMLElement ? event.target : null;
       const inside = target !== null && root.current?.closest(".pr-panel")?.contains(target);
       if (!inside || target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.closest("[role=radiogroup], [role=tablist], [role=menu]")) return;

@@ -350,8 +350,10 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect((within(leftWorkspace).getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("父会话未发送草稿");
 
     // 6. Switching to another parent (`thr_kv_cache`) isolates right-split state (no child bleed from `thr_web_push`)!
+    // Its waiting question opens its own panel the first time.
     fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
-    expect(screen.queryByTestId("desktop-split-pane")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("subtask-right-pane")).not.toBeInTheDocument();
+    expect(screen.getByTestId("desktop-split-pane")).toHaveAttribute("data-view", "plan");
     fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_cors_check");
 
@@ -628,8 +630,8 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
           checkedPlans += 1;
         }
         if (item.kind === "question") {
-          const qHead = within(ws).getByTestId(`question-card-head:${item.id}`);
-          expect(qHead).toHaveTextContent(`提问 · ${item.machine}`);
+          // Its answer is given in the panel, and the conversation keeps its place.
+          expect(within(ws).getByTestId(`question-line:${item.id}`)).toHaveTextContent("等你回答");
           checkedQuestions += 1;
         }
         if (item.kind === "secret") {

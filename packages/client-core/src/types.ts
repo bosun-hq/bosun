@@ -1,3 +1,4 @@
+import type { UploadOptions } from "./models/attachment-uploads.ts";
 import type { ThreadChange } from "./models/thread-changes.ts";
 import type { MachineReplacementMap, ReplacementChanges } from "./models/machine-roster.ts";
 import type { RetryOffer } from "./models/task-offers.ts";
@@ -398,6 +399,7 @@ export interface WaitingMessage {
   failed?: boolean;
   /** Nobody can tell whether it arrived. It never counts as failed, and is only sent again by the person. */
   unknown?: boolean;
+  answers?: QuestionReply;
 }
 
 export interface AttachmentMeta {
@@ -472,6 +474,8 @@ export interface UserItem {
   from?: string;
   /** The artifact whose page sent it. */
   via?: { artifact: string; version: number };
+  /** The question that it answers, as its machine recorded it. */
+  answers?: QuestionReply;
   /** Set when the message is the outcome of a subtask, not something the user wrote. */
   subtaskResult?: { taskId: string; failed: boolean };
   run?: string;
@@ -683,6 +687,16 @@ export interface QuestionPrompt {
 
 export type QuestionAnswer = Record<string, { selected: string[]; other: string | null }>;
 
+/** Which question a message answers, and with what. */
+export interface QuestionReply {
+  /** The item of the question. */
+  question: string;
+  /** What was asked. The machine adds it to the message, so that it can be read without the question. */
+  questions: Pick<QuestionPrompt, "id" | "header" | "prompt">[];
+  /** Empty when the person rewrote the reply before it was sent. */
+  answer: QuestionAnswer;
+}
+
 export interface QuestionItem {
   kind: "question";
   id: string;
@@ -692,9 +706,19 @@ export interface QuestionItem {
   runtime: RuntimeLabel;
   questions: QuestionPrompt[];
   state: "waiting" | "answered" | "skipped";
-  /** The agent does not wait for it. The user's next message is the answer. */
+  /** The item in the thread's record, where `id` is the request. */
+  recordId?: string;
+  /** The agent does not wait for it. The answer is a message of the user. */
   followUp?: true;
+  /** Its machine ties the answer to it, so no other message closes it. Before that, the user's next message did. */
+  linked?: true;
   answer?: QuestionAnswer;
+  /** The message that certainly answers it. */
+  answeredBy?: string;
+  /** The message that came after it, where nobody can tell whether it is the answer. */
+  followedBy?: string;
+  /** When its machine noted the answer, or that it was closed. */
+  resolvedAt?: number;
   resolution?: string;
   ts: number;
 }
@@ -915,6 +939,7 @@ export interface QueuedMessage {
   attachments?: AttachmentMeta[];
   createdAt: number;
   replyToSubtaskId?: string;
+  answers?: QuestionReply;
 }
 
 export interface ThreadSnapshot {
@@ -1319,8 +1344,10 @@ export interface BosunDataSource {
 
   /** True when files sent with a message reach the machine. */
   readonly sendsFiles?: boolean;
-  sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
-  steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
+  /** Stores a file of a draft for its thread. The message that is sent with it then does not wait for the upload. */
+  uploadAttachment?(threadId: ThreadId, attachment: PendingAttachment, options?: UploadOptions): Promise<void>;
+  sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void>;
+  steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void>;
   queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
   editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void>;
   removeQueued(threadId: ThreadId, queuedId: string): Promise<void>;

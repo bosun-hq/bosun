@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { X } from "lucide-react";
+import { composes } from "./composing.ts";
 import { ActionForm } from "./kit.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 
@@ -28,7 +29,7 @@ export function TicketModal({
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) close();
+      if (e.key === "Escape" && !e.defaultPrevented && !composes(e)) close();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

@@ -139,7 +139,7 @@ import { secretTimes } from "./models/secret-times.ts";
 import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, PERMISSION_MODE_META, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
-import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, parseQuestionAnswer, questionRecord, readQuestionReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { answerChildApproval } from "./child-approval.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import {
@@ -208,6 +208,7 @@ import type {
   PlanReviewItem,
   QuestionAnswer,
   QuestionItem,
+  QuestionReply,
   RuntimeId,
   RuntimeLabel,
   SecretDelivery,
@@ -269,6 +270,7 @@ import {
   readProjectTicket, readThreadBrief, withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBriefEdit,
 } from "./models/thread-brief.ts";
 import { attachmentReadError, readStoredOrKept } from "./models/attachment-errors.ts";
+import { AttachmentUploads, attachmentUploadError, type UploadOptions } from "./models/attachment-uploads.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
 import { keepsLinks, linkCard, linkHalves, mergeThreadLinks, readThreadLinks, type ThreadLink } from "./models/thread-links.ts";
@@ -581,6 +583,12 @@ function parseMarkdownPlanSteps(markdown: string): string[] {
   return lines.length > 0 ? lines : (markdown.trim() ? [markdown.trim()] : []);
 }
 
+/** When the machine noted the answer to a question. */
+const readResolvedAt = (resolution: unknown): { resolvedAt?: number } => {
+  const { at } = (resolution ?? {}) as { at?: unknown };
+  return typeof at === "number" ? { resolvedAt: at } : {};
+};
+
 function parsePlanDecisions(raw: unknown, chosenMap?: Record<string, unknown>): PlanDecisionFork[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: PlanDecisionFork[] = [];
@@ -684,6 +692,7 @@ function recordBodyToTimelineItem(
         ),
         ...(data.delivery === "steer" ? { steer: true } : {}),
         ...(via ? { via: { artifact: via.artifact, version: via.version } } : {}),
+        ...readQuestionReply(data.answers),
         ...(typeof body.run === "string" ? { run: body.run } : {}),
         ...(opensTurn(body.item, body.status, data) ? { opensTurn: true as const } : {}),
         ...messageAttachments(data.attachments),
@@ -871,6 +880,8 @@ function recordBodyToTimelineItem(
         questions,
         state: qState,
         ...(data.delivery === "follow_up" ? { followUp: true as const } : {}),
+        ...(data.linked === true ? { linked: true as const } : {}),
+        ...readResolvedAt(data.resolution),
         ...(qState === "answered" && data.answer && typeof data.answer === "object" ? { answer: parseQuestionAnswer(data.answer) } : {}),
         ts,
       };
@@ -1284,7 +1295,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       /** Kept in the outbox and sent again under the same id after a reconnect. */
       durable: boolean;
       /** Set for a message, which may wait in the relay for a machine that is offline. */
-      message?: { target: string; threadId: ThreadId; text: string; files: number };
+      message?: { target: string; threadId: ThreadId; text: string; files: number; answers?: QuestionReply };
       /** The relay keeps the command for its target. */
       stored?: boolean;
       /** Set for a file read, whose content arrives in frames beside the result. */
@@ -2647,8 +2658,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     if (!command?.stored || !message || !this.hasPresenceRoster || this.onlineDevices.has(message.target)) return false;
     this.pendingCommands.delete(id);
     clearTimeout(command.timer);
-    const { threadId, text, files } = message;
-    this.waiting.push({ id, threadId, text, files, sentAt: Date.now() });
+    const { threadId, text, files, answers } = message;
+    this.waiting.push({ id, threadId, text, files, sentAt: Date.now(), ...(answers ? { answers } : {}) });
     command.resolve({});
     await this.saveWaiting(threadId);
     return true;
@@ -2671,7 +2682,9 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     if (!message || message.files > 0 || !this.mover.carriesOn(message.threadId, to)) return this.settleWaitingMessage(id, "failed");
     await this.settleWaitingMessage(id);
     void this.sendMessage(to, message.text).catch(async (err: unknown) => {
-      this.waiting.push({ ...message, threadId: to, ...(isOutcomeUnknown(err) ? { unknown: true } : { failed: true }) });
+      // The question stays in the old thread.
+      const { answers: _, ...rest } = message;
+      this.waiting.push({ ...rest, threadId: to, ...(isOutcomeUnknown(err) ? { unknown: true } : { failed: true }) });
       await this.saveWaiting(to);
     });
   }
@@ -4192,7 +4205,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       if (state !== "withdrawn") return false;
     } else {
       const data = (body.data ?? {}) as Record<string, unknown>;
-      const next = { id: body.item, text: typeof data.text === "string" ? data.text : "", createdAt: known?.createdAt ?? body.ts };
+      const next = { id: body.item, text: typeof data.text === "string" ? data.text : "", createdAt: known?.createdAt ?? body.ts, ...readQuestionReply(data.answers) };
       const firstOf = (id: string) => this.itemPositions.get(threadId)!.get(id)!.first;
       snap.queued = [...snap.queued.filter(entry => entry !== known), next]
         .sort((a, b) => compareReadPosition(firstOf(a.id), firstOf(b.id)));
@@ -4935,7 +4948,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         }
       }, options?.ackTimeoutMs ?? this.commandAckTimeoutMs);
       const message = body.op === "send" && threadId && typeof body.text === "string"
-        ? { target, threadId, text: body.text, files: Array.isArray(body.attachments) ? body.attachments.length : 0 }
+        ? { target, threadId, text: body.text, files: Array.isArray(body.attachments) ? body.attachments.length : 0, ...(body.answers ? { answers: body.answers as QuestionReply } : {}) }
         : undefined;
       this.pendingCommands.set(id, { resolve, reject, timer, durable: persistOutbox, ...(message ? { message } : {}), ...(options?.file ? { file: new FileResultCollector(envelope, options.file) } : {}) });
     });
@@ -4989,16 +5002,34 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   readonly sendsFiles = true;
 
+  private readonly uploads = new AttachmentUploads<BlobReference>();
+
+  private storeAttachment(threadId: ThreadId, file: Blob, options?: UploadOptions): Promise<BlobReference> {
+    return this.uploads.start(threadId, file, async () => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return this.storage.activeForUpload()
+        ? await this.storage.uploadBlob(bytes, options)
+        : await this.blobs.upload(this.threadDeleteSupported ? threadId : null, bytes, options);
+    });
+  }
+
+  async uploadAttachment(threadId: ThreadId, attachment: PendingAttachment, options?: UploadOptions): Promise<void> {
+    if (!attachment.blob) return;
+    try {
+      await this.storeAttachment(threadId, attachment.blob, options);
+    } catch (err) {
+      throw attachmentUploadError(err);
+    }
+  }
+
   private async uploadAttachments(threadId: ThreadId, attachments: PendingAttachment[] | undefined) {
     const refs = [];
-    for (const att of attachments ?? []) {
-      if (att.blob) {
-        const bytes = new Uint8Array(await att.blob.arrayBuffer());
-        const ref = this.storage.activeForUpload()
-          ? await this.storage.uploadBlob(bytes)
-          : await this.blobs.upload(this.threadDeleteSupported ? threadId : null, bytes);
-        refs.push({ id: att.id, name: att.name, mime: att.mime, ...ref });
-      }
+    for (const { id, name, mime, blob } of attachments ?? []) {
+      if (!blob) continue;
+      // An upload that went wrong in the meantime gets one more try with the message.
+      const early = await this.uploads.find(threadId, blob)?.catch(() => undefined);
+      const ref = early ?? await this.storeAttachment(threadId, blob).catch(err => { throw attachmentUploadError(err); });
+      refs.push({ id, name, mime, ...ref });
     }
     return refs.length ? { attachments: refs } : {};
   }
@@ -5013,20 +5044,22 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     return run;
   }
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
     await this.mover.deliver(threadId, async target => {
       await this.signDispatchAndAwaitAck(this.writerOf(target), {
         op: "send",
         thread: target,
         delivery: "new",
         text,
+        // A thread that was moved leaves its questions behind.
+        ...(answers && target === threadId ? { answers } : {}),
         ...await this.uploadAttachments(target, attachments),
         ...this.projectContexts.forMessage(target),
       }, target);
     });
   }
 
-  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[], answers?: QuestionReply): Promise<void> {
     await this.mover.deliver(threadId, async (target, moved) => {
       // The run this was meant for ended with the move.
       const delivery = moved ? { delivery: "new" } : { delivery: "steer", expectedRun: this.activeRunOf(target) };
@@ -5035,6 +5068,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         thread: target,
         ...delivery,
         text,
+        ...(answers && target === threadId ? { answers } : {}),
         ...await this.uploadAttachments(target, attachments),
         ...this.projectContexts.forMessage(target),
       }, target);
@@ -5114,10 +5148,12 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     const item = snap?.items.find((i): i is QuestionItem =>
       i.kind === "question" && (i.id === itemId || i.requestId === itemId),
     );
-    if (item?.followUp) {
-      if (answer) await sendFollowUpReply(this, threadId, snap!.summary.running, followUpReply(item, answer));
-      return;
+    if (item?.followUp && answer) {
+      const answers = { question: questionRecord(item), questions: item.questions.map(({ id, header, prompt }) => ({ id, header, prompt })), answer };
+      return sendFollowUpReply(this, threadId, snap!.summary.running, followUpReply(item, answer), answers);
     }
+    // Only a machine that ties answers to their question can close one that nothing waits for.
+    if (item?.followUp && !item.linked) return;
     await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
       op: "answer",
       thread: threadId,
