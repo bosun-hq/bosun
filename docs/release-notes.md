@@ -3,7 +3,10 @@
 ## Unreleased
 
 - One API accepts 10,000 WebSocket connections and 30,000 messages per second by default, instead of 128 and 1000. `BOSUN_API_MAX_CONNECTIONS` and the new `BOSUN_API_MESSAGES_PER_SECOND` change that.
-- A message on the web says 已发送 as soon as the service keeps it. It used to say 正在发送… until the machine had answered, which takes several times as long. On every device, 正在发送… appears only when sending takes longer than a second.
+- A file that Codex writes is shown while Codex writes it, with its name and the lines so far. It used to say 继续思考中 until the whole file was written.
+- The four conversations used last on a machine keep Codex or Claude running for 30 minutes after a turn instead of 5, so their next message does not wait for a start. What a turn asks other machines for is asked while the agent starts.
+- From the moment a message is stored, 思考中 stands under it until the agent shows something. A start that takes longer than 3 seconds says what it waits for.
+- A message on the web and in the desktop app says 已发送 as soon as the service keeps it. It used to say 正在发送… until the machine had answered, which takes several times as long. On every device, 正在发送… appears only when sending takes longer than a second.
 - Everything in a conversation that waits for you, a question, an approval, a plan or a key, is named in a line under the header (需要你) that stays in view and counts along. Each opens in the new panel 计划 on the right, or as a page on the phone. The panel also shows the current plan with its steps, the tasks and agents of the conversation, its pull requests, and what was decided and is over. It opens by itself the first time a question waits, and closing it answers nothing.
 - An answered question is one message on the right, with the question and the answer together, and it is copied and quoted as a whole. The place where it was asked keeps one line that leads there. While it waits, that place shows the question and what can be picked, with a button to answer.
 - An ordinary message no longer closes a question that an agent asked along the way. The answer names its question, on every device and after a restart. This needs Bosun of this version on the machine of the conversation. A reply of before is shown as the answer only if its text can be nothing else.

@@ -104,6 +104,12 @@ pub fn build_codex_app_server_args() -> Vec<String> {
     args.extend([
         "-c".to_owned(),
         "features.hooks=false".to_owned(),
+        // Codex says what it writes to a file while it writes it, not only at the end. It warns the person about
+        // every feature that is not finished.
+        "-c".to_owned(),
+        "features.apply_patch_streaming_events=true".to_owned(),
+        "-c".to_owned(),
+        "suppress_unstable_features_warning=true".to_owned(),
         "-c".to_owned(),
         "web_search=disabled".to_owned(),
         "-c".to_owned(),
@@ -370,6 +376,42 @@ fn codex_file_changes(item: &Value) -> Value {
         }
     }
     changes
+}
+
+/// The patches that the model is still writing, with the size that was shown last. Codex sends each one again
+/// twice a second, whole, so it is only passed on when it has grown by a quarter.
+#[derive(Default)]
+struct Written(HashMap<String, usize>);
+
+impl Written {
+    fn update(&mut self, call_id: &str, changes: Value, started: bool) -> Option<TurnEvent> {
+        let call_id = call_id.to_owned();
+        let size = changes.to_string().len();
+        match self.0.get_mut(&call_id) {
+            Some(shown) if size < *shown + *shown / 4 => return None,
+            Some(shown) => *shown = size,
+            None if started => {}
+            None if changes.as_array().is_none_or(Vec::is_empty) => return None,
+            None => {
+                self.0.insert(call_id.clone(), size);
+                return Some(TurnEvent::ToolCallStarted {
+                    call_id,
+                    name: "fileChange".to_owned(),
+                    kind: "file_change".to_owned(),
+                    input: json!({ "changes": changes }),
+                });
+            }
+        }
+        Some(TurnEvent::FileChangeUpdated { call_id, changes })
+    }
+
+    /// Codex starts to apply a patch: one that is shown already gets its final text.
+    fn finish(&mut self, event: &mut TurnEvent) {
+        let TurnEvent::ToolCallStarted { call_id, input, .. } = event else { return };
+        if self.0.remove(call_id).is_some() {
+            *event = TurnEvent::FileChangeUpdated { call_id: std::mem::take(call_id), changes: input["changes"].take() };
+        }
+    }
 }
 
 fn is_codex_image_gen_extension(item: &Value) -> bool {
@@ -2044,6 +2086,7 @@ impl CodexProcess {
             let mut reasoning_started_at_ms: HashMap<String, i64> = HashMap::new();
             let mut ended_reasoning: HashSet<String> = HashSet::new();
             let mut started_tool_items: HashSet<String> = HashSet::new();
+            let mut written = Written::default();
             let mut native_turn_id: Option<String> = None;
             let mut task_calls: HashMap<String, Value> = HashMap::new();
             let mut external_calls = HashMap::new();
@@ -2159,6 +2202,7 @@ impl CodexProcess {
                         reasoning_started_at_ms.clear();
                         ended_reasoning.clear();
                         started_tool_items.clear();
+                        written = Written::default();
                         native_turn_id = params
                             .pointer("/turn/id")
                             .and_then(Value::as_str)
@@ -2368,10 +2412,14 @@ impl CodexProcess {
                     }
                     "item/fileChange/patchUpdated" => {
                         if let Some(call_id) = params["itemId"].as_str() {
-                            events.push(TurnEvent::FileChangeUpdated {
-                                call_id: call_id.to_owned(),
-                                changes: codex_file_changes(&params),
-                            });
+                            let mut changes = codex_file_changes(&params);
+                            // While Codex writes them, the paths are still as the model names them.
+                            for change in changes.as_array_mut().into_iter().flatten() {
+                                if let Some(path) = change["path"].as_str() {
+                                    change["path"] = json!(reader_cwd.join(path).to_string_lossy());
+                                }
+                            }
+                            events.extend(written.update(call_id, changes, started_tool_items.contains(call_id)));
                         }
                     }
                     "thread/compacted" => compaction_noted = true,
@@ -2409,6 +2457,9 @@ impl CodexProcess {
                 // can backfill `duration_ms` and synthesize missing `ToolCallStarted` when a
                 // read-only sandboxed command fails immediately without an `item/started`.
                 for ev in &mut events {
+                    if method == "item/started" {
+                        written.finish(ev);
+                    }
                     match ev {
                         TurnEvent::ReasoningStarted {
                             item_id,
@@ -2468,6 +2519,7 @@ impl CodexProcess {
                     reader_turn_gen.fetch_add(1, Ordering::SeqCst);
                     reasoning_started_at_ms.clear();
                     started_tool_items.clear();
+                    written = Written::default();
                     native_turn_id = None;
                     task_calls.clear();
                     external_turn_thread = None;
@@ -3445,6 +3497,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_patch_is_shown_while_the_model_writes_it() {
+        let changes = |lines: usize| json!([{ "path": "/w/doc.md", "kind": "add", "diff": "a line\n".repeat(lines) }]);
+        let mut written = Written::default();
+        assert!(written.update("c1", json!([]), false).is_none());
+        let Some(TurnEvent::ToolCallStarted { name, input, .. }) = written.update("c1", changes(0), false) else {
+            panic!("the file is named at once");
+        };
+        assert_eq!((name.as_str(), &input["changes"]), ("fileChange", &changes(0)));
+        let shown = (1..=2000).filter(|lines| written.update("c1", changes(*lines), true).is_some()).count();
+        assert!((10..40).contains(&shown), "{shown}");
+
+        let start = |id: &str| TurnEvent::ToolCallStarted {
+            call_id: id.into(), name: "fileChange".into(), kind: "file_change".into(), input: json!({ "changes": changes(2000) }),
+        };
+        let (mut same, mut other) = (start("c1"), start("c2"));
+        written.finish(&mut same);
+        written.finish(&mut other);
+        assert!(matches!(same, TurnEvent::FileChangeUpdated { call_id, changes: last } if call_id == "c1" && last == changes(2000)));
+        assert!(matches!(other, TurnEvent::ToolCallStarted { .. }));
     }
 
     #[cfg(unix)]
