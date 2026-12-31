@@ -59,12 +59,12 @@ const Counts = ({ added, removed }: { added: number; removed: number }) => (
 );
 
 /** One changed file. It opens to the lines that would be merged, which the worktree of the subtask has. */
-function ChangedFile({ source, child, base, head, path, added, removed, conflicts }: {
-  source: BosunDataSource; child: ThreadId | undefined; base: string | undefined; head: string | undefined; path: string; added: number; removed: number; conflicts: boolean;
+function ChangedFile({ source, child, base, head, path, added, removed, conflicts, blocked }: {
+  source: BosunDataSource; child: ThreadId | undefined; base: string | undefined; head: string | undefined; path: string; added: number; removed: number; conflicts: boolean; blocked: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const file = useMemo(() => ({ path, kind: "update" as const }), [path]);
-  const counts = <>{conflicts && <span className="stage__conflict">有冲突</span>}<Counts added={added} removed={removed} /></>;
+  const counts = <>{conflicts && <span className="stage__conflict">{blocked ? "挡住了合并" : "有冲突"}</span>}<Counts added={added} removed={removed} /></>;
   if (!child || !base || !source.workspaceDiff) {
     return <li><span className="stage__file"><span className="stage__path truncate" title={path}><bdi>{path}</bdi></span>{counts}</span></li>;
   }
@@ -93,7 +93,7 @@ function Files({ task, integration, source }: { task: SubtaskItem; integration: 
         <Counts added={added} removed={removed} />
       </div>
       <ul>
-        {shown.map(file => <ChangedFile key={file.path} source={source} child={task.childThreadId} base={base} head={head} conflicts={conflicts.includes(file.path)} {...file} />)}
+        {shown.map(file => <ChangedFile key={file.path} source={source} child={task.childThreadId} base={base} head={head} conflicts={conflicts.includes(file.path)} blocked={integration.reason === "target_dirty"} {...file} />)}
       </ul>
       {files.length > FILES && <button type="button" className="ask__plain" aria-expanded={all} onClick={() => setAll(on => !on)}>{all ? "收起" : `显示全部 ${files.length} 个`}</button>}
       {(all || files.length <= FILES) && count > files.length && <small>另外 {count - files.length} 个文件没有列出。</small>}
@@ -174,7 +174,7 @@ export function SubtaskStage({ task, siblings, source, inPanel = false, actions 
       )}
       {said && <p>{said}</p>}
       {unlisted.length > 0 && (
-        <ul className="stage__conflicts" aria-label="有冲突的文件">{unlisted.map(path => <li key={path}>{path}</li>)}</ul>
+        <ul className="stage__conflicts" aria-label={integration?.reason === "target_dirty" ? "挡住合并的文件" : "有冲突的文件"}>{unlisted.map(path => <li key={path}>{path}</li>)}</ul>
       )}
       {integration && <Review task={task} integration={integration} title={siblings.find(other => other.id === integration.review?.task)?.title} />}
       {integration && <Files source={source} task={task} integration={integration} />}

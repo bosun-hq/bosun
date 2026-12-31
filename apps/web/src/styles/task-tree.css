@@ -1,0 +1,24 @@
+/* What a task made, hanging from its status icon by a thin line. */
+.task-tree { --tree-icon: 8px; --tree-up: 26px; list-style: none; min-width: 0; margin: 0; padding: 0 8px 8px 36px; display: flex; flex-direction: column; gap: 8px; }
+.task-tree > li { position: relative; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+/* The end of the line is a curve to the middle of the row, and it goes on straight to the rows below. */
+.task-tree > li::before, .task-tree > li:not(:last-child)::after { content: ""; position: absolute; left: calc(var(--tree-icon) - 29px); border-left: 1.5px solid var(--fill-strong); pointer-events: none; }
+.task-tree > li::before { top: -8px; bottom: 50%; width: 16px; border-bottom: 1.5px solid var(--fill-strong); border-bottom-left-radius: 8px; }
+.task-tree > li:first-child::before { top: calc(var(--tree-up) * -1); }
+.task-tree > li:not(:last-child)::after { top: 50%; bottom: 0; margin-top: -8px; }
+.task-tree .bosun-pr-row { height: 24px; font-size: 13px; line-height: 20px; }
+.bosun-pr-row__state::before { content: "— "; color: var(--helper); }
+.bosun-pr-row__state--checks_failed { color: var(--danger); }
+
+.task-file { width: 112px; height: 72px; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 8px; overflow: hidden; border: 1px solid var(--hairline); border-radius: 8px; background: var(--surface); text-align: left; }
+button.task-file:hover { border-color: var(--border); background: var(--fill-weak); }
+button.task-file:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.task-file > b { flex-shrink: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 11px; line-height: 14px; font-weight: 500; color: var(--title); }
+.task-file > small:not(#_) { overflow: hidden; overflow-wrap: anywhere; font-size: 10px; line-height: 12px; color: var(--description); }
+.task-file > small[data-text] { mask-image: linear-gradient(#000 40%, transparent); }
+.task-tree__more { font-size: 12px; line-height: 16px; color: var(--description); }
+
+@media (max-width: 767px) {
+  .task-tree .bosun-pr-row { height: 36px; }
+}
+.task-tree > li:has(> .task-file) { column-gap: 8px; }

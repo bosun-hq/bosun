@@ -165,7 +165,17 @@ export function latestLine(md: string): string {
   return stripMarkdown((report ? said[0] : said.at(-1)) ?? parts[0] ?? md);
 }
 
-/** The outcome of a subtask, on two lines. A press opens the subtask. It reaches the agent as a message, but the user did not write it. */
+const TITLE_LENGTH = 40;
+
+/** A task is often named by its whole instruction. The first thing it says is enough to know it by. */
+export function shortTitle(title: string): string {
+  const words = stripMarkdown(title);
+  const sentence = /^.*?(?:[。！？；]|[.!?;](?=\s|$))/.exec(words)?.[0] ?? words;
+  const part = sentence.length > TITLE_LENGTH ? /^.{8,}?(?=[，：]|[,:]\s)/.exec(sentence)?.[0] ?? sentence : sentence;
+  return part.replace(/[。；;.]$/, "") || title;
+}
+
+/** The outcome of a subtask, as a message under the name of the subtask. A press opens the subtask. It reaches the agent as a message, but the user did not write it. */
 export function TaskResult({ item, md, original, task, phone = false, onOpenThread }: {
   item: UserItem;
   md: string;
@@ -185,22 +195,21 @@ export function TaskResult({ item, md, original, task, phone = false, onOpenThre
   const state = task?.state === "declined" ? "已拒绝" : task?.state === "not_started" ? "未启动" : task?.state === "cancelled" ? "已取消" : failed ? "没有完成" : "完成";
   const place = task ? [task.machine, task.runtime].filter(Boolean).join(" · ") : "";
   const toggle = open ? "收起结果" : "展开结果";
+  const press = opens ?? (() => setOpen(!open));
   return (
     <section className="task-result" data-testid={`task-result:${item.id}`} aria-label={`子任务：${title} · ${state}`} {...on}>
       {menu}
+      <button
+        type="button" className="task-result__from" title={title}
+        aria-label={opens ? `打开子任务：${title}` : `${toggle}：${title}`} {...(opens ? {} : { "aria-expanded": open, "aria-controls": detail })}
+        onClick={press}
+      >
+        <Icon name="message" size={14} />
+        <span className="truncate">{shortTitle(title)}</span>
+        <span className="task-result__state" data-failed={failed || undefined}>{state}</span>
+      </button>
       <div className="task-result__row">
-        <button
-          type="button" className="task-result__open" title={title}
-          aria-label={opens ? `打开子任务：${title}` : `${toggle}：${title}`} {...(opens ? {} : { "aria-expanded": open, "aria-controls": detail })}
-          onClick={opens ?? (() => setOpen(!open))}
-        >
-          {task ? <RuntimeLogo runtime={task.runtime} size={16} /> : <Icon name="branch" size={16} />}
-          <span className="task-result__text">
-            <span className="task-result__title">{title}</span>
-            <span className="task-result__latest">{latestLine(md) || "没有返回内容"}</span>
-          </span>
-          <span className="ask__badge" data-tone={failed ? "danger" : "success"}>{state}</span>
-        </button>
+        {!open && <p className="task-result__latest" onClick={press}>{latestLine(md) || "没有返回内容"}</p>}
         <button type="button" className="msg-action" aria-label={toggle} title={toggle} aria-expanded={open} aria-controls={detail} onClick={() => setOpen(!open)}>
           <Icon name="chevron-down" size={14} />
         </button>

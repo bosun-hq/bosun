@@ -21,11 +21,11 @@
 .plan-panel__sum { padding-bottom: 12px; font-size: 12px; line-height: 16px; color: var(--description); font-variant-numeric: tabular-nums; }
 .plan-panel__empty { padding: 48px 16px; text-align: center; color: var(--description); }
 .plan-group > .steps { padding: 8px 0; }
-.plan-group { min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 12px 0; border-top: 1px solid var(--hairline); }
-.plan-panel > .plan-group:first-child { border-top: 0; padding-top: 0; }
+.plan-group { min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 12px 0; }
+.plan-panel > .plan-group:first-child { padding-top: 0; }
 .plan-group > h3, .plan-group__fold { min-height: 24px; margin: 0; display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--title); }
 .plan-group > h3 > span { font-weight: 400; color: var(--description); }
-.plan-group__fold { min-height: 32px; margin: 0 -8px; padding: 0 8px; border-radius: 8px; font-weight: 500; color: var(--subtitle); font-variant-numeric: tabular-nums; }
+.plan-group__fold { min-height: 32px; margin: 0 -8px; padding: 0 8px; align-self: flex-start; gap: 4px; border-radius: 8px; font-weight: 400; color: var(--description); font-variant-numeric: tabular-nums; }
 .plan-group__fold:hover { background: var(--fill-weak); }
 .plan-group__fold > svg, .plan-matter__arrow { transition: transform 200ms ease-out; color: var(--description); }
 .plan-group__fold[aria-expanded="true"] > svg, .plan-matter__head[aria-expanded="true"] > .plan-matter__arrow { transform: rotate(90deg); }
@@ -49,7 +49,8 @@
 
 .plan-task { min-width: 0; margin: 0 -8px; border-radius: 8px; }
 .plan-task time { flex-shrink: 0; font-size: 12px; color: var(--description); white-space: nowrap; }
-.plan-task__body { min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 0 8px 12px 34px; overflow-wrap: anywhere; }
+.plan-task__what > strong { display: block; white-space: nowrap; text-overflow: ellipsis; }
+.plan-task__body { min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 0 8px 12px 36px; overflow-wrap: anywhere; }
 [data-testid="plan-done"] .plan-task__what > strong { font-weight: 400; color: var(--subtitle); }
 .plan-stages { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; line-height: 18px; color: var(--helper); }
 .plan-stages > li { display: inline-flex; align-items: center; gap: 6px; }

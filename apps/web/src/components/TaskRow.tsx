@@ -42,7 +42,7 @@ export function PullRequestLink({ pr, threadId, inThread }: { pr: WorkTaskPullRe
         {pr.state === "merged" ? <GitMerge size={14} strokeWidth={2} /> : <GitPullRequest size={14} strokeWidth={2} />}
       </span>
       <span className="tabular bosun-pr-row__number">#{pr.number}</span>
-      {pr.state && <span className="truncate">{PULL_REQUEST_STATE_LABEL[pr.state]}</span>}
+      {pr.state && <span className={`truncate bosun-pr-row__state bosun-pr-row__state--${pr.state}`}>{PULL_REQUEST_STATE_LABEL[pr.state]}</span>}
     </GitHubAnchor>
   );
 }

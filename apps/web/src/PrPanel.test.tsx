@@ -188,9 +188,9 @@ describe("GitHub links", () => {
     child.summary.pullRequest = snapshot.summary.pullRequest!;
     delete snapshot.summary.pullRequest;
     openThread();
-    fireEvent.click(document.querySelector(".subtask-card__prs a")!);
+    fireEvent.click(document.querySelector(".subtask-card .task-tree a")!);
     expect(await screen.findByTestId("pr-title")).toHaveTextContent("Web Push");
-    expect(document.querySelector(".subtask-card__prs a")).toBeInTheDocument();
+    expect(document.querySelector(".subtask-card .task-tree a")).toBeInTheDocument();
   });
 
   it("go to GitHub where the machine cannot read it", () => {

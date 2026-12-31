@@ -1139,7 +1139,6 @@ a:focus-visible,
   background: var(--surface);
   border: 1px solid var(--hairline);
   border-radius: 16px;
-  box-shadow: var(--shadow-default);
 }
 
 .section-label {
@@ -2169,7 +2168,6 @@ a:focus-visible,
   border: 1px solid var(--hairline);
   background: var(--surface);
   --conversation-bg: var(--surface);
-  box-shadow: var(--shadow-default);
 }
 
 /* The terminal is a card of its own under the thread. */
@@ -5079,18 +5077,17 @@ button.status-list__line:hover,
   border-radius: 16px;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
   transition: border-color 140ms var(--ease-move), box-shadow 140ms var(--ease-move);
 }
 
 .composer-box--focus-pulse {
   border-color: var(--composer-focus-border);
-  box-shadow: 0 0 0 3px var(--composer-focus-ring), 0 2px 6px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 0 0 3px var(--composer-focus-ring);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .composer-box--focus-pulse {
-    box-shadow: 0 0 0 2px var(--composer-focus-ring), 0 1px 2px rgba(0, 0, 0, 0.04);
+    box-shadow: 0 0 0 2px var(--composer-focus-ring);
   }
 }
 
@@ -6949,7 +6946,6 @@ button.file-card:hover:not(:disabled) {
   border-radius: 16px;
   background: var(--surface);
   border: 1px solid var(--hairline);
-  box-shadow: var(--shadow-default);
   color: var(--title);
   display: inline-flex;
   align-items: center;
@@ -8001,7 +7997,6 @@ button.file-card:hover:not(:disabled) {
   border: 1px solid var(--hairline);
   background: var(--surface);
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .bosun-task-row {
@@ -9019,7 +9014,8 @@ pre.bosun-server-preview__frame {
   content: "";
   position: absolute;
   left: -18px;
-  top: 0;
+  /* The curve paints the start of the line. */
+  top: 10px;
   bottom: 0;
   width: 1.5px;
   background: var(--fill-strong);
@@ -11334,7 +11330,6 @@ pre.bosun-server-preview__frame {
   border: 1px solid var(--hairline);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-default);
   overflow: hidden;
 }
 
@@ -11415,7 +11410,6 @@ pre.bosun-server-preview__frame {
   border: 1px solid var(--border);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-default);
   transition: border-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
 }
 

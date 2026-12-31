@@ -10,7 +10,6 @@
   border-radius: 24px;
   border: 1px solid var(--hairline);
   background: var(--surface);
-  box-shadow: var(--shadow-default);
 }
 
 /* The corners cut the content off here, so that the edge outside of it can be reached. */
@@ -39,14 +38,12 @@
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
   border-right: 0;
-  box-shadow: none;
 }
 
 .bosun-desktop-workspace-row--split > .bosun-split-pane {
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
   border-left: 1px solid var(--hairline);
-  box-shadow: none;
 }
 
 .bosun-desktop-workspace-row--split > .bosun-split-pane > :last-child {
@@ -77,6 +74,7 @@
   width: min(var(--panel-width, 440px), 100% - 40px);
   border-width: 0 0 0 1px;
   border-radius: 0;
+  box-shadow: var(--shadow-modal);
 }
 
 .bosun-split-pane--drawer > :last-child {
@@ -104,15 +102,18 @@
   transition: background-color 100ms var(--ease-out), width 100ms var(--ease-out), left 100ms var(--ease-out);
 }
 
-.panel-edge:hover::after,
+.panel-edge:hover::after {
+  background: color-mix(in srgb, var(--ring) 40%, transparent);
+}
+
 .panel-edge:focus-visible::after {
-  background: var(--border);
+  background: var(--ring);
 }
 
 .panel-edge[data-dragging]::after {
   left: 1.5px;
   width: 2px;
-  background: var(--input-border-hover);
+  background: var(--ring);
 }
 
 .panel-edge:focus-visible {

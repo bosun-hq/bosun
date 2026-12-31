@@ -51,7 +51,7 @@ When this summary and a detailed file disagree, the detailed file wins.
 1. One visual focus per screen.
 2. Color means something: primary = main action or selection, status colors = status, data colors = data series. Everything else is neutral.
 3. Hierarchy comes from text color and weight first, size second.
-4. Layers are separated by lightness and a 1px border, never by glow or colored shadow.
+4. Layers are separated by lightness and a 1px border. Only what floats over the page (menus, dialogs, toasts) has a shadow. Content of a conversation is rows on the page, not framed cards.
 5. Copy states facts. Numbers carry units and a comparison.
 
 ## Color
@@ -126,7 +126,7 @@ Expose these as semantic tokens (CSS variables or utility classes) and consume o
 - **Badge**: only for states that need attention. Tinted `-bg`, `-border`, `-fg` of one status color, short text, optional 12px icon.
 - **Chip**: neutral `fill` background for categories, repos and tags. Dashed border for fallback or inherited values. Monospace for IDs.
 - **Count**: a plain number in `text-description`. No colored pill.
-- **Card**: surface, `border-light`, default shadow, 16px radius. Header 48px with a 16px muted icon; body padding 16px; footer separated by `border-light`.
+- **Card**: `fill-weak` without a border, or `surface` with `border-light`; 12–16px radius, never a shadow. Header 48px with a 16px muted icon; body padding 16px; footer separated by `border-light`.
 - **Input**: 8px radius, `border` that darkens on hover, a 2px focus ring in `focus` color with a 2px gap.
 - **Empty state**: centered, a muted icon, one sentence saying what's missing and one action. Same restraint as the filled state.
 - **Toast**: bottom center, surface with popover shadow, one status icon, one sentence.

@@ -22,13 +22,14 @@ import { SecretCard } from "./cards/SecretCard.tsx";
 import { Icon } from "./Icon.tsx";
 import { Button } from "./kit.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
-import { folds } from "./Messages.tsx";
+import { folds, latestLine, shortTitle } from "./Messages.tsx";
 import { SubtaskMoveNotes } from "./SubtaskMoves.tsx";
 import { SubtaskRetryDialog } from "./SubtaskRetryDialog.tsx";
 import { stageLook, SubtaskStage } from "./SubtaskStages.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
-import { EarlierAttempts, PullRequestLink } from "./TaskRow.tsx";
+import { EarlierAttempts } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
+import { outputsOf, TaskTree } from "./TaskTree.tsx";
 import "../styles/subtask-card.css";
 
 const LOOK: Readonly<Record<SubtaskState, { label: string; tone: CardTone; ring: CardTone }>> = {
@@ -179,6 +180,15 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
   const calls = ask !== undefined || asks.length > 0 || requests.length > 0 || work.status === "needs_you" || state === "waiting_input" || state === "waiting_approval" || state === "failed" || state === "not_started" || look.tone === "danger" || offline;
   const unfolded = !(folded ?? !calls);
 
+  const title = shortTitle(task.title);
+  const newest = latestLine(asks.length > 0 ? bodyOf({ ...task, state: "running" }) : bodyOf(task));
+  const words = (
+    <>
+      <strong className="truncate">{title}</strong>
+      <small className="truncate"><span className="ask__state" data-tone={look.tone} data-testid={`subtask-state:${id}`}>{look.label}</span>{newest && !unfolded && ` · ${newest}`}</small>
+    </>
+  );
+
   const run = async (name: string, action: () => Promise<void>) => {
     if (doing) return;
     setDoing(name);
@@ -228,17 +238,17 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
       <header className="subtask-card__line">
         <TaskStatusIcon status={work.status} size={16} />
         {childId
-          ? <button type="button" className="subtask-card__title" title={task.title} data-testid={`task-open:${id}`} onClick={() => onOpen(task)}>{task.title}</button>
-          : <strong className="subtask-card__title" title={task.title}>{task.title}</strong>}
-        {!unfolded && work.pullRequests.map(pr => <PullRequestLink key={pr.url} pr={pr} threadId={childId} inThread={child?.summary.parentThreadId} />)}
-        {!unfolded && <small className="truncate subtask-card__where">{task.machine}</small>}
-        <span className="ask__state" data-tone={look.tone} data-testid={`subtask-state:${id}`}>{look.label}</span>
+          ? <button type="button" className="subtask-card__text" title={task.title} aria-label={`打开子任务：${title}`} data-testid={`task-open:${id}`} onClick={() => onOpen(task)}>{words}</button>
+          : <div className="subtask-card__text" title={task.title}>{words}</div>}
+        <time className="tabular">{formatRelativeTime(task.updatedAt)}</time>
         <button type="button" className="subtask-card__fold" aria-label={unfolded ? "收起子任务" : "展开子任务"} aria-expanded={unfolded} data-testid={`subtask-fold:${id}`} onClick={() => setFolded(unfolded)}>
           <Icon name="chevron-right" size={14} />
         </button>
       </header>
+      <TaskTree pullRequests={work.pullRequests} files={outputsOf(source, childId)} threadId={childId} inThread={child?.summary.parentThreadId} />
       {unfolded && <div className="ask__body">
-        <small className="truncate subtask-card__meta">{[task.machine, task.runtime, place, work.code, formatRelativeTime(task.updatedAt), shownBeside && "正在右侧显示"].filter(Boolean).join(" · ")}</small>
+        <small className="truncate subtask-card__meta">{[task.machine, task.runtime, place, work.code, shownBeside && "正在右侧显示"].filter(Boolean).join(" · ")}</small>
+        {title !== task.title && <p className="subtask-card__whole">{task.title}</p>}
         {offline && <small data-testid={`subtask-target-offline:${id}`}>执行机离线{machine?.lastSeenAt ? ` · 最后在线 ${formatRelativeTime(machine.lastSeenAt)}` : ""}</small>}
         {text && (
           <div className="task-result__body" data-testid={`subtask-body:${id}`} data-folded={(folds(text) && !open) || undefined}>
@@ -275,19 +285,6 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
           </div>
         )}
         <SubtaskStage task={task} siblings={siblings} source={source} inPanel actions={decides && buttons} />
-        {work.pullRequests.length > 0 && (
-          <div className="subtask-card__prs">
-            {work.pullRequests.map((pr, index) => (
-              <React.Fragment key={pr.url}>
-                <span
-                  className={`bosun-pr-connector${work.status === "running" || pr.state === "checks_running" ? " bosun-pr-connector--active" : ""}`}
-                  style={{ "--rows-below": work.pullRequests.length - 1 - index } as React.CSSProperties} aria-hidden="true"
-                />
-                <PullRequestLink pr={pr} threadId={childId} inThread={child?.summary.parentThreadId} />
-              </React.Fragment>
-            ))}
-          </div>
-        )}
         {buttons.length > 0 && !decides && <div className="ask__row" data-testid={`subtask-actions:${id}`}>{buttons}</div>}
         {context && canSeeContext && <SentContext childId={childId!} source={source} />}
         {error && <p className="ask__error" role="alert" data-testid={`task-action-error:${id}`}>{error}</p>}
