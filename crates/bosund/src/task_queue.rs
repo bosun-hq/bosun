@@ -25,6 +25,7 @@ use crate::task_outcome::{self, Contract};
 use crate::task_mcp::{next_attempt_id, PreparedSpawnEntry};
 use crate::task_attachments;
 use crate::task_carry;
+use crate::task_integration::{self, Level};
 use crate::task_refs;
 use crate::task_store;
 use crate::thread_ops::{permission_mode_wire_str, profile_for_runtime};
@@ -59,6 +60,12 @@ pub(crate) struct Delegation {
     /// Names the current run of attempts to the user's decision about its failed starts.
     #[serde(default = "new_chain")]
     pub(crate) chain: String,
+    /// The user let this stage start, where a thread asks before each one.
+    #[serde(default)]
+    pub(crate) may_start: bool,
+    /// The commit that the target machine is known to have for this attempt.
+    #[serde(default)]
+    pub(crate) base_sent: Option<String>,
 }
 
 pub(crate) fn new_chain() -> String {
@@ -146,6 +153,7 @@ pub(crate) fn stage(shared: &EngineShared, orch: &Orchestrator, batch: &[Delegat
         let task = &d.entry.task_id;
         shared.task_store.put(task_store::DELEGATION, task, d).map_err(store_failed)?;
         shared.task_store.put(task_store::STAGED, task, d).map_err(store_failed)?;
+        task_integration::staged(shared, d);
     }
     Ok(())
 }
@@ -155,6 +163,34 @@ pub(crate) fn delegation(shared: &EngineShared, task: &str) -> Option<Delegation
         error!(task, error = %err, "failed to read a task's delegation");
         None
     })
+}
+
+/// An attempt that was not sent yet.
+pub(crate) fn waiting(shared: &EngineShared, task: &str) -> Option<Delegation> {
+    shared.task_store.get(task_store::STAGED, task).unwrap_or_else(|err| {
+        error!(task, error = %err, "failed to read a waiting task");
+        None
+    })
+}
+
+fn change_waiting(shared: &EngineShared, task: &str, attempt: &str, edit: impl FnOnce(&mut Delegation)) -> Result<(), &'static str> {
+    let _turn = shared.task_queue.lock().unwrap();
+    let mut d = waiting(shared, task).filter(|d| d.entry.attempt_id == attempt).ok_or("closed")?;
+    edit(&mut d);
+    shared.task_store.put(task_store::STAGED, task, &d).map_err(|_| "unavailable")
+}
+
+/// The user lets a held stage start.
+pub(crate) fn let_start(shared: &EngineShared, task: &SubtaskRecord) -> Result<(), &'static str> {
+    match change_waiting(shared, &task.task_id, &task.attempt_id, |d| d.may_start = true) {
+        // Another device was faster.
+        Err("closed") if !task.state.is_unsent() => Ok(()),
+        result => result,
+    }
+}
+
+pub(crate) fn base_sent(shared: &EngineShared, task: &str, attempt: &str, base: &str) {
+    let _ = change_waiting(shared, task, attempt, |d| d.base_sent = Some(base.to_owned()));
 }
 
 fn forget_staged(shared: &EngineShared, task: &str) {
@@ -222,7 +258,10 @@ pub(crate) fn advance(shared: &EngineShared, quiet: &HashSet<String>) -> HashMap
         let deps: Vec<SubtaskRecord> =
             d.entry.resolved_deps.iter().filter_map(|id| orch.get_task(id)).collect();
         let names = |list: Vec<&SubtaskRecord>| list.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>();
-        let unfinished: Vec<_> = deps.iter().filter(|t| t.state != TaskState::Done).collect();
+        let unfinished: Vec<_> = deps
+            .iter()
+            .filter(|t| t.state != TaskState::Done || !task_integration::lets_start(shared, &d, t))
+            .collect();
         if !unfinished.is_empty() {
             let failed: Vec<_> = deps
                 .iter()
@@ -238,6 +277,13 @@ pub(crate) fn advance(shared: &EngineShared, quiet: &HashSet<String>) -> HashMap
             if let Some(rec) = orch.set_waiting(&task, state, Waiting { blocked_by, ..Default::default() }) {
                 emit_task_card_if_tracked(shared, &orch, &rec);
                 shared.task_wait_notify.notify_waiters();
+            }
+            continue;
+        }
+        if !deps.is_empty() && !d.may_start && task_integration::level(shared, &d.parent_thread) == Level::Each {
+            let waiting = Waiting { held: true, ..Default::default() };
+            if let Some(rec) = orch.set_waiting(&task, TaskState::Blocked, waiting) {
+                emit_task_card_if_tracked(shared, &orch, &rec);
             }
             continue;
         }
@@ -260,12 +306,37 @@ pub(crate) fn advance(shared: &EngineShared, quiet: &HashSet<String>) -> HashMap
             }
             d.entry.effective_mode = PermissionMode::strictest(d.entry.effective_mode, mode);
         }
-        let text = if d.include_results && !deps.is_empty() {
+        // The commit is only known now, and another machine may have to get it first.
+        let mut unready = None;
+        if d.entry.late_base {
+            match task_integration::late_base(shared, &d) {
+                Ok(base) => d.entry.base = Some(base),
+                Err(refusal) => unready = Some(refusal),
+            }
+        }
+        if unready.is_none() && d.entry.has_stages() && !d.entry.is_local {
+            let base = d.entry.base.clone().unwrap_or_default();
+            match task_integration::base_is_there(shared, &d, &base) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let waiting = Waiting { sends_base: true, ..Default::default() };
+                    if let Some(rec) = orch.set_waiting(&task, TaskState::Blocked, waiting) {
+                        emit_task_card_if_tracked(shared, &orch, &rec);
+                    }
+                    continue;
+                }
+                Err(refusal) => unready = Some(refusal),
+            }
+        }
+        let mut text = if d.include_results && !deps.is_empty() {
             dependency_text(&d.entry.text, &deps)
         } else {
             d.entry.text.clone()
         };
-        let sent = if text.len() > crate::task_mcp::MAX_SPAWN_TEXT_BYTES {
+        text.extend(task_integration::review_note(shared, &d));
+        let sent = if let Some(refusal) = unready {
+            Err(refusal)
+        } else if text.len() > crate::task_mcp::MAX_SPAWN_TEXT_BYTES {
             Err(("too_large", "The task and its dependency results are too large".to_owned()))
         } else if d.entry.not_after_ms.is_some_and(|exp| Utc::now().timestamp_millis() > exp) {
             Err(("expired", "Subtask authorization expired before dispatch".to_owned()))
@@ -578,6 +649,10 @@ fn delegation_of(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecor
             attachments: Vec::new(),
             attachments_of: None,
             handoff: None,
+            integrate: false,
+            reviews: None,
+            late_base: false,
+            names_base: false,
             not_after_ms: None,
             raw_peers: Vec::new(),
             raw_deps: Vec::new(),
@@ -593,6 +668,8 @@ fn delegation_of(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecor
         sent_text: None,
         failed_starts: 0,
         chain: new_chain(),
+        may_start: false,
+        base_sent: None,
     })
 }
 
@@ -635,7 +712,11 @@ pub(crate) fn next_attempt(
     }
     e.has_peer_inventory = shared.peer_inventories.lock().unwrap().contains_key(&e.target);
     if let Some(text) = change.text {
-        e.text = text;
+        e.text = if e.integrate { task_integration::with_commit_note(&text) } else { text };
+    }
+    if change.by_user && e.integrate && e.base.is_some() {
+        // The user signs for the commit that the card names.
+        e.late_base = false;
     }
     if let Some(mode) = change.mode {
         e.effective_mode = mode;
@@ -648,6 +729,9 @@ pub(crate) fn next_attempt(
     e.not_after_ms = None;
     d.seq = Utc::now().timestamp_micros();
     d.sent_text = None;
+    d.base_sent = None;
+    // Whoever runs it again has decided that it may start.
+    d.may_start = change.by_user;
     if change.by_user {
         d.user_retries += 1;
     }

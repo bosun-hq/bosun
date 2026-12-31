@@ -20,6 +20,8 @@ export type Step =
   | { approve: string }
   /** Read a file, whose SHA-256 becomes `$digest`. */
   | { digest: string }
+  /** Run a command in the folder of the thread. What it prints becomes `$out`. */
+  | { sh: string }
   /** Start a command that outlives this process unless its whole group is stopped. */
   | { background: true };
 
@@ -35,6 +37,7 @@ if (import.meta.main) {
   const send = (message: object) => process.stdout.write(JSON.stringify(message) + "\n");
   let tools: { url: string; headers: Record<string, string> } | undefined;
   let thread = "";
+  let folder = process.cwd();
   let turns = 0;
   let active: { id: string; steers: string[]; interrupted: boolean } | undefined;
   let requests = 0;
@@ -123,6 +126,12 @@ if (import.meta.main) {
       } else if ("hold" in step) await wait(() => existsSync(join(control, step.hold)));
       else if ("digest" in step) {
         vars.digest = new Bun.CryptoHasher("sha256").update(readFileSync(fill(step.digest) as string)).digest("hex");
+      } else if ("sh" in step) {
+        const who = ["-c", "user.name=Child", "-c", "user.email=child@example.test"];
+        const done = Bun.spawnSync(["sh", "-ec", `git() { command git ${who.join(" ")} "$@"; }\n${step.sh}`], { cwd: folder });
+        vars.out = done.stdout.toString().trim();
+        log({ event: "sh", thread, text: step.sh, result: { code: done.exitCode, out: vars.out, err: done.stderr.toString() } });
+        if (done.exitCode) { error = { message: done.stderr.toString() || "command failed" }; break; }
       } else if ("sleep" in step) await Bun.sleep(step.sleep);
       else if ("steer" in step) {
         await wait(() => live.steers.length > 0);
@@ -172,6 +181,7 @@ if (import.meta.main) {
         }
         const server = params.config?.["mcp_servers.bosun"];
         if (server) tools = { url: server.url, headers: server.http_headers };
+        folder = params.cwd ?? folder;
         thread = params.threadId ?? "native-" + crypto.randomUUID();
         log({ event: message.method, thread });
         reply({ thread: { id: thread } });

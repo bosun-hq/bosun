@@ -276,6 +276,9 @@ pub struct ThreadProjectView {
     /// The ticket that this thread was started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_id: Option<String>,
+    /// When its machine asks about the stages of its subtasks: `each`, `merge` or `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages: Option<String>,
     /// On a main chat: each `project_ticket` as recorded, with the time in `ts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tickets: Vec<serde_json::Value>,

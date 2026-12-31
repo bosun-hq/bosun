@@ -602,6 +602,7 @@ pub async fn start_daemon(
         browser_shares: Arc::clone(&browser_shares),
         task_store: Arc::clone(&task_store),
         task_queue: Mutex::new(()),
+        integrations: Default::default(),
         peer_answers: Mutex::new(HashMap::new()),
         decision_outbox: Default::default(),
         commands: Arc::new(Commands::new(CommandLedger::open(&paths.commands_db)?)),
@@ -830,6 +831,7 @@ pub async fn start_daemon(
                     _ = shutdown.wait_for(|stop| *stop) => break,
                 }
                 crate::task_queue::advance(&shared, &Default::default());
+                shared.integrations.poke();
                 if let Some(orch) = shared.current_orchestrator().filter(|_| !shared.is_stopping()) {
                     crate::task_peers::deliver_waiting(&shared, &orch);
                     crate::task_watch::check_targets(&shared, &orch, &mut away);
@@ -838,6 +840,7 @@ pub async fn start_daemon(
             }
         });
     }
+    crate::task_integration::spawn(&shared, shutdown_rx.clone());
     {
         let shared = Arc::clone(&shared);
         let mut shutdown = shutdown_rx.clone();
@@ -1562,6 +1565,7 @@ pub(crate) struct EngineShared {
     pub(crate) task_store: Arc<TaskStore>,
     /// Held while tasks move from waiting to sent.
     pub(crate) task_queue: Mutex<()>,
+    pub(crate) integrations: crate::task_integration::Integrations,
     /// Callers waiting for another machine's answer, by command id.
     pub(crate) peer_answers: Mutex<HashMap<String, crate::peer_commands::Waiter>>,
     pub(crate) decision_outbox: Arc<crate::decision_outbox::DecisionOutbox>,
@@ -2617,7 +2621,7 @@ impl EngineShared {
             body["op"].as_str(),
             Some(
                 "task_ack" | "read_ref" | "project_threads" | "project_context" | "project_links" | "project_recall"
-                    | "project_decision"
+                    | "project_decision" | "task_commits" | "task_base"
             )
         );
         if is_sent_once {
@@ -4919,6 +4923,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
             && crate::thread_move::may_run(&self.shared, thread_id)
             && !self.shared.worktree_is_gone(thread_id)
             && !self.shared.is_checking_out(thread_id)
+            && !self.shared.integrations.holds(thread_id)
     }
 
     fn dispatch_turn<'a>(
@@ -5006,6 +5011,7 @@ impl EngineTurnDispatcher {
             if !crate::thread_move::may_run(&self.shared, thread_id)
                 || self.shared.worktree_is_gone(thread_id)
                 || self.shared.is_checking_out(thread_id)
+                || self.shared.integrations.holds(thread_id)
             {
                 return DispatchOutcome::RetryLater("thread_held".into());
             }
@@ -11519,6 +11525,7 @@ fn build_discovery_inventory_with_extras(
         "taskUserRetry": true,
         "pauseActions": true,
         "taskRefCopies": true,
+        "taskIntegration": crate::task_integration::git_can_merge(),
         "threadFork": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
@@ -12115,6 +12122,7 @@ pub(crate) mod tests {
     mod codex_turns;
     mod repeats;
     mod split_work;
+    mod stages;
 
     use super::*;
     use crate::crypto::open_command;
@@ -13378,6 +13386,7 @@ pub(crate) mod tests {
             "threadDeletion",
             "taskOrchestrationV1",
             "taskProfileChildren",
+            "taskIntegration",
             "taskUserRetry",
             "pauseActions",
             "taskRefCopies",

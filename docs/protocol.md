@@ -96,6 +96,8 @@ Kinds map one-to-one to T3 turn items (`orchestrationV2.ts`), so the T3 importer
 `parent` is set for subtask threads. A task that no thread asked for (`bosund task spawn` without `--parent`)
 has no `parent`: its header names `task` and `attempt` itself, and clients list it like any other thread. `continues` is the id of the thread this one carries on from
 another machine (§5.17). It tells where the thread came from and proves nothing about the other thread.
+`stages` is `each`, `merge` or `auto`: how often the stages of the thread's subtasks ask the person (§8.10). An
+absent or unknown value means `merge`.
 
 `profile` is present only on a thread that runs under a native-mediated
 execution profile (§5.3): the closed object
@@ -1714,6 +1716,11 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `task_decide` | `task`, `attempt`, `request`, `spawnDigest`, `decision` (`accept` \| `decline`), `remember`?, `profile`? | Resolves a `pending_policy` attempt (§8.6). Client op, sensitive. |
 | `task_reopen` | `thread`, `task`, `attempt`, `chain`, `origin: "user"` | Reopens the exact tripped task on the parent writer (§8.8). Client op, sensitive. |
 | `task_retry` | `thread`, `task`, `attempt`, `action`, `mode`, `origin: "user"`, `to`? (`{ target, project, runtime }`), `carry`? (`{ pauseId, boundary: { epoch, seq, hash }, excerpt? }`) | Starts one new attempt of the exact ended attempt, in a new child thread, with the action the parent writer published on the task card (§8.8). With `to`, reassigns a paused or given-up attempt; `carry` takes its context and requires `to` (§8.8). Client op, sensitive. |
+| `task_integrate` | `thread`, `task`, `attempt`, `action` (`merge` \| `return` \| `start`), `origin: "user"`; `head` and `target` for `merge` and `return`; `reason` for `return` | Merges the commits of a subtask into the branch of its parent thread, sends them back, or lets a held stage start (§8.10). Client op, sensitive. |
+| `task_stages_set` | `thread`, `level` (`each` \| `merge` \| `auto`), `origin: "user"` | Sets how often the stages of a thread's subtasks ask the person (§8.10). Client op, sensitive. |
+| `task_commits` | `task`, `attempt`, `known` | Machine-to-machine: asks for the state of a subtask's worktree and the commits that the parent's machine lacks (§8.10). |
+| `task_base` | `project`, `commit`, `known` \| `bundle` | Machine-to-machine: asks whether the target has the commit a stage starts from, or hands it over (§8.10). |
+| `task_merged` | `task`, `attempt`, `head` | Machine-to-machine: tells the target that the subtask's commits are merged (§8.10). |
 | `capture_ref` | `thread`, `epoch`, `item`, `sourceEpoch`, `sourceSeq`, `type`, `range` or `selection` | Captures a verified timeline selection at its owning writer (#225). |
 | `thread_runtime_switch` | `thread`, `expectedRuntimeEpoch`, `runtime`, `model`?, `effort`?, `fast`?, `profile`?, `pauseId`? | Select a different runtime for the next turn (§10.3). `profile` is required toward a runtime that runs under one (§5.3). Client op. |
 | `thread_recall_grant` | `thread`, `runtimeEpoch`, `scope`, `expiresAt` | Authorize broader recall for the current session (§10.3). Client op. |
@@ -1779,7 +1786,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `thread_link`, `thread_brief_set`, `project_ticket_set`, `project_ticket_close`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `thread_link`, `thread_brief_set`, `project_ticket_set`, `project_ticket_close`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_integrate`, `task_stages_set`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -2990,6 +2997,10 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
   for a breaker that is not open, `busy` for absent end proof, and the
   authenticated identity outcomes above. A repeat under the same
   `(from, id)` returns the saved result without issuing another attempt.
+- `task_integrate` returns `accepted: applied` with the parent `thread`. Its
+  own rejections are in §8.10. `stale` is new: the commits or the branch are
+  no longer those the person looked at. `task_stages_set` returns
+  `accepted: applied` with `thread`, or `invalid` or `unknown_thread`.
 - `task_retry` returns `accepted: applied` with the parent `thread`.
   After the authenticated identity outcomes above, checks run in this
   order and the first failure is returned: `invalid` (malformed body,
@@ -6125,10 +6136,12 @@ or refuse attachment of the task tools.
 Bosun orchestration v1
 Follow system instructions and the user's explicit directions before this guidance.
 Child completion wakes you. Yield and do not poll.
-A child must not spawn another task.
+Respect depth and permission bounds when delegating subtasks.
 Keep secrets out of task text and schemas.
+To get a credential, call request_secret. Never ask for one in a message.
 A failed check is a result. Report it with the outcome.
 If you are the parent, fix small findings yourself.
+For work in stages, set integrate on each task that changes code, add a second task with reviews for a check by another agent, and let later stages depend on the first. Bosun merges the commits into your branch after the reviews pass and the user agrees, and tells you. Do not merge them yourself.
 ```
 
 The block has lower priority than system instructions and explicit user
@@ -6170,8 +6183,8 @@ A mode is never widened (hard rule 4).
 | Tool | Input | Result |
 |---|---|---|
 | `list_targets` | `{}` | `{ machines: [{ device, name, online, lastSeen, runtimes: [{ id, models, loggedIn, limited }], projects: [{ id, name, remote? }], policy: "accept" \| "ask" \| "reject" \| "unknown" }] }`, from verified discovery records (§11.5). `policy` is the target's published decision toward this machine (§8.6). The calling machine is listed too. A runtime that runs only under a profile (§5.3) is listed only when the target advertises `taskProfileChildren: true` and that runtime's subtask profile in `runtimes[].profiles`, lists a project, publishes a decision of `ask` or `accept` for the source and has no known cap below `approval_required`; its entry adds `profile` (the profile id) and `userApproval: true`, meaning a spawn to it waits for a client's approval in the calling thread where the thread's mode asks (Profile subtasks below). |
-| `spawn_task` | `{ target, project, runtime, model?, mode?, text, refs?, attachments?, dependsOn?, include?, isolation?, workspace?, base?, returns? }` | `{ task, attempt, state }`, returned at once. The work proceeds asynchronously (§8.1). `project` must be a published target project id. See §8.4.1 for isolation, §8.5 for dependencies, §8.7 for structured results and §8.8 for queueing. |
-| `task_status` | `{ tasks: [task…] (1–32), wait?: { until: "any" \| "all", timeoutSec } }` | `{ tasks: [{ task, attempt, state, reason?, pending?, limit?, result?, resultFormat?, resultOverflow?, failure?, thread, blockedBy?, supersedes?, isolation?, breaker?, queue?, lifecycle?, delivered, reread?, updatedAt }], timedOut? }`. The new fields use the card shapes in §§8.7–8.8. `thread` is null until a child thread id has been assigned. |
+| `spawn_task` | `{ target, project, runtime, model?, mode?, text, refs?, attachments?, dependsOn?, include?, isolation?, workspace?, base?, returns?, integrate?, reviews? }` | `{ task, attempt, state }`, returned at once. The work proceeds asynchronously (§8.1). `project` must be a published target project id. See §8.4.1 for isolation, §8.5 for dependencies, §8.7 for structured results, §8.8 for queueing and §8.10 for `integrate` and `reviews`. `spawn_tasks` takes up to 32 such entries as `tasks`, each with an optional `clientKey` that `dependsOn` and `reviews` of the same call can name. |
+| `task_status` | `{ tasks: [task…] (1–32), wait?: { until: "any" \| "all", timeoutSec } }` | `{ tasks: [{ task, attempt, state, reason?, pending?, limit?, result?, resultFormat?, resultOverflow?, failure?, thread, blockedBy?, supersedes?, isolation?, breaker?, queue?, lifecycle?, integration?, delivered, reread?, updatedAt }], timedOut? }`. The new fields use the card shapes in §§8.7–8.8 and 8.10. A stage that waits for the person to let it start has `reason: "waits_for_user"`. `thread` is null until a child thread id has been assigned. |
 | `submit_task_result` | `{ result }` (one JSON value) | `{ accepted: true }` or the bounded validation error in §8.7. Available only to the structured child. |
 | `send_to_task` | `{ task, text, refs?, delivery: "queue" \| "steer", expectedRun? }` | `{ task, attempt, run?, outcome }`, where `outcome` is the target's §5.5 result: `queued`, `dispatched`, or a rejection such as `stale_run`, `limited` or `busy`, or `indeterminate: delivery_unknown`. A relay receipt is never reported as delivery. `steer` requires `expectedRun`, the attempt's current run as last reported, and follows §5.2 `send` (`stale_run`, then an offer to queue). It never answers a `question` (§8.3). |
 | `cancel_task` | `{ task, reason? }` | Cancels the current attempt (§8.1a), or a blocked or queued parent-only task (§§8.5 and 8.8), and returns its state. |
@@ -6195,6 +6208,7 @@ A mode is never widened (hard rule 4).
   - the final `text`, including materialized dependency results (§8.5);
   - `refs` and attachment metadata;
   - for spawn or retry, the resolved `workspace`, pinned `base` when present, and exact `returns` when present;
+  - for spawn, `integrate` and `reviews` when present (§8.10). Their base is not known yet and is not shown;
   - for `send_to_task`, the exact `attempt`, `run` and `delivery`.
 
   The request is bound with `bind` and `runtimeGen` exactly as in §3.3 and §5.3.
@@ -6369,6 +6383,9 @@ returns `not_started` with `reason: "invalid_base"`. The target cannot
 fall back to its own HEAD. Explicit `isolation` is mutually exclusive with
 the legacy MCP `workspace` and `base` inputs. Calls using only the legacy
 inputs keep the §5.11 defaults. Shared isolation carries no base.
+A task with `integrate` or `reviews`, and one that depends on an `integrate`
+task, always runs in a worktree whose base is chosen when the task is sent,
+not at spawn admission (§8.10).
 `shared` always means the target machine's registered checkout of the spawn's `project`, never the parent's directory. A parent running in a worktree (owned or attached) on the same machine therefore gets a child in the registered checkout. Explicit `isolation: "worktree"` pins the parent's actual HEAD, including an attached worktree's HEAD, as the child's base; uncommitted parent changes do not transfer.
 
 **Exact start.** A `task_spawn` with `orchestrationVersion: 3` requires an exact start. It is version 1 with `workspace: "worktree"` and `base` a full lowercase object ID (§5.11), and it may name `profile` under version 2's rules. Lifecycle and acknowledgement are version 1's; failed starts are as in §8.8. The target records the start handoff only after a final check, made after the runtime session is prepared, with nothing awaited between the check's last observation and the handoff. The check is a sequence of observations made one after another: the attempt's own registered, unlocked worktree is on its branch; `HEAD` is the commit `base` names; `git status --porcelain=v2 --untracked-files=all --ignore-submodules=none` reports no entry; and no index entry carries the assume-unchanged or skip-worktree flag. Each fact holds when it is observed. The check does not freeze the worktree: a change that another process makes while the check runs is outside what it detects. For example, a switch to a different clean commit after `HEAD` was read leaves the check passing, and the attempt starts from that commit. The target runs the same check after every provisioning of the attempt, including after a restart or a deferred launch. An observed difference ends the attempt `not_started` with `conflict`. A check that cannot complete, or that finds a hidden index entry, ends it with `unavailable`. A sparse checkout that leaves tracked files out has such entries; one whose patterns include every tracked file does not, and starts. A check that is temporarily blocked defers the launch, and the attempt ends `expired` if it is never unblocked before its deadline. Neither outcome resets or removes the worktree, and its later cleanup follows this section. Ignored files, checkout filters and line-ending conversion follow the repository's configuration. Every other worktree attempt starts only when `HEAD` is observed at the resolved base at each provisioning.
@@ -6429,7 +6446,7 @@ A task can wait for other tasks of the same parent thread before it is sent. Dep
   - A new task whose dependencies are not all `done` starts in `blocked`, with `blockedBy`.
   - If any dependency is already failed, the new task starts in `blocked_failed`.
   - Cancelling a parent-only task moves it straight to `cancelled`. This is an exception to §8.1a, since nothing was sent.
-- **Satisfaction.** A dependency is satisfied when its **current attempt** is `done`.
+- **Satisfaction.** A dependency is satisfied when its **current attempt** is `done`. An `integrate` task must also be merged, or, for the task that reviews it, have commits to review (§8.10).
 - **Dispatch in two steps.**
   1. **Stage.** When the last dependency is satisfied, bosund commits one transaction, applied only if the task is still `blocked`. It records a parent-only **staged intent**:
      - the closed binding `dependencies: [{ task, attempt, resultDigest }]`;
@@ -6463,10 +6480,10 @@ A task can wait for other tasks of the same parent thread before it is sent. Dep
 
   | State | Set by | Meaning | Card shows |
   |---|---|---|---|
-  | `blocked` | parent | Waiting for dependencies, or for a superseded attempt; nothing sent | 等待 N 个前置任务 |
+  | `blocked` | parent | Waiting for dependencies, for a superseded attempt, or as a stage for the person or its start commit (§8.10); nothing sent | 等待 N 个前置任务 |
   | `blocked_failed` | parent | A dependency failed, directly or transitively | 前置任务失败 |
 
-- **Display.** The task card lists dependencies with their states. The thread details panel shows the parent thread's tasks as a small graph.
+- **Display.** The task card carries the ids as `dependsOn` and lists the dependencies with their states. The thread details panel shows the parent thread's tasks as a small graph.
 
 ### 8.6 Accept policy for incoming tasks (BOS-403)
 
@@ -6994,6 +7011,185 @@ Send `orchestrationVersion: 2`, which is version 1 plus `profile`, only for a pr
   twice or release a slot. Three definitive failed starts produce no
   fourth launch until a signed user reopen, which must obey the cap.
   Cover ambiguous starts and failed checks after start separately.
+
+### 8.10 Stages: review, confirm and merge
+
+A parent agent can split work into stages. A subtask commits in its own
+worktree, other subtasks review those commits, the person confirms them, and
+the parent machine merges them into the branch of the parent thread. Nothing
+here touches the project's own checkout or a remote; the way into the default
+branch stays a pull request.
+
+**Spawn fields.** Both are optional, and a task without them behaves as before.
+
+- **`integrate: true`**: the commits of this task are merged into the parent's
+  branch. It runs in a worktree. bosund appends a note to the text that asks
+  the agent to commit and neither push nor merge. It excludes `reviews`, a
+  requested `read_only` mode, `base` and a shared workspace (`invalid`).
+- **`reviews: "<task>"`**: this task reviews an `integrate` task of the same
+  parent thread, named by id or by the `clientKey` of the same call
+  (`dependency_invalid` otherwise). It depends on that task, runs in
+  `read_only` in a worktree at the commit it reviews, and is told which
+  commits to compare. It excludes another `mode`, `returns`, `base` and a
+  shared workspace (`invalid`), and a runtime that runs only under a profile
+  (`unsupported_target`). Its `returns` (§8.7) is fixed:
+  `{ verdict: "pass" | "changes", summary, findings }`, closed, all required,
+  with `summary` of at most 1,000 characters and at most 10 `findings` of at
+  most 400 characters each.
+- Any other task that depends on an `integrate` task needs
+  `isolation: "worktree"` (`invalid` otherwise).
+
+The parent thread needs a worktree of its own that is on a branch, so the main
+chat of a project and a thread in the registered checkout are refused with
+`invalid`. A stage needs the project of the parent thread, `taskIntegration` on
+its target, and Git 2.38 or later on both machines (`unsupported_target`).
+
+**Late base.** The base of a stage is chosen when it is sent. A review starts
+from the reviewed task's `head`. Every other stage starts from the commit that
+the parent's branch has then, which contains what was merged before. A user
+retry (§8.8) of an `integrate` task keeps the base that the card named. A stage
+cannot be reassigned by the person to another machine (`unsupported_target`).
+
+**Judging.** The parent machine derives the state of each `integrate` attempt
+from its stored decisions and from Git, and derives it again after every change
+and every restart. The first match wins:
+
+| `state` | When |
+|---|---|
+| `working` | The attempt is not `done`, or its thread works, waits or has queued messages |
+| `unavailable` | Its commits cannot be read (`reason: "no_commits"`), or share no history with the parent's branch (`unrelated_history`) |
+| `uncommitted` | Its worktree has changes or untracked files that are not in a commit |
+| `merged` | The parent's branch contains its `head`. `reason: "no_changes"` when it made no commit of its own |
+| `returned` | The person sent back exactly this `head` |
+| `conflict` | A trial merge conflicts; `conflicts` names the files |
+| `reviewing` | A review has not ended |
+| `stale` | A review ended on another commit than `head` |
+| `changes` | A review asks for changes, or ended without a verdict |
+| `queued` | The person confirmed this `head` into this branch, or the level is `auto`. It merges when its turn comes |
+| `confirm` | It waits for the person |
+
+With several reviews the worst one decides, in the order `changes`, `stale`,
+`reviewing`. A new commit makes every earlier verdict and confirmation void.
+bosund never repeats a review by itself: the parent agent calls `retry_task`.
+
+**Merging.** One merge runs at a time, the task that finished first before the
+others. A trial with `git merge-tree` writes no file, index or branch. A clean
+one becomes a merge commit with the parent's commit first and `head` second, or
+a fast-forward when the branch has not moved. `head` itself is never rewritten.
+Then `git merge --ff-only` moves the branch in the parent's worktree. While the
+parent thread runs or has a pending request the row stays `queued` with
+`reason: "parent_busy"`; while its worktree has changed tracked files, or an
+untracked file is in the way, with `target_dirty`. No turn starts in the parent
+thread during the merge. A branch that moved since the trial is judged again,
+and a confirmed `head` that still merges cleanly does not ask again. A `head`
+that the branch already contains counts as merged, so a crash at any point
+repeats nothing. The merge is integration evidence for the cleanup of the
+subtask's worktree (§5.11).
+
+The parent agent gets a queued message `[integration of <task>] …` with
+`origin: "agent"` once per state and `head` for `merged`, `conflict`,
+`uncommitted`, `stale`, `unavailable` and `target_dirty`.
+
+**Levels.** `data.stages` in the thread header (§3.3) says when the person is
+asked:
+
+- `each`: before every task that has dependencies starts, and before a merge.
+  Such a task stays `blocked` with `held: true`.
+- `merge` (default): before a merge.
+- `auto`: never. Reviews and conflicts still hold a merge back.
+
+`task_stages_set` is the closed command
+`{ op, thread, level, origin: "user" }` plus `ckpt`. A level never changes a
+permission mode, an approval or an accept policy. No agent tool can set it.
+
+**`task_integrate`.** Closed, plus `ckpt`:
+
+```
+{ op: "task_integrate", thread, task, attempt, action: "merge",  head, target, origin: "user" }
+{ op: "task_integrate", thread, task, attempt, action: "return", head, target, reason, origin: "user" }
+{ op: "task_integrate", thread, task, attempt, action: "start",  origin: "user" }
+```
+
+`head` is the full commit id and `target` the full ref name of the branch, both
+exactly as on the card the person saw. `reason` has 1 to 16,384 bytes.
+
+- `merge` applies in `confirm`. It confirms that `head` for that branch and
+  nothing else, and answers before the merge runs.
+- `return` applies in `confirm`, `queued`, `changes`, `conflict` and `stale`.
+  It withdraws a confirmation and sends `reason` to the same subtask as a
+  follow-up. The worktree stays.
+- `start` lets an attempt start that the level `each` holds.
+
+The writer judges the row again before it applies `merge` or `return`. Another
+`head`, branch or state is `stale`, and the card is published again. Other
+rejections are `invalid`, `not_client`, `stale_attempt` (another attempt or
+thread, or no `integrate` task), `closed` (`start` for an attempt that no
+longer waits) and `unavailable`; `return` can also fail with the reasons of a
+follow-up. The same decision from a second device, or a repeat, is accepted and
+changes nothing.
+
+**Card.** The parent writer adds to `task.data`:
+
+- `integration` for the current attempt of an `integrate` task:
+  `{ state, level, head?, target?, reason?, merged?, base?, files?, fileCount?, added?, removed?, conflicts?, review? }`.
+  `files` holds up to 30 `{ path, added, removed }`, with `fileCount`, `added`
+  and `removed` over all of them, compared from `base`. `merged` is the
+  parent's commit after the merge. `conflicts` holds up to 30 paths. `review`
+  is `{ task, verdict?, summary?, findings? }` of the review that decides.
+- `reviews`: the task that this one reviews.
+- `dependsOn`: the ids it depends on.
+- `held: true`: it waits for `start`.
+- `reason: "sending_commits"` while its base is on the way to the target.
+
+A client shows the lines of a change with `git.diff { thread: childThread, path,
+base }` (§5.6.4), where `base` is the card's, because the worktree of the
+subtask has exactly these commits when it is clean.
+
+`task_status` carries `integration` in the same form. A reader ignores a state
+it does not know and offers no action for it.
+
+**Other machines.** Three machine-to-machine ops move commits. They carry no
+authority to merge, start or change anything in a checkout. Bundles travel as
+encrypted attachments (§3.6) of at most 64 MiB, and at most 128 full commit ids
+are listed as `known`.
+
+- **`task_commits { task, attempt, known }`**, from the parent's machine to the
+  attempt's target, once the attempt is `done` and at most every 60 seconds
+  until it is merged. The answer is `accepted: applied` with
+  `worktree: { head, clean, busy }`, and `bundle` when the worktree is not busy
+  and no `known` commit contains `head`. The parent machine keeps the commits
+  under `refs/bosun/tasks/` until the merge. Rejections: `unknown_task`,
+  `stale_attempt`, `no_worktree`, `invalid`, `missing_commits`, `too_large`,
+  `unavailable`. A rejection, or an answer without the commits, makes the state
+  `unavailable` with `no_commits` until a later answer has them. A machine that
+  does not answer changes nothing.
+- **`task_base { project, commit, known }`**, from the parent's machine to the
+  target before it sends a stage. The answer is `has`, and `known` with those
+  of the listed commits that the target has. If `has` is false, the parent
+  sends `task_base { project, commit, bundle }`, and the target keeps the
+  commit under `refs/bosun/bases/` until the attempt's worktree exists. The
+  target applies its accept policy and project list first (`policy_rejected`,
+  `unknown_project`) and refuses a commit without shared history
+  (`unrelated_history`). An unreachable target is asked again; a refusal ends
+  the attempt `not_started`.
+- **`task_merged { task, attempt, head }`**, once, durable: the target may clean
+  up the worktree like any integrated one.
+
+Each is accepted only from a machine of the account, and the first and third
+only from the machine of the attempt's parent.
+
+**Conformance.**
+
+- A review sees the reviewed commit, and a later stage the merged code.
+- `changes`, or a review of an earlier commit, offers no merge and starts no
+  later stage. A commit after the card was shown makes `merge` `stale`.
+- Two tasks change the same line: the first merges, the second is `conflict`,
+  and the parent's worktree is unchanged.
+- A merge waits for a running parent and for a changed worktree. A restart at
+  any point merges exactly once.
+- `merge` from two devices merges once. A machine that sends `task_integrate`
+  or `task_stages_set` gets `not_client`.
+- Repeat the flow with the subtask on another machine.
 
 ## 9. Relay mailbox and presence
 
@@ -7981,6 +8177,11 @@ The parent machine picks the child thread with the **target as writer** (`thread
   Only literal boolean `true` advertises
   support. The target requires its selected runtime to support the
   session-bound submission tool when a schema is present.
+- Machines that support the stages of §8.10 publish `taskIntegration: true` in
+  encrypted discovery. They do so only while the local Git is 2.38 or later.
+  Without it on the parent writer a client shows no control of §8.10, and
+  without it on the target a stage is `unsupported_target`. Only literal
+  boolean `true` advertises support.
 - Parent writers that accept §8.8 user retry publish `taskUserRetry: true`
   in encrypted discovery. Only literal boolean `true` advertises support.
 - A machine that implements the actions on work paused at a limit publishes

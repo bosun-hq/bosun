@@ -131,7 +131,8 @@ fn can_move(task: &SubtaskRecord, d: &Delegation, limit: Option<&Value>) -> bool
         TaskState::Failed => task.reason.as_deref() == Some("target_revoked"),
         _ => false,
     };
-    is_stuck && d.user_retries < RETRY_LIMIT && d.failed_starts < FAILED_START_LIMIT
+    // Another machine would get the task without its worktree.
+    is_stuck && !d.entry.has_stages() && d.user_retries < RETRY_LIMIT && d.failed_starts < FAILED_START_LIMIT
 }
 
 fn can_retry(task: &SubtaskRecord, d: &Delegation) -> bool {
@@ -143,9 +144,18 @@ fn can_retry(task: &SubtaskRecord, d: &Delegation) -> bool {
 
 /// Adds what the child was sent, and the offer to run it again, to the task's card.
 pub(crate) fn add_context(shared: &EngineShared, task: &SubtaskRecord, card: &mut Value) {
+    if let Some(integration) = crate::task_integration::shown(shared, task) {
+        card["integration"] = integration;
+    }
     let Some(d) = task_queue::delegation(shared, &task.task_id).filter(|d| d.entry.attempt_id == task.attempt_id) else {
         return;
     };
+    if let Some(ref reviewed) = d.entry.reviews {
+        card["reviews"] = json!(reviewed);
+    }
+    if !d.entry.resolved_deps.is_empty() {
+        card["dependsOn"] = json!(d.entry.resolved_deps);
+    }
     if let Some(ref workspace) = d.entry.workspace {
         card["isolation"] = json!(workspace);
     }
@@ -273,6 +283,9 @@ pub(crate) async fn retry(
         task_carry::check(task, limit.as_ref(), carry, &to.target)?;
     }
     let delegation = task_queue::delegation(shared, &task.task_id);
+    if to.is_some() && delegation.as_ref().is_some_and(|d| d.entry.has_stages()) {
+        return Err("unsupported_target");
+    }
     let mut moved_model = None;
     if let Some(ref d) = delegation {
         if d.failed_starts >= FAILED_START_LIMIT {

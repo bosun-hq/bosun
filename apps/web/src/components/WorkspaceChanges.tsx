@@ -43,8 +43,9 @@ interface Shown {
   openerOf?: (path: string, gone: boolean) => { onOpenFile?: (line?: number) => void };
 }
 
-function FileDiff({ source, threadId, file, layout, openerOf }: Shown & { source: BosunDataSource; threadId: ThreadId; file: WorkspaceChange }) {
-  const ask = useCallback((): Promise<WorkspaceFileDiff> => source.workspaceDiff!(threadId, file), [source, threadId, file]);
+/** With `base`, everything since that commit. Without it, what is not in a commit yet. */
+export function FileDiff({ source, threadId, file, base, layout, openerOf }: Shown & { source: BosunDataSource; threadId: ThreadId; file: WorkspaceChange; base?: string | undefined }) {
+  const ask = useCallback((): Promise<WorkspaceFileDiff> => source.workspaceDiff!(threadId, file, base), [source, threadId, file, base]);
   const { value: diff, error } = useAnswer(ask, true);
   if (error) return <div role="alert">{error}</div>;
   if (!diff) return <div>正在读取…</div>;

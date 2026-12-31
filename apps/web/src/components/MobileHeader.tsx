@@ -23,6 +23,7 @@ import { usePanelOpeners } from "../state/panel-openers.ts";
 import { canMoveThread, isThreadMovedOrMoving } from "./MoveThread.tsx";
 import { useThreadActions } from "./ThreadActions.tsx";
 import { BottomSheet, StatusDot } from "./Primitives.tsx";
+import { StageLevelPicker } from "./SubtaskStages.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 
 /** The phone header of a session or project: round buttons and a title that float over the page. */
@@ -206,6 +207,12 @@ export function ThreadMobileHeader({
             </div>
           ))}
         </dl>
+        {!fixed && source.stageLevel?.(id) && (
+          <section className="bosun-thread-stages">
+            <h3>分阶段的子任务</h3>
+            <StageLevelPicker source={source} threadId={id} />
+          </section>
+        )}
         {actions.length > 0 && (
           <div className="bosun-thread-actions">
             {actions.map(({ id: testId, label, icon: Icon, run, ...action }) => (

@@ -30,6 +30,7 @@ import { ActionButton, ErrorLine } from "./kit.tsx";
 import { OpenInEditor } from "./OpenInEditor.tsx";
 import { dependencyOf, mapPlaceOf, subtaskStateLabel, type MapPlace } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { StageLevelPicker, stageLook } from "./SubtaskStages.tsx";
 import { ThreadServers } from "./ThreadServers.tsx";
 import { WorkspaceSection } from "./WorkspaceChip.tsx";
 
@@ -121,9 +122,10 @@ function Spend({ usage, runtime }: { usage: { last: UsageTotal; total: UsageTota
   );
 }
 
-const TaskState = ({ state }: { state: SubtaskState }) => (
-  <span className={`badge badge--${SUBTASK_TONE[state] ?? "neutral"}`}>{subtaskStateLabel(state)}</span>
-);
+const TaskState = ({ task }: { task: SubtaskItem }) => {
+  const stage = stageLook(task);
+  return <span className={`badge badge--${stage?.tone ?? SUBTASK_TONE[task.state] ?? "neutral"}`}>{stage?.label ?? subtaskStateLabel(task.state)}</span>;
+};
 
 /** Which subtasks wait for which others. */
 function Dependencies({ tasks }: { tasks: readonly SubtaskItem[] }) {
@@ -132,13 +134,13 @@ function Dependencies({ tasks }: { tasks: readonly SubtaskItem[] }) {
     <Section title="任务依赖" testId="task-dependency-graph">
       {tasks.map(task => (
         <div key={task.id} className="bosun-details__dependency">
-          <div><b>{task.title}</b><TaskState state={task.state} /></div>
+          <div><b>{task.title}</b><TaskState task={task} /></div>
           {task.dependsOn?.map(name => {
             const before = dependencyOf(name, task, tasks);
             return (
               <div key={name} data-testid={`task-edge:${task.id}:${name}`}>
                 <span>↳ {before?.title ?? name}</span>
-                {before ? <TaskState state={before.state} /> : <span className="badge badge--muted">状态未知</span>}
+                {before ? <TaskState task={before} /> : <span className="badge badge--muted">状态未知</span>}
               </div>
             );
           })}
@@ -294,6 +296,12 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
 
         <ThreadServers source={source} thread={summary} machine={machine} inDetails />
 
+        {source.stageLevel?.(summary.id) && (
+          <Section title="分阶段的子任务">
+            <StageLevelPicker key={summary.id} source={source} threadId={summary.id} />
+          </Section>
+        )}
+
         <Section
           title={running ? `会话关系 · ${running} 个运行中` : "会话关系"} testId="thread-relationships"
           action={mapPlace && <button type="button" data-testid="open-orchestration-map" onClick={() => onOpenMap!(mapPlace)}>在编排图中查看</button>}
@@ -306,7 +314,7 @@ export function DetailsPanel({ source, snapshot, machine, subtasks, beside, onCl
                 <span>{task.title}</span>
                 <small>{task.machine} · {task.runtime}</small>
               </span>
-              <TaskState state={task.state} />
+              <TaskState task={task} />
               <Icon name="chevron-right" color="var(--subtitle)" />
             </button>
           ))}

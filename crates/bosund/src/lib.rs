@@ -98,6 +98,7 @@ mod result_outbox;
 mod task_actions;
 mod task_ask;
 mod task_followup;
+mod task_integration;
 mod task_peers;
 mod task_queue;
 mod task_refs;

@@ -813,6 +813,10 @@ pub(crate) struct Waiting {
     pub(crate) queue: Option<(usize, usize)>,
     /// The queue has no place left. It goes on by itself.
     pub(crate) queue_full: bool,
+    /// The user has to let this stage start.
+    pub(crate) held: bool,
+    /// The commit it starts from is on its way to the target.
+    pub(crate) sends_base: bool,
 }
 
 impl Orchestrator {
@@ -2726,6 +2730,12 @@ impl Orchestrator {
             }
             if waiting.queue_full {
                 card["reason"] = json!("queue_full");
+            }
+            if waiting.held {
+                card["held"] = json!(true);
+            }
+            if waiting.sends_base {
+                card["reason"] = json!("sending_commits");
             }
             if task.state == TaskState::Queued {
                 // The child thread does not exist before the task is sent.

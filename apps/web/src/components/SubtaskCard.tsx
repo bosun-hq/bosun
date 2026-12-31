@@ -1,5 +1,6 @@
 import React, { useState, type ReactNode } from "react";
 import {
+  stageAsks,
   canReopenSubtask,
   canRetrySubtask,
   formatRelativeTime,
@@ -14,7 +15,7 @@ import {
   type WorkTaskTarget,
 } from "@bosun/client-core";
 import { ApprovalCard } from "./cards/ApprovalCard.tsx";
-import { InsideCard, type CardTone } from "./cards/Card.tsx";
+import { InsideCard, useItemPlace, type CardTone } from "./cards/Card.tsx";
 import { PlanReviewCard } from "./cards/PlanReviewCard.tsx";
 import { QuestionCard } from "./cards/QuestionCard.tsx";
 import { SecretCard } from "./cards/SecretCard.tsx";
@@ -24,6 +25,7 @@ import { MarkdownBody } from "./MarkdownBody.tsx";
 import { folds } from "./Messages.tsx";
 import { SubtaskMoveNotes } from "./SubtaskMoves.tsx";
 import { SubtaskRetryDialog } from "./SubtaskRetryDialog.tsx";
+import { stageLook, SubtaskStage } from "./SubtaskStages.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { EarlierAttempts, PullRequestLink } from "./TaskRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
@@ -138,6 +140,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
   /** Sends the next message of the thread to this subtask. */
   onReply?: ((task: SubtaskItem) => void) | undefined;
 }) {
+  const itemPlace = useItemPlace(task.id);
   const [open, setOpen] = useState(false);
   const [context, setContext] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -150,7 +153,8 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
   const child = childId ? source.thread(childId) : undefined;
   const asks = connected ? (child?.items ?? []).filter(waits) : [];
   // Its session can ask before the parent's record says so.
-  const look = LOOK[asks.length === 0 ? state : asks.some(item => item.kind !== "question") ? "waiting_approval" : "waiting_input"];
+  const asked = LOOK[asks.length === 0 ? state : asks.some(item => item.kind !== "question") ? "waiting_approval" : "waiting_input"];
+  const look = stageAsks(task) ? { ...stageLook(task)!, ring: "warning" as const } : asked;
   const shownHere = new Set(asks.map(item => item.id));
   // Whatever is not answered in the card keeps its way there.
   const requests = work.requests.filter(({ target }) => !(target.type === "thread" && target.itemId && shownHere.has(target.itemId)));
@@ -203,7 +207,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
   ].filter(Boolean);
 
   return (
-    <section className="ask subtask-card" data-testid={`subtask:${id}`} data-ring={look.ring} data-beside={shownBeside || undefined} aria-label={`子任务：${task.title} · ${look.label}${shownBeside ? "，右栏当前会话" : ""}`}>
+    <section {...itemPlace} className="ask subtask-card" data-testid={`subtask:${id}`} data-ring={look.ring} data-beside={shownBeside || undefined} aria-label={`子任务：${task.title} · ${look.label}${shownBeside ? "，右栏当前会话" : ""}`}>
       <header className="ask__head">
         <TaskStatusIcon status={work.status} size={16} />
         <span className="ask__origin">
@@ -237,6 +241,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
         {requests.map(request => <TaskRequestRow key={request.id} request={request} source={source} onOpenTarget={onOpenTarget} />)}
         {state === "waiting_input" && connected && asks.length === 0 && requests.length === 0 && <ReplyField task={task} source={source} />}
 
+        <SubtaskStage task={task} siblings={siblings} source={source} />
         {task.dependsOn && task.dependsOn.length > 0 && !over && (
           <div className="subtask-card__deps" data-testid={`task-dependencies:${id}`}>
             <small>前置任务</small>
@@ -245,7 +250,7 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
               return (
                 <div key={name}>
                   <span className="truncate">{before?.title ?? name}</span>
-                  {before && <span className="ask__badge" data-tone={LOOK[before.state].tone}>{LOOK[before.state].label}</span>}
+                  {before && <span className="ask__badge" data-tone={(stageLook(before) ?? LOOK[before.state]).tone}>{(stageLook(before) ?? LOOK[before.state]).label}</span>}
                 </div>
               );
             })}

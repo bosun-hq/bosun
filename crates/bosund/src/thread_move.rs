@@ -1054,7 +1054,7 @@ async fn pack_workspace(
     .await
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Reason> + Send + 'static,
 ) -> Result<T, Reason> {
     tokio::task::spawn_blocking(work).await.unwrap_or(Err("unavailable"))
@@ -1062,7 +1062,7 @@ async fn blocking<T: Send + 'static>(
 
 /// Blobs of a move aren't tied to a thread, because the relay only shows a thread's blobs to
 /// devices that hold its key. Whoever has the package has their keys.
-async fn store_blob(
+pub(crate) async fn store_blob(
     shared: &EngineShared,
     route: DirectRouteTarget,
     bytes: &[u8],
@@ -1081,7 +1081,7 @@ async fn store_blob(
     })
 }
 
-fn blob_json(reference: &BlobReference) -> Value {
+pub(crate) fn blob_json(reference: &BlobReference) -> Value {
     let mut value = json!({
         "blob": reference.blob, "fileKey": reference.file_key, "size": reference.size,
     });
@@ -1313,7 +1313,7 @@ fn place_for(
     }
 }
 
-async fn fetch_blob(shared: &EngineShared, reference: &BlobReference) -> Result<Vec<u8>, Reason> {
+pub(crate) async fn fetch_blob(shared: &EngineShared, reference: &BlobReference) -> Result<Vec<u8>, Reason> {
     if reference.size > MAX_BUNDLE_BYTES {
         return Err("too_large");
     }

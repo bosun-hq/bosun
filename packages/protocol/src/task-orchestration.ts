@@ -164,7 +164,18 @@ export type TaskRetryCommand = TaskClientCommandBase &
 export type TaskClientCommand = TaskClientCommandBase &
   ({ op: "task_cancel"; abandon?: { target: string } } | { op: "task_reopen"; chain: string } |
     { op: "task_retry"; action: string; mode: PermissionMode; to?: ReassignDestination; carry?: TaskCarry } |
-    { op: "task_handoff_preview" });
+    { op: "task_handoff_preview" } | TaskIntegrateAction);
+
+/** §8.10: what the user decides about the commits of a task. `head` and `target` are those that the card showed. */
+export type TaskIntegrateAction = { op: "task_integrate" } &
+  ({ action: "merge"; head: string; target: string } | { action: "return"; head: string; target: string; reason: string } | { action: "start" });
+
+/** §8.10: when the machine asks about the stages of a thread's tasks. */
+export const STAGE_LEVELS = ["each", "merge", "auto"] as const;
+export type TaskStagesCommand = { op: "task_stages_set"; thread: string; level: (typeof STAGE_LEVELS)[number]; origin: "user" };
+
+/** The reason of a `return`, in UTF-8. */
+export const TASK_RETURN_MAX_BYTES = 16 * 1024;
 
 /** User retries one task may spend (§8.8). */
 export const TASK_USER_RETRY_LIMIT = 3;
@@ -215,7 +226,12 @@ export const RETRY_ACTION_KEYS = [
 export const RETRY_ACTION_V2_KEYS = [...RETRY_ACTION_KEYS, "profile"] as const;
 
 const fullCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const anyCommit = /^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/;
 const MAX_MODEL_CHARACTERS = 256;
+
+function isWords(value: unknown, maxBytes: number): value is string {
+  return typeof value === "string" && value.trim() !== "" && !value.includes("\0") && new TextEncoder().encode(value).length <= maxBytes;
+}
 
 function isEmptyArray(value: unknown): value is [] {
   return Array.isArray(value) && value.length === 0;
@@ -286,7 +302,7 @@ export function isClientTaskCancellation(body: Record<string, unknown>): boolean
 
 /** Parse the closed operation after removing the common identity checkpoint. */
 export function parseTaskClientCommand(body: Record<string, unknown>): TaskClientCommand {
-  const { op, thread, task, attempt, origin, chain, action, mode, abandon, to, carry } = body;
+  const { op, thread, task, attempt, origin, chain, action, mode, abandon, to, carry, head, target, reason } = body;
   if (!isId(thread) || !isId(task) || !isId(attempt) || !isTaskPair(task, attempt) || origin !== "user") return fail("invalid");
   const fields = ["op", "thread", "task", "attempt", "origin"];
   if (op === "task_cancel" && closed(body, fields)) return { op, thread, task, attempt, origin };
@@ -295,6 +311,16 @@ export function parseTaskClientCommand(body: Record<string, unknown>): TaskClien
   }
   if (op === "task_handoff_preview" && closed(body, fields)) return { op, thread, task, attempt, origin };
   if (op === "task_reopen" && closed(body, [...fields, "chain"]) && isId(chain)) return { op, thread, task, attempt, chain, origin };
+  if (op === "task_integrate") {
+    const command = { op, thread, task, attempt, origin } as const;
+    if (action === "start" && closed(body, [...fields, "action"])) return { ...command, action };
+    if (typeof head !== "string" || !anyCommit.test(head) || !isWords(target, 1024)) return fail("invalid");
+    if (action === "merge" && closed(body, [...fields, "action", "head", "target"])) return { ...command, action, head, target };
+    if (action === "return" && closed(body, [...fields, "action", "head", "target", "reason"]) && isWords(reason, TASK_RETURN_MAX_BYTES)) {
+      return { ...command, action, head, target, reason };
+    }
+    return fail("invalid");
+  }
   const optional = ["to", "carry"].filter(key => Object.hasOwn(body, key));
   if (op === "task_retry" && closed(body, [...fields, "action", "mode", ...optional]) && isDigest(action) && isPermissionMode(mode)) {
     // `carry` takes context to a destination, so it never stands without one.
@@ -304,6 +330,14 @@ export function parseTaskClientCommand(body: Record<string, unknown>): TaskClien
       ...(Object.hasOwn(body, "carry") && { carry: parseTaskCarry(carry) }) };
   }
   return fail("invalid");
+}
+
+/** Parse the closed operation after removing the common identity checkpoint. */
+export function parseTaskStagesCommand(body: Record<string, unknown>): TaskStagesCommand {
+  const { op, thread, level, origin } = body;
+  const known = STAGE_LEVELS.find(value => value === level);
+  if (op !== "task_stages_set" || !closed(body, ["op", "thread", "level", "origin"]) || !isId(thread) || !known || origin !== "user") return fail("invalid");
+  return { op, thread, level: known, origin };
 }
 
 export function makeTaskOutputData(task: string, attempt: string, result: TaskJson): TaskOutputData {

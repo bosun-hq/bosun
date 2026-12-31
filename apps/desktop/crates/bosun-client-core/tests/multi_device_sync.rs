@@ -730,7 +730,7 @@ async fn a_thread_shows_the_changes_in_its_folder_as_the_machine_reads_them() {
     ] {
         h.relay.lock().unwrap().reply = answer.clone();
         let read = engine
-            .dispatch(ClientAction::ReadWorkspace { thread_id: h.thread.clone(), path })
+            .dispatch(ClientAction::ReadWorkspace { thread_id: h.thread.clone(), path, base: None })
             .await;
         let Ok(ActionOutcome::Workspace(found)) = read else { panic!("{read:?}") };
         for (field, value) in answer.as_object().unwrap() {

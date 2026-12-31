@@ -55,6 +55,7 @@ struct Row {
 struct Integration {
     head: String,
     at: i64,
+    /// A merged pull request or a merge into the parent's branch proved it. That branch may be gone later.
     #[serde(default)]
     pr: bool,
 }
@@ -653,13 +654,13 @@ impl EngineShared {
         if target.task && unchanged {
             return Some(Integration { head: head.to_owned(), at: target.ended_at?, pr: false });
         }
+        if known.as_ref().is_some_and(|known| known.pr) {
+            return known;
+        }
         let base_ref = match &row.base_ref {
             Some(base_ref) => base_ref.clone(),
             None => checked_out_branch_with(&target.checkout, &target.base_commit)?,
         };
-        if known.as_ref().is_some_and(|known| known.pr) {
-            return known;
-        }
         let merged = commit(&target.checkout, &base_ref)
             .is_some_and(|base| exit(&target.checkout, &["merge-base", "--is-ancestor", head, &base]) == Some(0));
         if merged {
@@ -748,6 +749,16 @@ impl EngineShared {
         let result = tokio::task::spawn_blocking(work).await.unwrap_or(Err("internal_error"));
         self.refresh_worktrees_bytes_async();
         result
+    }
+}
+
+/// The commits of a subtask are in its parent's branch, so its worktree may go like any other finished one.
+pub(crate) fn merged_into_parent(shared: &EngineShared, id: &str, head: &str) {
+    // An inspection that runs now would write back what it read before.
+    let _turn = shared.worktrees.turn.lock().unwrap();
+    let integration = Integration { head: head.to_owned(), at: Utc::now().timestamp_millis(), pr: true };
+    if let Err(reason) = change(&shared.paths.home, id, |row| row.integration = Some(integration)) {
+        tracing::warn!(thread = %id, reason, "failed to note a merged subtask");
     }
 }
 

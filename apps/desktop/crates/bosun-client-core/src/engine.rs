@@ -384,7 +384,7 @@ pub struct ForkSettlement {
     pub choice: String,
 }
 
-/// A command about the current attempt of a subtask (protocol §8.8), signed as it is. Its thread is the parent.
+/// A command about the current attempt of a subtask or its stages (protocol §8.8, §8.10), signed as it is. Its thread is the parent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SubtaskMove {
@@ -406,6 +406,22 @@ pub enum SubtaskMove {
     TaskHandoffPreview { thread: String, task: String, attempt: String, origin: String },
     /// Lets it start again after too many failed starts, which `chain` names.
     TaskReopen { thread: String, task: String, attempt: String, chain: String, origin: String },
+    /// Merges its commits, sends them back with a reason, or lets it start.
+    TaskIntegrate {
+        thread: String,
+        task: String,
+        attempt: String,
+        action: String,
+        origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// When the machine asks about the stages of a thread.
+    TaskStagesSet { thread: String, level: String, origin: String },
 }
 
 impl SubtaskMove {
@@ -414,7 +430,9 @@ impl SubtaskMove {
             Self::TaskRetry { thread, .. }
             | Self::TaskCancel { thread, .. }
             | Self::TaskHandoffPreview { thread, .. }
-            | Self::TaskReopen { thread, .. } => thread,
+            | Self::TaskReopen { thread, .. }
+            | Self::TaskIntegrate { thread, .. }
+            | Self::TaskStagesSet { thread, .. } => thread,
         }
     }
 }
@@ -496,10 +514,12 @@ pub enum ClientAction {
         machine_id: String,
         action: DirectoryAction,
     },
-    /// Lists the uncommitted changes in a thread's folder. With `path`, reads the diff of that file.
+    /// Lists the uncommitted changes in a thread's folder. With `path`, reads the diff of that file, against the
+    /// commit `base` or the last one.
     ReadWorkspace {
         thread_id: String,
         path: Option<String>,
+        base: Option<String>,
     },
     /// Reads a pull request or issue of a thread's repository from GitHub on the thread's machine, or merges it or checks
     /// it out there. `command` is one of `github_command_timeout`, complete with the commit it is about.
@@ -5030,8 +5050,8 @@ impl ClientEngine {
             ClientAction::GitHubCommand { thread_id, command } => {
                 self.github_command(&thread_id, &command).await.map(ActionOutcome::MachineAnswer)
             }
-            ClientAction::ReadWorkspace { thread_id, path } => {
-                self.read_workspace(&thread_id, path).await
+            ClientAction::ReadWorkspace { thread_id, path, base } => {
+                self.read_workspace(&thread_id, path, base).await
             }
 
             ClientAction::ReadProjectFile { thread_id, path, list, whole } => {
@@ -9141,6 +9161,7 @@ impl ClientEngine {
         &self,
         thread_id: &str,
         path: Option<String>,
+        base: Option<String>,
     ) -> Result<ActionOutcome, EngineError> {
         let (mode, machine_id) = {
             let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -9155,7 +9176,8 @@ impl ClientEngine {
         }
         let payload = match path {
             Some(path) => {
-                json!({ "op": "git.diff", "thread": thread_id, "path": path, "base": "HEAD" })
+                let base = base.as_deref().unwrap_or("HEAD");
+                json!({ "op": "git.diff", "thread": thread_id, "path": path, "base": base })
             }
             None => json!({ "op": "git.status", "thread": thread_id }),
         };
@@ -11242,6 +11264,7 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "continues": summary.project.continues,
             "forkedFrom": summary.project.forked_from,
             "ticket": summary.project.ticket_id,
+            "stages": summary.project.stages,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -12572,6 +12595,7 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     project.task_id = task.or(project.task_id.take());
     project.task_attempt = attempt.or(project.task_attempt);
     project.ticket_id = ticket.or(project.ticket_id.take());
+    project.stages = header.get("stages").and_then(Value::as_str).map(str::to_owned).or(project.stages.take());
     project.imported |= header.get("importedFrom").is_some();
     let own = header.get("machine").is_none_or(|machine| machine == summary.machine_id.as_str());
     if own && !["continuedFrom", "importedFrom", "parent"].iter().any(|field| header.get(field).is_some()) {
@@ -12665,6 +12689,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "taskPolicyPeerReset",
     "taskOrchestrationV1",
     "taskProfileChildren",
+    "taskIntegration",
     "usageImport",
     "workspaceCleanup",
     "workspaceAttach",
@@ -14246,12 +14271,13 @@ fn apply_verified_record_body(
 
 /// The parts of a task card that say what the user can do with the task next. The clients check them.
 fn task_offers(data: &Value, ts: i64) -> Option<Value> {
-    const OFFERS: [&str; 7] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned", "breaker"];
-    const ABOUT: [&str; 7] = ["task", "attempt", "state", "reason", "target", "isolation", "supersedes"];
+    const OFFERS: [&str; 8] = ["limit", "retry", "reassign", "retirement", "giveUp", "abandoned", "breaker", "integration"];
+    const ABOUT: [&str; 9] = ["task", "attempt", "state", "reason", "target", "isolation", "supersedes", "reviews", "held"];
     let mut offers: serde_json::Map<String, Value> =
         OFFERS.iter().filter(|key| data[**key].is_object()).map(|key| ((*key).to_owned(), data[*key].clone())).collect();
     let unsent = data["contextSent"]["unsent"] == true;
-    if offers.is_empty() && !unsent && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
+    let is_stage = data["reviews"].is_string() || data["held"] == true || data["reason"] == "sending_commits";
+    if offers.is_empty() && !unsent && !is_stage && data["reason"] != "delivery_unconfirmed" && !data["supersedes"].is_string() {
         return None;
     }
     // Both show the text that was sent, and check it.

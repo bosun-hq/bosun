@@ -22,6 +22,8 @@ pub(crate) const INCOMING: &str = "incoming";
 pub(crate) const DELEGATION: &str = "delegation";
 /// Attempt that waits for a dependency or a free slot, keyed by task.
 pub(crate) const STAGED: &str = "staged";
+/// How far the work of an `integrate` task is on its way into its parent's branch, keyed by task.
+pub(crate) const INTEGRATION: &str = "integration";
 /// Schema of the structured result an attempt run here must submit, and its submissions.
 pub(crate) const CONTRACT: &str = "contract";
 /// Context from an earlier attempt that the attempt's first turn here still has to get.

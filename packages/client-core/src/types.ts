@@ -156,6 +156,8 @@ export interface Machine {
   supportsPauseActions?: boolean;
   /** The machine takes subtasks. */
   runsSubtasks?: boolean;
+  /** The machine merges the commits of subtasks into the branch of their parent thread. */
+  mergesStages?: boolean;
   /** Also of an agent that decides itself what it asks for. */
   runsSubtaskProfiles?: boolean;
   /** A main chat on this machine keeps tickets for later. */
@@ -290,6 +292,8 @@ export interface ThreadSummary {
   projectContext?: ProjectContext;
   /** On a main chat: edits of its context that its machine may not have saved yet. `shownContext` applies them. */
   contextEdits?: ContextEdit[];
+  /** When the machine asks about the stages of its subtasks, as the header says. `stageLevel` has the default. */
+  stages?: StageLevel;
   /** What this Thread has to do and why. */
   brief?: ThreadBrief;
   /** The version of the brief that the current one replaced. */
@@ -818,6 +822,47 @@ export interface TaskQuestion {
   options: string[];
 }
 
+/** When the machine asks the person about the stages of a thread. */
+export type StageLevel = "each" | "merge" | "auto";
+
+export type SubtaskIntegrationState =
+  | "working" | "uncommitted" | "conflict" | "reviewing" | "changes" | "stale"
+  | "returned" | "confirm" | "queued" | "merged" | "unavailable";
+
+export interface SubtaskReview {
+  /** The subtask that reviews. */
+  task: string;
+  verdict?: "pass" | "changes";
+  summary?: string;
+  findings?: string[];
+}
+
+/** How the commits of a subtask get into the branch of its parent thread. */
+export interface SubtaskIntegration {
+  state: SubtaskIntegrationState;
+  level: StageLevel;
+  /** The commit that a decision is about. */
+  head?: string;
+  /** The full ref it goes into. */
+  target?: string;
+  reason?: "parent_busy" | "target_dirty" | "no_changes" | "no_commits" | "unrelated_history";
+  /** The merged commit. */
+  merged?: string;
+  base?: string;
+  /** At most 30. `fileCount` has them all. */
+  files?: { path: string; added: number; removed: number }[];
+  fileCount?: number;
+  added?: number;
+  removed?: number;
+  conflicts?: string[];
+  review?: SubtaskReview;
+}
+
+export type SubtaskIntegrationDecision =
+  | { action: "merge" }
+  | { action: "return"; reason: string }
+  | { action: "start" };
+
 export interface SubtaskItem {
   kind: "subtask";
   id: string;
@@ -834,6 +879,12 @@ export interface SubtaskItem {
   phase?: SubtaskPhase;
   currentAction?: string;
   dependsOn?: string[];
+  /** Set when its commits go into the branch of the parent thread. */
+  integration?: SubtaskIntegration;
+  /** It reviews this subtask. */
+  reviews?: string;
+  /** It waits for the person to start it. */
+  held?: boolean;
   progress?: { completed: number; total: number };
   blockingReason?: string;
   errorDetail?: string;
@@ -963,8 +1014,9 @@ export interface AttentionItem {
   machineId: MachineId;
   machineName: string;
   runtime: RuntimeLabel;
-  /** `task_request` asks to accept a task from another machine. Its `itemId` is the request, not a timeline item. */
-  kind: WaitingKind | "task_request";
+  /** `task_request` asks to accept a task from another machine. Its `itemId` is the request, not a timeline item.
+   *  `stage` asks to start a subtask, or to merge its commits. */
+  kind: WaitingKind | "task_request" | "stage";
   itemId: string;
   title: string;
   subtitle: string;
@@ -1376,6 +1428,11 @@ export interface BosunDataSource {
   approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void>;
   cancelSubtask(subtaskId: string): Promise<void>;
   retrySubtask?(subtaskId: string): Promise<void>;
+  /** Decides about the `head` and `target` that the subtask shows now. */
+  integrateSubtask?(subtaskId: string, decision: SubtaskIntegrationDecision): Promise<void>;
+  /** Absent when the machine of the thread cannot merge stages. */
+  stageLevel?(threadId: ThreadId): StageLevel | undefined;
+  setStageLevel?(threadId: ThreadId, level: StageLevel): Promise<void>;
   /** Resolves with whether the work goes on right now. */
   resumeLimit?(input: LimitResumeInput): Promise<boolean>;
   /** Moves a subtask to another place or gives its attempt up. A preview resolves with what would go along. */
@@ -1480,7 +1537,8 @@ export interface BosunDataSource {
   checkoutPullRequest?(threadId: ThreadId, machineId: MachineId, target: PrDiffTarget): Promise<PrCheckoutResult>;
   /** The uncommitted changes in the thread's folder, read from the machine now. */
   workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
-  workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;
+  /** Compares with the last commit, or with the commit `base`. */
+  workspaceDiff?(threadId: ThreadId, file: WorkspaceChange, base?: string): Promise<WorkspaceFileDiff>;
   /** The files of the thread's project, read from its machine. A `truncated` directory is listed by its own path. */
   listFiles?(threadId: ThreadId, path?: string): Promise<FileNode[]>;
   readFile?(threadId: ThreadId, path: string): Promise<ProjectFile>;

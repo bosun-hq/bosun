@@ -65,6 +65,8 @@ import type {
   RuntimeId,
   RuntimeLabel,
   SecretDelivery,
+  StageLevel,
+  SubtaskIntegrationDecision,
   SubtaskItem,
   ThreadId,
   ThreadSnapshot,
@@ -79,6 +81,8 @@ import type {
   WaitingMessage,
   ForkThreadInput,
   WebPushRegistrationPayload,
+  WorkspaceChange,
+  WorkspaceFileDiff,
 } from "./types.ts";
 import { demoLoginMethods, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { applyContextEdits, diffContext } from "./models/context-edits.ts";
@@ -88,6 +92,8 @@ import { withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBrie
 import { parseCloneAddress } from "./models/repositories.ts";
 import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
 import { isThreadHandedOver } from "./models/thread-chain.ts";
+import { readWorkspaceDiff } from "./models/workspace-changes.ts";
+import { integrateCommand, stageAttention, stageLevelOf } from "./models/stages.ts";
 import { linkHalves, mergeThreadLinks } from "./models/thread-links.ts";
 import { forkPoints } from "./models/thread-fork.ts";
 import { noticeItem } from "./models/notices.ts";
@@ -247,6 +253,18 @@ const DEMO_FILE_TEXT: Record<string, string> = {
 };
 
 const DEMO_TERMINAL_INSTANCE = "ZGVtby10ZXJtaW5hbHMtMQ";
+
+const TAG_FILTER_DIFF = `@@ -0,0 +1,9 @@
++import type { ThreadSummary } from "../types.ts";
++
++/** Threads that have every chosen tag. No choice keeps them all. */
++export function withTags(threads: readonly ThreadSummary[], tags: ReadonlySet<string>): ThreadSummary[] {
++  if (tags.size === 0) return [...threads];
++  return threads.filter(thread => [...tags].every(tag => thread.tags?.includes(tag)));
++}
++
++export const tagsOf = (threads: readonly ThreadSummary[]): string[] =>
+`;
 
 export class DemoDataSource implements BosunDataSource {
   readonly mode = "demo" as const;
@@ -622,6 +640,7 @@ export class DemoDataSource implements BosunDataSource {
     this.seedThreads(t);
     this.seedAutomation(t);
     this.seedProjectChat(t);
+    this.seedStages(t);
     for (const { items } of this.threadsMap.values()) markTurns(items);
     this.machineTools = new DemoMachineTools({
       machines: () => this.machinesList,
@@ -1119,6 +1138,91 @@ export class DemoDataSource implements BosunDataSource {
         state,
       });
     }
+  }
+
+  /** Work in stages: one is merged, one waits for the person, one conflicts, and one waits to be started. */
+  private seedStages(t: number): void {
+    const id = "thr_stages";
+    const title = "会话列表支持按标签筛选";
+    const target = `refs/heads/bosun/${id}`;
+    const place: ThreadSnapshot["summary"]["location"] = {
+      machineId: "dev_macbook_pro", machineName: "MacBook Pro", runtimeId: "claude", runtime: "Claude Code", project: "bosun", projectId: "prj_bosun",
+      path: "/Users/demo/Desktop/project/bosun", branch: `bosun/${id}`, workspaceMode: "worktree", model: "claude-sonnet-4-6", effort: "medium",
+      permissionMode: "auto_edit",
+    };
+    const stage = (
+      input: Pick<SubtaskItem, "id" | "title" | "state" | "runtime" | "summary"> & Partial<SubtaskItem>, minutesAgo: number,
+    ): SubtaskItem => ({
+      kind: "subtask", parentThreadId: id, parentThreadTitle: title, machineId: "dev_macbook_pro", machine: "MacBook Pro", machineOnline: true,
+      permissionMode: "auto_edit", attempt: 1, attemptId: `${input.id}.a1`, updatedAt: t - (minutesAgo - 4) * MINUTE, ts: t - minutesAgo * MINUTE, ...input,
+    });
+    const files = [
+      { path: "packages/client-core/src/models/tag-filter.ts", added: 86, removed: 0 },
+      { path: "packages/client-core/src/models/tag-filter.test.ts", added: 64, removed: 0 },
+      { path: "apps/web/src/components/ProjectNav.tsx", added: 22, removed: 7 },
+    ];
+    const head = "7d1e0c4b9a52f3680e4c1d7b2a95f8e36c0b4d71";
+    const base = "b40f6a2d81c97e5530af2b6c4d18e9073f5a6c22";
+    const childId = "thr_stages_filter";
+    const summary = "筛选逻辑和界面都写好了，新增的 9 个测试全部通过。";
+    this.threadsMap.set(id, {
+      summary: {
+        id, homeThreadId: "thr_bosun_main", title, location: place, stages: "each", createdAt: t - 90 * MINUTE, updatedAt: t - 9 * MINUTE,
+        badge: null, unread: 0, messageCount: 7, waiting: [], running: false, lastPreview: "标签筛选写好了，等你确认合并",
+      },
+      queued: [],
+      items: [
+        { kind: "user", id: "itm_stages_u1", md: "会话列表加上按标签筛选。分阶段做，每一步写完先检查，再合并。", ts: t - 90 * MINUTE, from: "这台设备" },
+        { kind: "assistant", id: "itm_stages_a1", md: "分成三步：先加标签的数据结构，再做筛选，最后补文档。每一步合并之后，下一步才从合并后的代码开始。", ts: t - 89 * MINUTE, streaming: false },
+        stage({
+          id: "tsk_stage_model", title: "给会话加上标签字段", state: "done", runtime: "Codex", summary: "标签存进会话的同步字段，旧设备不受影响。",
+          resultSummary: "标签存进会话的同步字段，旧设备不受影响。",
+          integration: {
+            state: "merged", level: "each", head: "2f8a61c0d4b7e95318a6f0c2d7e4b1593a8c6f04", target, merged: base,
+            base: "51aad33e7c60b2f914d85a3e6b7c02f1d948e5a0", files: [{ path: "packages/client-core/src/types.ts", added: 9, removed: 1 }],
+            fileCount: 1, added: 9, removed: 1,
+          },
+        }, 86),
+        stage({
+          id: "tsk_stage_filter", title: "实现标签筛选和界面", state: "done", runtime: "Claude Code", childThreadId: childId, dependsOn: ["tsk_stage_model"],
+          summary, resultSummary: summary,
+          integration: {
+            state: "confirm", level: "each", head, target, base, files, fileCount: files.length, added: 172, removed: 7,
+            review: { task: "tsk_stage_review", verdict: "pass", summary: "筛选条件和空结果都有测试，没有发现问题。" },
+          },
+        }, 48),
+        stage({
+          id: "tsk_stage_review", title: "检查标签筛选的改动", state: "done", runtime: "Codex", permissionMode: "read_only", reviews: "tsk_stage_filter",
+          dependsOn: ["tsk_stage_filter"], summary: "可以合并。筛选条件和空结果都有测试，没有发现问题。", resultSummary: "可以合并。筛选条件和空结果都有测试，没有发现问题。",
+        }, 24),
+        stage({
+          id: "tsk_stage_count", title: "在侧边栏显示每个标签的数量", state: "done", runtime: "Codex", dependsOn: ["tsk_stage_model"],
+          summary: "数量会随筛选条件更新。", resultSummary: "数量会随筛选条件更新。",
+          integration: {
+            state: "conflict", level: "each", head: "c93b5e7f10d24a86b7e1f95c3d06a8427be1905d", target,
+            base: "51aad33e7c60b2f914d85a3e6b7c02f1d948e5a0", files: [{ path: "packages/client-core/src/types.ts", added: 4, removed: 2 }, { path: "apps/web/src/components/TaskList.tsx", added: 31, removed: 5 }],
+            fileCount: 2, added: 35, removed: 7, conflicts: ["packages/client-core/src/types.ts"],
+          },
+        }, 40),
+        stage({
+          id: "tsk_stage_docs", title: "更新使用说明", state: "queued", runtime: "Claude Code", dependsOn: ["tsk_stage_model"], held: true,
+          summary: "前一步已经合并，等你开始。", integration: { state: "working", level: "each" },
+        }, 20),
+      ],
+    });
+    this.threadsMap.set(childId, {
+      summary: {
+        id: childId, parentThreadId: id, taskId: "tsk_stage_filter", taskAttempt: 1, title: "实现标签筛选和界面", location: { ...place, branch: `bosun/${childId}` },
+        updatedAt: t - 26 * MINUTE, badge: null, unread: 0, messageCount: 2, waiting: [], running: false, lastPreview: summary,
+        result: { summary, ts: t - 26 * MINUTE },
+      },
+      queued: [],
+      changedFiles: files.map(file => file.path),
+      items: [
+        { kind: "user", id: "itm_stage_filter_u1", md: "实现标签筛选和侧边栏的界面，补上测试，完成后提交。", ts: t - 48 * MINUTE, from: "主控会话派发" },
+        { kind: "assistant", id: "itm_stage_filter_a1", md: summary, ts: t - 26 * MINUTE, streaming: false },
+      ],
+    });
   }
 
   private seedThreads(t: number): void {
@@ -2032,8 +2136,13 @@ export function deriveWebPushCekAndNonce(
     return {};
   }
 
+  async workspaceDiff(_threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff> {
+    const text = file.path.endsWith("tag-filter.ts") ? TAG_FILTER_DIFF : "";
+    return { ...readWorkspaceDiff({ diff: text }, file), truncated: text !== "" };
+  }
+
   attentionItems(): AttentionItem[] {
-    const out: AttentionItem[] = this.incomingTasks().map(incomingTaskAttention);
+    const out: AttentionItem[] = [...this.incomingTasks().map(incomingTaskAttention), ...stageAttention(this)];
     for (const snap of this.threadsMap.values()) {
       if (isThreadHandedOver(snap.summary)) continue;
       for (const item of snap.items) {
@@ -2731,6 +2840,41 @@ export function deriveWebPushCekAndNonce(
     task.updatedAt = this.now();
     this.emit({ type: "subtasks" });
     this.emit({ type: "thread", threadId: task.parentThreadId });
+  }
+
+  async integrateSubtask(subtaskId: string, decision: SubtaskIntegrationDecision): Promise<void> {
+    const task = this.findSubtask(subtaskId);
+    if (!task) return;
+    const command = integrateCommand(task, decision);
+    if (command.op !== "task_integrate") return;
+    if (command.action === "start") {
+      delete task.held;
+      task.state = "running";
+      task.summary = "正在从合并后的代码开始";
+    } else if (command.action === "merge") {
+      task.integration = { ...task.integration!, state: "merged", merged: command.head };
+    } else {
+      task.integration = { ...task.integration!, state: "returned" };
+      task.state = "running";
+      task.summary = `正在按你的意见修改：${command.reason.slice(0, 80)}`;
+      delete task.resultSummary;
+    }
+    task.updatedAt = this.now();
+    this.emit({ type: "subtasks" });
+    this.emit({ type: "thread", threadId: task.parentThreadId });
+  }
+
+  stageLevel(threadId: ThreadId): StageLevel | undefined {
+    return stageLevelOf(this, threadId);
+  }
+
+  async setStageLevel(threadId: ThreadId, level: StageLevel): Promise<void> {
+    const snap = this.getThreadOrThrow(threadId);
+    snap.summary.stages = level;
+    for (const item of snap.items) if (item.kind === "subtask" && item.integration) item.integration.level = level;
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+    this.emit({ type: "subtasks" });
   }
 
   async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {

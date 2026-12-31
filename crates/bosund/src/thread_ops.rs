@@ -143,6 +143,8 @@ pub const TASK_COMMAND_REJECTIONS: &[&str] = &[
     "wrong_account",
     "fork",
     "target_not_revoked",
+    // The commits or the branch are not those that the user looked at.
+    "stale",
 ];
 
 /// Allowed rejection reason codes for `task_retry` (`apps/client/src/data/subtask-retry.ts`).
@@ -2667,6 +2669,74 @@ impl ParsedTaskReopen {
             attempt,
             chain,
         })
+    }
+}
+
+/// What the user decides about the stages of a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskIntegrateAction {
+    /// Merge exactly this commit into this branch.
+    Merge { head: String, target: String },
+    /// Send it back with a reason.
+    Return { head: String, target: String, reason: String },
+    /// Let a held stage start.
+    Start,
+}
+
+/// Closed `task_integrate` client command (protocol §8.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTaskIntegrate {
+    pub thread: String,
+    pub task: String,
+    pub attempt: String,
+    pub action: TaskIntegrateAction,
+}
+
+const TASK_RETURN_MAX_BYTES: usize = 16 * 1024;
+
+impl ParsedTaskIntegrate {
+    pub fn parse(body: &Value) -> Result<Self, ThreadOpError> {
+        let map = as_obj(body)?;
+        let base = ["op", "thread", "task", "attempt", "action", "origin"];
+        let text = |key: &str, max: usize| {
+            map.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.contains('\0'))
+                .map(str::to_owned)
+                .ok_or_else(|| ThreadOpError::invalid(format!("invalid {key}")))
+        };
+        let commit = || {
+            text("head", 64).and_then(|head| {
+                if crate::files::is_workspace_commit(&head) { Ok(head) } else { Err(ThreadOpError::invalid("head must be a commit")) }
+            })
+        };
+        let action = match map.get("action").and_then(Value::as_str) {
+            Some("merge") => {
+                ensure_exact_keys(map, &[&base[..], &["head", "target"]].concat(), &["ckpt"])?;
+                TaskIntegrateAction::Merge { head: commit()?, target: text("target", 1024)? }
+            }
+            Some("return") => {
+                ensure_exact_keys(map, &[&base[..], &["head", "target", "reason"]].concat(), &["ckpt"])?;
+                TaskIntegrateAction::Return {
+                    head: commit()?,
+                    target: text("target", 1024)?,
+                    reason: text("reason", TASK_RETURN_MAX_BYTES)?,
+                }
+            }
+            Some("start") => {
+                ensure_exact_keys(map, &base, &["ckpt"])?;
+                TaskIntegrateAction::Start
+            }
+            _ => return Err(ThreadOpError::invalid("unknown action")),
+        };
+        if map.get("origin").and_then(Value::as_str) != Some("user") {
+            return Err(ThreadOpError::invalid("origin must be user"));
+        }
+        let (thread, task, attempt) = (read_id(map, "thread")?, read_id(map, "task")?, read_id(map, "attempt")?);
+        if !is_task_attempt_pair(&task, &attempt) {
+            return Err(ThreadOpError::invalid("attempt must belong to task"));
+        }
+        Ok(Self { thread, task, attempt, action })
     }
 }
 

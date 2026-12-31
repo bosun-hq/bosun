@@ -1,0 +1,52 @@
+/* How the commits of a subtask get into the branch of its thread, inside its card, the plan panel and the map. */
+.stage { min-width: 0; display: flex; flex-direction: column; gap: 8px; font-size: 13px; line-height: 20px; color: var(--subtitle); }
+.stage p, .stage ul { margin: 0; }
+.stage ul { padding: 0; list-style: none; }
+.stage small { font-size: 12px; line-height: 16px; color: var(--description); }
+.subtask-card .stage, .bosun-task-map-details .stage { padding-top: 12px; border-top: 1px solid var(--hairline); }
+.stage__line { min-width: 0; display: flex; align-items: center; gap: 8px; }
+.stage__line > svg { flex-shrink: 0; color: var(--description); }
+.stage__grow { flex: 1; min-width: 0; }
+.stage__target { overflow-wrap: anywhere; }
+.stage__target code { font-family: var(--font-mono); font-size: 12px; color: var(--title); }
+.stage__quiet { color: var(--description); }
+.stage__counts { flex-shrink: 0; font-size: 12px; line-height: 16px; white-space: nowrap; }
+.stage__files { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.stage__files > .stage__line > .stage__grow { color: var(--title); }
+.stage__files li { min-width: 0; }
+.stage__file { width: 100%; min-width: 0; min-height: 24px; display: flex; align-items: center; gap: 8px; }
+.stage__file > svg { flex-shrink: 0; color: var(--description); }
+.stage__diff { margin: 4px 0 8px; max-height: 360px; overflow: auto; }
+/* The end of a path says more than its start. */
+.stage__path { flex: 1; min-width: 0; direction: rtl; text-align: left; font-family: var(--font-mono); font-size: 12px; line-height: 20px; color: var(--subtitle); }
+button.stage__file { cursor: pointer; }
+button.stage__file:hover .stage__path { color: var(--title); }
+.stage__conflicts li { font-family: var(--font-mono); font-size: 12px; color: var(--title); overflow-wrap: anywhere; }
+.stage__review { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px 12px; border-radius: 8px; background: var(--fill-weak); overflow-wrap: anywhere; }
+.stage__review > .stage__line { color: var(--title); }
+.stage__review[data-verdict="pass"] > .stage__line > svg { color: var(--success-fg); }
+.stage__review[data-verdict="changes"] > .stage__line > svg { color: var(--warning-fg); }
+.stage__review > ul { padding-left: 16px; list-style: disc; }
+.stage__return { display: flex; flex-direction: column; gap: 8px; }
+.stage__return > label { font-weight: 500; color: var(--title); }
+.stage__return textarea { width: 100%; min-height: 72px; padding: 8px 12px; resize: vertical; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font: inherit; color: var(--body); }
+.stage__return textarea::placeholder { color: var(--helper); }
+
+.stage-level [role="radiogroup"] { display: flex; flex-direction: column; gap: 4px; }
+.stage-level label { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border-radius: 8px; cursor: pointer; }
+.stage-level label:hover { background: var(--fill-weak); }
+.stage-level label[data-checked] { background: var(--fill); }
+.stage-level input { flex-shrink: 0; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--primary); }
+.stage-level input:disabled { opacity: 0.5; }
+.stage-level label > span { min-width: 0; display: flex; flex-direction: column; }
+.stage-level b { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--title); }
+.stage-level small { font-size: 12px; line-height: 16px; color: var(--description); }
+.bosun-thread-stages { padding: 12px 0; border-top: 1px solid var(--hairline); }
+.bosun-thread-stages > h3 { margin: 0 0 8px; font-size: 14px; line-height: 20px; font-weight: 500; color: var(--title); }
+
+@media (max-width: 639px) {
+  .stage__file { min-height: 36px; }
+  .stage__path { line-height: 36px; }
+  .stage__return textarea { font-size: 16px; }
+  .stage-level label { min-height: 44px; }
+}

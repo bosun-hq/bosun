@@ -1,5 +1,6 @@
 import {
   buildProjectIndex,
+  stageAsks,
   type AttentionItem,
   type BosunDataSource,
   type ConnectionState,
@@ -196,7 +197,7 @@ export function threadTaskStatus(
 ): TaskStatus {
   const has = (...states: SubtaskItem["state"][]) => threadSubtasks.some(s => states.includes(s.state));
   // A failed subtask asks for nothing: its result went to this thread. The task list keeps it.
-  const subWaiting = has("waiting_approval", "waiting_input");
+  const subWaiting = has("waiting_approval", "waiting_input") || threadSubtasks.some(s => stageAsks(s));
   if (thread.waiting.length > 0 || thread.badge === "waiting_approval" || subWaiting) return "waiting";
   const subRunning = has("queued", "running", "paused");
   if (thread.running || thread.badge === "running" || subRunning) return "running";
@@ -622,8 +623,9 @@ const WAITING_WORDS: Readonly<Record<Exclude<AttentionItem["kind"], "task_reques
   question: "回答",
   plan: "确认计划",
   secret: "填写密钥",
+  stage: "确认阶段",
 };
-const URGENCY: readonly AttentionItem["kind"][] = ["approval", "question", "plan", "secret"];
+const URGENCY: readonly AttentionItem["kind"][] = ["approval", "question", "plan", "secret", "stage"];
 
 /** What the user is waited for with, as one or two words. */
 export const waitingWord = (item: AttentionItem, sourceName?: string): string =>

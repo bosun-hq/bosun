@@ -71,7 +71,9 @@ Respect depth and permission bounds when delegating subtasks.\n\
 Keep secrets out of task text and schemas.\n\
 To get a credential, call request_secret. Never ask for one in a message.\n\
 A failed check is a result. Report it with the outcome.\n\
-If you are the parent, fix small findings yourself.\n";
+If you are the parent, fix small findings yourself.\n\
+For work in stages, set integrate on each task that changes code, add a second task with reviews for a check by another agent, and let later stages depend on the first. \
+Bosun merges the commits into your branch after the reviews pass and the user agrees, and tells you. Do not merge them yourself.\n";
 
 /// Added for the main chat of a project.
 pub const PROJECT_CHAT_GUIDANCE: &str = "\
@@ -961,7 +963,18 @@ fn build_tool_catalog() -> Value {
             ),
             "description": "Files the user sent in this thread that the child gets too, each named by id or name.",
         },
-        "dependsOn": ids("Tasks that must be done before this one starts."),
+        "dependsOn": ids("Tasks that must be done before this one starts. One with integrate must also be merged, and this task then starts from the merged code."),
+        "integrate": {
+            "type": "boolean",
+            "description": "Merge this task's commits into the branch of this thread once its reviews pass and the user agrees. \
+                It gets its own worktree from your current commit. Omit base and workspace. This thread needs a worktree of its own.",
+        },
+        "reviews": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "Task ID or intra-batch clientKey of an integrate task that this one reviews. It starts from that task's commit, only reads, \
+                and returns a verdict of pass or changes. Omit mode, returns, base and workspace. After new commits, call retry_task for the review.",
+        },
         "include": { "type": "string", "enum": ["results"], "description": "Add the results of the dependencies to the text." },
         "peers": ids("Optional explicit whitelist of peer task IDs (or intra-batch clientKeys) this task may message. Default off (empty).")
     });
@@ -1579,11 +1592,30 @@ pub(crate) struct PreparedSpawnEntry {
     /// Context from the paused attempt before this one.
     #[serde(default)]
     pub(crate) handoff: Option<crate::task_carry::Handoff>,
+    /// Its commits are merged into the parent's branch.
+    #[serde(default)]
+    pub(crate) integrate: bool,
+    /// The task whose commits this one reviews.
+    #[serde(default)]
+    pub(crate) reviews: Option<String>,
+    /// `base` is only known when the task is sent.
+    #[serde(default)]
+    pub(crate) late_base: bool,
+    /// The agent named `base` itself.
+    #[serde(default)]
+    pub(crate) names_base: bool,
     pub(crate) not_after_ms: Option<i64>,
     pub(crate) raw_peers: Vec<String>,
     pub(crate) raw_deps: Vec<String>,
     pub(crate) resolved_peers: Vec<String>,
     pub(crate) resolved_deps: Vec<String>,
+}
+
+impl PreparedSpawnEntry {
+    /// It starts from a commit of this machine that its target may not have.
+    pub(crate) fn has_stages(&self) -> bool {
+        self.integrate || self.reviews.is_some() || self.late_base
+    }
 }
 
 /// Target descriptor evaluated by `evaluate_caller_spawn_gate`.
@@ -2166,6 +2198,29 @@ async fn handle_spawn_batch(
                 );
             }
         }
+        let integrate = match obj.get("integrate") {
+            None | Some(Value::Null | Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return mcp_err("invalid", Some("integrate must be a boolean")),
+        };
+        let reviews = match obj.get("reviews") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if is_wire_id(s) => Some(s.clone()),
+            Some(_) => return mcp_err("invalid", Some("reviews must name one task")),
+        };
+        if integrate && reviews.is_some() {
+            return mcp_err("invalid", Some("a review changes nothing, so it cannot have integrate"));
+        }
+        if integrate && explicit_mode == Some(PermissionMode::ReadOnly) {
+            return mcp_err("invalid", Some("a read_only task has no commits to integrate"));
+        }
+        if reviews.is_some() && explicit_mode.is_some_and(|mode| mode != PermissionMode::ReadOnly) {
+            return mcp_err("invalid", Some("a review runs in read_only mode"));
+        }
+        if reviews.is_some() && profile.is_some() {
+            return mcp_err("unsupported_target", Some("this runtime cannot return a verdict. Use codex or claude for a review"));
+        }
+        let explicit_mode = if reviews.is_some() { Some(PermissionMode::ReadOnly) } else { explicit_mode };
         let requested_mode = explicit_mode.unwrap_or(current_mode);
 
         // Narrow child mode by live caller mode, target machine/peer cap, and what the runtime offers there.
@@ -2203,8 +2258,22 @@ async fn handle_spawn_batch(
             let cwd = shared.threads.lock().unwrap().get(&caller.thread_id).map(|st| st.cwd.clone());
             base = cwd.and_then(|cwd| crate::files::probe_git_branch_and_head(&cwd).1);
         }
-        let workspace = workspace.or(isolation);
-        let returns = obj.get("returns").filter(|v| !v.is_null()).cloned();
+        let mut workspace = workspace.or(isolation);
+        let mut returns = obj.get("returns").filter(|v| !v.is_null()).cloned();
+        let has_base = obj.get("base").is_some_and(|base| !base.is_null());
+        if integrate || reviews.is_some() {
+            if workspace.as_deref() == Some("shared") || has_base {
+                return mcp_err("invalid", Some("integrate and reviews choose the worktree and its base themselves. Omit isolation, workspace and base"));
+            }
+            workspace = Some("worktree".to_owned());
+            base = None;
+        }
+        if reviews.is_some() {
+            if returns.is_some() {
+                return mcp_err("invalid", Some("a review returns a verdict. Omit returns"));
+            }
+            returns = Some(crate::task_integration::review_schema());
+        }
         if let Some(ref schema) = returns {
             if let Err(code) = ResultSchema::new(schema) {
                 return mcp_err(code, Some("returns must be a supported JSON Schema"));
@@ -2293,7 +2362,7 @@ async fn handle_spawn_batch(
             effective_mode,
             model,
             effort,
-            text: text.to_owned(),
+            text: if integrate { crate::task_integration::with_commit_note(text) } else { text.to_owned() },
             workspace,
             base,
             returns,
@@ -2302,6 +2371,10 @@ async fn handle_spawn_batch(
             attachments,
             attachments_of: Some(caller.thread_id.clone()),
             handoff: None,
+            integrate,
+            reviews,
+            late_base: integrate,
+            names_base: has_base,
             raw_peers,
             raw_deps,
             resolved_peers: Vec::new(),
@@ -2344,6 +2417,9 @@ async fn handle_spawn_batch(
                 resolved.push(task);
             }
         }
+    }
+    if let Err((code, message)) = plan_stages(shared, &orch, caller, &mut prepared, &key_to_task).await {
+        return mcp_err(code, Some(&message));
     }
     let prepared_ids: HashSet<&str> = prepared.iter().map(|e| e.task_id.as_str()).collect();
     let mut settled: HashSet<&str> = HashSet::new();
@@ -2448,6 +2524,8 @@ async fn handle_spawn_batch(
             sent_text: None,
             failed_starts: 0,
             chain: task_queue::new_chain(),
+            may_start: false,
+            base_sent: None,
         })
         .collect();
     for d in &mut batch {
@@ -2518,6 +2596,83 @@ async fn handle_spawn_batch(
             "note": format!("{approved}End your turn after spawning; each outcome arrives later as a new [result of <task>] message. Do not poll."),
         }))
     }
+}
+
+/// Connects reviews and later stages to the tasks whose commits they start from.
+async fn plan_stages(
+    shared: &Arc<EngineShared>,
+    orch: &Orchestrator,
+    caller: &ActiveTurnBinding,
+    prepared: &mut [PreparedSpawnEntry],
+    key_to_task: &HashMap<String, String>,
+) -> Result<(), (&'static str, String)> {
+    let refuse = |code: &'static str, message: &str| Err((code, message.to_owned()));
+    let mut integrated: HashSet<String> = prepared.iter().filter(|e| e.integrate).map(|e| e.task_id.clone()).collect();
+    for id in prepared.iter().flat_map(|e| e.resolved_deps.iter().chain(&e.reviews)) {
+        let is_known = orch.get_task(id).is_some_and(|task| task.root_thread == caller.thread_id);
+        if is_known && task_queue::delegation(shared, id).is_some_and(|d| d.entry.integrate) {
+            integrated.insert(id.clone());
+        }
+    }
+    for entry in prepared.iter_mut() {
+        if let Some(ref named) = entry.reviews {
+            let task = key_to_task.get(named).unwrap_or(named).clone();
+            if !integrated.contains(&task) {
+                return refuse("dependency_invalid", "reviews must name a task of this thread that has integrate");
+            }
+            if !entry.resolved_deps.contains(&task) {
+                entry.resolved_deps.push(task.clone());
+            }
+            entry.reviews = Some(task);
+            entry.late_base = true;
+        } else if !entry.integrate && entry.resolved_deps.iter().any(|dep| integrated.contains(dep)) {
+            if entry.workspace.as_deref() != Some("worktree") {
+                return refuse(
+                    "invalid",
+                    "A task that depends on an integrate task needs isolation: worktree, because only this thread's branch has the merged code",
+                );
+            }
+            // A base that isolation chose is the commit before the merge. One that was named stays.
+            entry.late_base = !entry.names_base;
+        }
+    }
+    if !prepared.iter().any(PreparedSpawnEntry::has_stages) {
+        return Ok(());
+    }
+    let (work, thread) = (Arc::clone(shared), caller.thread_id.clone());
+    let checked = crate::thread_move::blocking(move || {
+        if !crate::task_integration::git_can_merge() {
+            return Err("old_git");
+        }
+        crate::task_integration::parent_tree(&work, &thread).map(drop)
+    });
+    match checked.await {
+        Ok(()) => {}
+        Err("old_git") => return refuse("unsupported_target", "integrate needs Git 2.38 or later on this machine"),
+        Err("no_branch") => return refuse("invalid", "integrate needs this thread's worktree to be on a branch"),
+        Err("no_worktree") => {
+            return refuse(
+                "invalid",
+                "integrate needs this thread to have its own worktree. This one works in the project's checkout, whose branch belongs to the user. \
+                 Spawn one task with isolation: worktree and let it run the stages",
+            )
+        }
+        Err(code) => return refuse(code, "This thread's worktree could not be read"),
+    }
+    for entry in prepared.iter().filter(|e| e.has_stages()) {
+        check_stage_target(shared, entry)?;
+    }
+    Ok(())
+}
+
+fn check_stage_target(shared: &EngineShared, entry: &PreparedSpawnEntry) -> Result<(), (&'static str, String)> {
+    if entry.is_local && !entry.same_workspace {
+        return Err(("invalid", "integrate and reviews need the project of this thread".to_owned()));
+    }
+    if !entry.is_local && !crate::task_integration::is_supported_on(shared, &entry.target) {
+        return Err(("unsupported_target", "The target machine needs a newer version of Bosun or Git for integrate and reviews".to_owned()));
+    }
+    Ok(())
 }
 
 /// Owns the terminal record for one waiting task approval. Dropping the HTTP
@@ -2615,6 +2770,12 @@ async fn request_daemon_spawn_approval(
         }
         if !e.resolved_deps.is_empty() {
             obj.insert("dependencies".into(), json!(e.resolved_deps));
+        }
+        if e.integrate {
+            obj.insert("integrate".into(), json!(true));
+        }
+        if let Some(ref reviewed) = e.reviews {
+            obj.insert("reviews".into(), json!(reviewed));
         }
         Value::Object(obj)
     };
@@ -2829,6 +2990,12 @@ fn format_task_status_entry(shared: &EngineShared, orch: &Orchestrator, t: &crat
     });
     if let Some(reason) = blocked_reason.or(t.reason.as_deref()).or(card["reason"].as_str()) {
         entry["reason"] = json!(reason);
+    }
+    if let Some(integration) = crate::task_integration::shown(shared, t) {
+        entry["integration"] = integration;
+    }
+    if card["held"] == true {
+        entry["reason"] = json!("waits_for_user");
     }
     if let Some(ref now) = t.now {
         entry["now"] = json!(now);
@@ -3084,6 +3251,17 @@ async fn handle_retry_task(
         entry.target_cap = resolved.cap;
         entry.has_peer_inventory = resolved.has_peer_inventory;
         entry.not_after_ms = not_after_ms;
+        if entry.reviews.is_some() {
+            if entry.profile.is_some() {
+                return mcp_err("unsupported_target", Some("this runtime cannot return a verdict. Use codex or claude for a review"));
+            }
+            entry.effective_mode = PermissionMode::ReadOnly;
+        }
+        if entry.has_stages() {
+            if let Err((code, message)) = check_stage_target(shared, entry) {
+                return mcp_err(code, Some(&message));
+            }
+        }
     }
 
     let gate_target = CallerSpawnGateTarget {

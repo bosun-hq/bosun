@@ -28,7 +28,7 @@ export type MachineReport = Pick<Machine,
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
   | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
   | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "mcpServers" | "modeCaps"
-  | "runsSubtasks" | "runsSubtaskProfiles" | "terminalInstance" | "terminalPolicy" | "sshHost" | "homeDirectory" | "leftAccount">;
+  | "runsSubtasks" | "runsSubtaskProfiles" | "mergesStages" | "terminalInstance" | "terminalPolicy" | "sshHost" | "homeDirectory" | "leftAccount">;
 
 const SSH_HOST = /^(?:[a-z\d_][a-z\d_.-]*@)?[a-z\d_][a-z\d_.-]*$/i;
 
@@ -75,6 +75,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(inventory.threadDeletion === true && { supportsThreadDeletion: true }),
     ...(inventory.threadFork === true && { supportsFork: true }),
     ...(inventory.taskOrchestrationV1 === true && { runsSubtasks: true }),
+    ...(inventory.taskIntegration === true && { mergesStages: true }),
     ...(inventory.taskProfileChildren === true && { runsSubtaskProfiles: true }),
     ...(mcpServers && { mcpServers }),
     ...(modeCaps && { modeCaps }),

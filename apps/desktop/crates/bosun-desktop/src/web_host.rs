@@ -1198,6 +1198,7 @@ enum DesktopBridgeAction {
         #[serde(rename = "threadId")]
         thread_id: String,
         path: Option<String>,
+        base: Option<String>,
     },
     ReadProjectFile {
         #[serde(rename = "threadId")]
@@ -1987,8 +1988,8 @@ async fn handle_bridge_action(
         DesktopBridgeAction::GitHubCommand { thread_id, command } => {
             ClientAction::GitHubCommand { thread_id, command }
         }
-        DesktopBridgeAction::ReadWorkspace { thread_id, path } => {
-            ClientAction::ReadWorkspace { thread_id, path }
+        DesktopBridgeAction::ReadWorkspace { thread_id, path, base } => {
+            ClientAction::ReadWorkspace { thread_id, path, base }
         }
         DesktopBridgeAction::ReadProjectFile { thread_id, path, list, whole } => {
             ClientAction::ReadProjectFile { thread_id, path, list, whole }
