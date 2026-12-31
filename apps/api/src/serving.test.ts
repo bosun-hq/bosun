@@ -434,18 +434,44 @@ test.skipIf(!testPostgresUrl)("a connection that was cut without a word does not
 
 test.skipIf(!testPostgresUrl)("the API stays when its connections end, and works again when PostgreSQL does", async () => {
   const world = await setup();
+  // One connection of its own, so that it never ends another one that it needs. Bun 1.4.3 can hang then.
+  const killer = createPostgres(world.url, { max: 1 });
   try {
     const api = await world.start("a");
     await write(api, "one", 1);
     for (let i = 0; i < 5; i++) {
-      await world.admin`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`;
+      await killer`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`;
       await Bun.sleep(50);
     }
+    // A write that hangs ends when the API replaces its connections, after two checks without an answer.
+    await until(() => write(api, "one", 2).then(() => true, () => false), 15_000);
+    await until(async () => await world.health(api) === 200);
+    expect(world.events).toEqual(["a serves"]);
+  } finally {
+    await killer.close();
+    await world.close();
+  }
+}, 30_000);
+
+/** Bun 1.4.3 sometimes leaves a pool like this after its connections were cut: every query fails at once, for good. */
+const breakConnections = (api: Api) => (storeOf(api).db as unknown as { $client: { close(options: { timeout: number }): Promise<void> } }).$client.close({ timeout: 0.001 });
+
+test.skipIf(!testPostgresUrl)("connections that fail for good are replaced", async () => {
+  const world = await setup();
+  try {
+    const api = await world.start("a");
+    await write(api, "one", 1);
+    await breakConnections(api);
     await until(() => write(api, "one", 2).then(() => true, () => false));
     await until(async () => await world.health(api) === 200);
     expect(world.events).toEqual(["a serves"]);
+
+    const next = await world.start("b");
+    await breakConnections(next);
+    await until(async () => { await world.request(next); return world.events.includes("b serves"); });
+    await write(next, "one", 3);
   } finally { await world.close(); }
-});
+}, 20_000);
 
 test.skipIf(!testPostgresUrl || !testPostgresPoolerUrl || !testPgBouncerAdminUrl)("PgBouncer pauses at once while the API runs through it, and the API goes on after RESUME", async () => {
   const world = await setup(true);

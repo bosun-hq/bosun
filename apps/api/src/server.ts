@@ -189,7 +189,6 @@ function blobMember(ws: WS) {
 
 const PAGE = 200;
 const DATABASE_ANSWER_MS = 5_000;
-class NoAnswer extends Error {}
 /** What a health check or a browser asks for on its own is not work, so it must not make a waiting API take over. */
 const isWork = (req: Request, path: string) => req.method !== "OPTIONS" && path !== "/v0/capabilities" && path !== VAPID_PUBLIC_KEY_PATH &&
   (path === "/ws" || path === "/admin" || /^\/(api|v0|v1|m|admin)\//.test(path));
@@ -218,7 +217,7 @@ export interface RelayServing {
   claim(options?: { vacant?: boolean }): Promise<boolean>;
   check(): Promise<"serving" | "restarted" | "lost">;
   release(): Promise<void>;
-  /** Replaces connections that do not answer any more. */
+  /** Replaces the connections if new ones work and these do not. */
   renew(): Promise<void>;
   /** True once the API that took over has stopped in an orderly way. */
   vacant(): Promise<boolean>;
@@ -2816,7 +2815,12 @@ export function serveRelay(
     return activation ??= (async () => {
       // One that has just failed must not take the work from an API that can do it.
       const vacant = starting || broken || performance.now() < yieldUntil;
-      if (!await ownership.claim({ vacant })) return false;
+      const claimed = await ownership.claim({ vacant }).catch(error => {
+        // The connections can be what is broken. The next request finds new ones.
+        void ownership.renew().catch(() => {});
+        throw error;
+      });
+      if (!claimed) return false;
       // The other API may have changed everything since this one last worked.
       forgetAll();
       rotation.close();
@@ -2893,11 +2897,12 @@ export function serveRelay(
         for (const ws of connections) closeSocket(ws, 1012, "database restarted");
       }
       unanswered = false;
-    } catch (error) {
+    } catch {
       if (!serving) return;
       databaseAnswers = false;
       unanswered = true;
-      if (error instanceof NoAnswer) await ownership.renew();
+      // Not only without an answer: Bun 1.4.3 can keep a pool whose connections were cut, and then every query fails at once.
+      await ownership.renew();
     } finally {
       checking = false;
     }
@@ -2909,7 +2914,7 @@ export function serveRelay(
     let timer: Timer | undefined;
     try {
       return await Promise.race([check, new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new NoAnswer("PostgreSQL does not answer")), DATABASE_ANSWER_MS);
+        timer = setTimeout(() => reject(new Error("PostgreSQL does not answer")), DATABASE_ANSWER_MS);
       })]);
     } finally { clearTimeout(timer); }
   }
