@@ -138,6 +138,13 @@ describe("what stays hidden", () => {
     expect(after.filter(h => isHiddenProject(h, hidden)).map(h => h.name)).toEqual(["app"]);
   });
 
+  it("keeps a repository hidden when another machine gets a checkout, or its machine is added again", () => {
+    const [before] = homesOf(machine("a", [dir("p1", "app", remote)]));
+    const hidden = new Set(hiddenProjectIds(before!));
+    expect(homesOf(machine("a", [dir("p1", "app", remote)]), machine("b", [dir("p7", "app", remote)])).map(h => isHiddenProject(h, hidden))).toEqual([true]);
+    expect(homesOf(machine("c", [dir("p1", "app", remote)])).map(h => isHiddenProject(h, hidden))).toEqual([true]);
+  });
+
   it("does not hide another directory that later gets the same key", () => {
     const [before] = homesOf(machine("a", [dir("p1", "tmp")]));
     const hidden = new Set(hiddenProjectIds(before!));

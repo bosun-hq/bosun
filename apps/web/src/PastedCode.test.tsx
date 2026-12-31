@@ -49,6 +49,9 @@ describe("code that a person pastes without a fence", () => {
     ["yaml", "services:\n  web:\n    ports:\n      - 80:80"],
     ["diff", "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;"],
     ["bash", "curl https://a.b/c \\\n  -H 'x: y' \\\n  -d '{}'"],
+    ["javascript", "/**\n * 计算总价\n */\nfunction total(a) {\n  /*\n   * 说明\n   */\n  return a;\n}\n// 结束"],
+    ["javascript", "const View = () => {\n  return (\n    <p>\n      你好\n    </p>\n  );\n};"],
+    ["python", "@cached\ndef one():\n    return 1"],
     ["html", '<div class="a">\n  <span>你好</span>\n</div>'],
     ["javascript", "const text = `\n第一行\n第二行\n`;\nconsole.log(text); // 输出"],
   ])("knows %s", (language, code) => {
@@ -58,6 +61,9 @@ describe("code that a person pastes without a fence", () => {
   it.each([
     ["sentences", "先看看登录页；\n再改 foo() 的返回值;\n最后 git push 就行"],
     ["English", "I tried this (twice);\ngit is slow today, why?\nif you can: please check\nfor example:\nthe first one"],
+    ["words that start like a command", "git is slow\nnode is slower\nplease check"],
+    ["mentions", "@alice\n@bob\nplease look"],
+    ["formulas", "$$\nE = mc^2\na = b\n$$\n\n\\[\nx = 1\ny = 2\n\\]\n\n\\begin{aligned}\na = b\nc = d\n\\end{aligned}"],
     ["lists", "- 第一项\n  - 里面的\n    1. 更里面\n- `const a = 1;`\n\n1. 一\n2. 二"],
     ["headings, quotes and tables", "# 标题\n\n> 引用\n> 两行\n\n| a | b |\n| - | - |\n| 1 | 2 |"],
     ["a fence", "```ts\nconst a = 1;\n  const b = 2;\n```\n好了"],
@@ -68,7 +74,7 @@ describe("code that a person pastes without a fence", () => {
 
   it("keeps the indentation of ordinary lines", () => {
     const { container } = render(<MarkdownBody markdown={"目录\n  前端\n    组件"} typed />);
-    expect(container.querySelector("p")!.textContent).toBe("目录\n\u00a0\u00a0前端\n\u00a0\u00a0\u00a0\u00a0组件");
+    expect(container.querySelector("p")!.textContent).toBe("目录\n  前端\n    组件");
   });
 
   it.each([
@@ -80,6 +86,13 @@ describe("code that a person pastes without a fence", () => {
     const { container } = render(<MarkdownBody markdown={text} typed />);
     const plain = render(<MarkdownBody markdown={text} />);
     expect(container.innerHTML).toBe(plain.container.innerHTML);
+  });
+
+  it("reads a long run of comments once", () => {
+    const text = "// some comment text here\n".repeat(20_000);
+    const start = performance.now();
+    expect(fencePastedCode(text)).toBe(text);
+    expect(performance.now() - start).toBeLessThan(1_500);
   });
 
   it("does not touch what the agent writes", () => {

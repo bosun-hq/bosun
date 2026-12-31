@@ -22,6 +22,7 @@ it("shows the whole result in place without opening the subtask", () => {
   render(<TaskResult item={item} md={NOTES} task={task} onOpenThread={open} />);
   fireEvent.click(screen.getByRole("button", { name: "展开结果" }));
   expect(screen.getByText("停下来看失败的测试。")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "收起结果" }).querySelector("svg")).not.toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "收起结果" }));
   expect(screen.queryByText("停下来看失败的测试。")).toBeNull();
   expect(open).not.toHaveBeenCalled();

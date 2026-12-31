@@ -366,52 +366,53 @@ async function verifyDirectSameDatabaseLease(
   }
 }
 
-/** A check that got no answer for this long has a dead connection, or waits behind a paused pooler. It starts anew. */
-const BUSINESS_CHECK_TIMEOUT_MS = 30_000;
+/** Checks that may wait for an answer at the same time. The oldest gives way to a new one. */
+const MAX_BUSINESS_CHECKS = 3;
 
 /**
  * Finds out when the business connection leads to another server than the lease, for example because PgBouncer was
  * paused, pointed at a promoted standby and resumed while the old primary still runs. The lease then excludes nobody.
- * Only an answer counts. While the pooler is paused or away nothing is written either.
+ * Only an answer counts. While the pooler is paused or away nothing is written either. A check without an answer can
+ * hang on a dead connection while new ones already reach another server, so the next one opens its own connection.
  */
 function watchBusinessDatabase(businessUrl: string, leasePid: number, leaseServer: string, mode: string, onDiverged: () => void) {
-  let client: SQL | undefined;
-  let startedAt = 0;
+  let idle: SQL | undefined;
+  const waiting = new Set<SQL>();
   let stopped = false;
-  const reset = () => {
-    const old = client;
-    client = undefined;
-    return old?.close({ timeout: 0 }).catch(() => {});
-  };
+  const drop = (client: SQL) => client.close({ timeout: 0 }).catch(() => {});
   return {
     check() {
       if (stopped) return;
-      if (client && startedAt) {
-        if (performance.now() - startedAt < BUSINESS_CHECK_TIMEOUT_MS) return;
-        void reset();
+      if (waiting.size >= MAX_BUSINESS_CHECKS) {
+        const [oldest] = waiting;
+        waiting.delete(oldest!);
+        void drop(oldest!);
       }
-      const current = client ??= new SQL({
+      const client = idle ?? new SQL({
         url: businessUrl, adapter: "postgres", max: 1, idleTimeout: 0, maxLifetime: 0, connectionTimeout: 10, prepare: false,
       });
-      startedAt = performance.now();
-      void current<{ same: boolean }[]>`SELECT extract(epoch FROM pg_postmaster_start_time())::text = ${leaseServer} AND EXISTS (
+      idle = undefined;
+      waiting.add(client);
+      void client<{ same: boolean }[]>`SELECT extract(epoch FROM pg_postmaster_start_time())::text = ${leaseServer} AND EXISTS (
         SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = ${leasePid}
           AND classid = 1819504042 AND objid = 2 AND objsubid = 2
           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
           AND mode = ${mode} AND granted
       ) AS same`.then(([row]) => {
-        if (stopped || client !== current) return;
-        startedAt = 0;
+        if (!waiting.delete(client)) return;
+        if (idle) void drop(client);
+        else idle = client;
         if (row?.same === false) onDiverged();
       }, () => {
-        if (client !== current) return;
-        startedAt = 0;
-        void reset();
+        if (waiting.delete(client)) void drop(client);
       });
     },
     async stop() {
       stopped = true;
-      await reset();
+      const clients = [...waiting, ...(idle ? [idle] : [])];
+      waiting.clear();
+      idle = undefined;
+      await Promise.all(clients.map(drop));
     },
   };
 }

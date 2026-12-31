@@ -206,7 +206,7 @@ export function TaskResult({ item, md, original, task, phone = false, onOpenThre
           <span className="ask__badge" data-tone={failed ? "danger" : "success"}>{state}</span>
         </button>
         <button type="button" className="msg-action" aria-label={toggle} title={toggle} aria-expanded={open} aria-controls={detail} onClick={() => setOpen(!open)}>
-          <Icon name={open ? "chevron-up" : "chevron-down"} size={14} />
+          <Icon name="chevron-down" size={14} />
         </button>
       </div>
       {open && (

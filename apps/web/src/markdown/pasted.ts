@@ -9,16 +9,18 @@ const OTHER_BLOCK = /^\s*(?:#{1,6}\s|\||`{3}|~{3})/;
 const COMMENT = /^\s*(?:\/\/|\/\*|\*\/|#(?!!)|--\s)/;
 
 const COMMANDS = "git|npm|npx|bun|bunx|pnpm|yarn|docker|kubectl|curl|wget|ssh|scp|cd|ls|mkdir|rm|cp|mv|chmod|chown|brew|apt|apt-get|pip|pip3|python|python3|node|cargo|systemctl|psql|tar|sudo|echo|export|source";
+const SUBCOMMAND = /^(?:\$ )?(?:sudo )?(?:git|npm|bun|pnpm|yarn|docker|kubectl|brew|apt|apt-get|pip|pip3|cargo|systemctl) (?:add|apply|branch|build|checkout|ci|clone|commit|compose|delete|describe|dev|diff|disable|enable|exec|fetch|get|images|init|install|list|log|login|logs|merge|ps|publish|pull|push|rebase|remote|remove|reset|restart|run|show|start|stash|status|stop|switch|tag|test|uninstall|up|update|upgrade)(?: \S+)?$/;
 const COMMAND = new RegExp(`^(?:\\$ )?(?:${COMMANDS})(?: \\S+)+$`);
 
 const isShell = (line: string) =>
   /^#!/.test(line) || /^\$ \S/.test(line) || /^[A-Z_][A-Z0-9_]*=\S*(?: |$)/.test(line)
-  // "git is slow" is a sentence. A command is short, or has a flag, a path or an address.
-  || (COMMAND.test(line) && !/[.?!:,]$/.test(line) && (line.split(" ").length <= 3 || /\s-{1,2}\w|[/=|&]|\.\w/.test(line)));
+  // "git is slow" is a sentence. A command has a known subcommand, a flag, a path or an address, or is `cd` and a name.
+  || (COMMAND.test(line) && !/[.?!:,]$/.test(line) && (SUBCOMMAND.test(line) || /^(?:cd|mkdir) \S+$/.test(line) || /\s-{1,2}\w|[/=|&]|\.\w/.test(line)));
 const isSql = (line: string) =>
   /^(?:SELECT|INSERT INTO|UPDATE|DELETE FROM|CREATE (?:TABLE|INDEX|UNIQUE|VIEW)|ALTER TABLE|DROP TABLE|FROM|WHERE|(?:LEFT |RIGHT |INNER )?JOIN|ORDER BY|GROUP BY|HAVING|LIMIT|VALUES|RETURNING)\b/.test(line);
 const isPython = (line: string, next: string) =>
-  /^(?:async )?def \w+\(/.test(line) || /^from [\w.]+ import \S/.test(line) || /^import [\w.]+(?: as \w+)?$/.test(line) || /^@\w[\w.]*(?:\(.*\))?$/.test(line)
+  /^(?:async )?def \w+\(/.test(line) || /^from [\w.]+ import \S/.test(line) || /^import [\w.]+(?: as \w+)?$/.test(line)
+  || (/^@\w[\w.]*(?:\(.*\))?$/.test(line) && /^\s*(?:@\w[\w.]*\(|(?:async )?def |class |export |public |private |protected |static )/.test(next))
   || (/^(?:class|if|elif|else|for|while|try|except|with|finally)\b.*:$/.test(line) && /^\s+\S/.test(next));
 const isMarkup = (line: string) => /^<\/?[A-Za-z][\w.-]*(?:\s[^<>]*)?\/?>/.test(line) || /^<(?:!--|!DOCTYPE|\?xml)/i.test(line);
 const isJson = (line: string) => /^"[^"]+"\s*:\s*\S/.test(line);
@@ -70,21 +72,32 @@ const count = (text: string, chars: RegExp) => text.match(chars)?.length ?? 0;
 
 type Block = { end: number; code: string[]; language: Language; rest: string };
 
-/** The code that starts at line `from`, or null when the lines there are not plainly code. */
-function codeAt(lines: readonly string[], from: number, inFence: readonly boolean[]): Block | null {
+/** The code that starts at line `from`, if the lines there are plainly code. No other code starts before `scanned`. */
+function codeAt(lines: readonly string[], from: number, inFence: readonly boolean[]): { block?: Block; scanned: number } {
   const votes = new Map<Language, number>();
   let found = 0;
   let depth = 0;
   let inTemplate = false;
+  let inComment = false;
+  /** How many tags of HTML or JSX are open. */
+  let tags = 0;
   let end = from;
   let rest = "";
-  for (let i = from; i < lines.length && !inFence[i]; i++) {
+  let i = from;
+  for (; i < lines.length && !inFence[i]; i++) {
     const line = lines[i]!;
     if (!line.trim()) continue;
+    if (inComment || /^\s*(?:\/\/|\/\*)/.test(line)) {
+      const opened: boolean = inComment || /^\s*\/\*/.test(line);
+      inComment = opened && !line.includes("*/");
+      // A comment right after code belongs to it, once it is closed.
+      if (found > 0 && !inComment && lines.slice(end, i).every(above => above.trim())) end = i + 1;
+      continue;
+    }
     const mask = maskText(line);
     const open = depth > 0 || inTemplate;
     const comment = COMMENT.test(line);
-    if (!comment && CJK.test(mask) && !inTemplate) {
+    if (!comment && CJK.test(mask) && !inTemplate && !((tags > 0 || depth > 0) && /^\s+\S/.test(line) && !LIST_OR_QUOTE.test(line))) {
       const at = wordsAfterCode(mask);
       const head = line.slice(0, at).trim();
       // A quote or a bracket alone closes what is above it.
@@ -117,16 +130,36 @@ function codeAt(lines: readonly string[], from: number, inFence: readonly boolea
     }
     depth = Math.max(0, depth + count(mask, /[([{]/g) - count(mask, /[)\]}]/g));
     if (count(mask, /`/g) % 2) inTemplate = !inTemplate;
+    if (language === "html") tags = Math.max(0, tags + count(mask, /<[A-Za-z](?:[^<>]*[^<>/])?>/g) - count(mask, /<\//g));
+    if (/\/\*(?!.*\*\/)/.test(mask)) inComment = true;
   }
   // One line may be a sentence that happens to look like code.
-  if (found < 2) return null;
+  if (found < 2) return { scanned: i };
   const code = lines.slice(from, end);
   if (rest) code[code.length - 1] = maskSplit(code[code.length - 1]!);
+  // JSX has more lines of markup than of script. What comes first tells it from a page with a script in it.
+  if (votes.has("javascript") && votes.has("html")) votes.delete([...votes.keys()].find(name => name === "javascript" || name === "html") === "html" ? "javascript" : "html");
   const [language = ""] = [...votes].sort((a, b) => b[1] - a[1])[0] ?? [];
-  return { end, code, language, rest };
+  return { block: { end, code, language, rest }, scanned: i };
 }
 
 const maskSplit = (line: string) => line.slice(0, wordsAfterCode(maskText(line))).trimEnd();
+
+const MATH: readonly (readonly [RegExp, RegExp])[] = [[/^\s*\$\$(?!.*\$\$)/, /\$\$/], [/^\s*\\\[(?!.*\\\])/, /\\\]/], [/^\s*\\begin\{/, /\\end\{/]];
+
+/** Marks the lines of formulas that take several lines: an equation looks like an assignment. */
+function markMathLines(lines: readonly string[], marked: boolean[]) {
+  const unclosed = new Set<RegExp>();
+  for (let i = 0; i < lines.length; i++) {
+    if (marked[i]) continue;
+    const [, close] = MATH.find(([open, end]) => !unclosed.has(end) && open.test(lines[i]!)) ?? [];
+    if (!close) continue;
+    let end = close.source.includes("end") ? i : i + 1;
+    while (end < lines.length && !marked[end] && !close.test(lines[end]!)) end++;
+    if (end >= lines.length) unclosed.add(close);
+    else if (!marked[end]) for (; i <= end; i++) marked[i] = true;
+  }
+}
 
 /** Markdown for a message that a person typed: pasted code in a fence, and the indentation of plain lines kept. */
 export function fencePastedCode(md: string): string {
@@ -134,8 +167,10 @@ export function fencePastedCode(md: string): string {
   const lines = md.replace(/\r\n?/g, "\n").split("\n");
   const inFence = lines.map(() => false);
   scanLines(lines, (_, i, fence) => { if (fence) inFence[i] = true; });
+  markMathLines(lines, inFence);
   const out: string[] = [];
   let inList = false;
+  let scanned = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (inFence[i]) {
@@ -145,7 +180,9 @@ export function fencePastedCode(md: string): string {
     if (LIST_OR_QUOTE.test(line)) inList = true;
     else if (/^\S/.test(line) && !lines[i - 1]?.trim()) inList = false;
     // Code inside a list item belongs to the item, and Markdown keeps it there.
-    const block = line.trim() && !(inList && /^\s/.test(line)) && !/^\s*#(?!!|include)/.test(line) ? codeAt(lines, i, inFence) : null;
+    const at = i >= scanned && line.trim() && !(inList && /^\s/.test(line)) && !/^\s*#(?!!|include)/.test(line) ? codeAt(lines, i, inFence) : undefined;
+    if (at) scanned = Math.max(at.scanned, i + 1);
+    const block = at?.block;
     if (block) {
       const fence = fenceFor(block.code);
       out.push(fence + block.language, ...block.code, fence);

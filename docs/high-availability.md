@@ -61,7 +61,7 @@ Deployment coordination for `BOSUN_API_PG_LEASE_URL_FILE`:
 
 - Allow network reachability from `bosun-api` directly to the PostgreSQL primary (not through PgBouncer in either transaction or session mode, since a PgBouncer session-mode connection still pins a server backend during `PAUSE`).
 - The URL must always lead to the **current** primary: a DNS name, virtual address or TCP proxy that follows it. With the address of one fixed member, the API does not start after a switchover (`lease_in_recovery`) until the file is changed.
-- Every 5 seconds each replica checks that both URLs still lead to the same server, and exits when they do not, for example after `PAUSE`, a new primary in PgBouncer and `RESUME` while the old primary still runs. For those few seconds the lease on the old primary does not keep another instance out of the new one, so stop or fence the old primary before `RESUME`.
+- Every 5 seconds each replica checks that both URLs still lead to the same server, and exits when they do not, for example after `PAUSE`, a new primary in PgBouncer and `RESUME` while the old primary still runs. That takes up to about 10 seconds, also when a connection to the old address hangs. Until then the lease on the old primary does not keep another instance out of the new one, so stop or fence the old primary before `RESUME`.
 - Budget `max_connections` in PostgreSQL for 1 direct lease connection per `bosun-api` replica (plus 1 extra during rolling updates) in addition to PgBouncer's server pool.
 - Set `server_login_retry` to 1 or 2 in PgBouncer: with the default, PgBouncer refuses connections for 15 seconds after it found PostgreSQL down.
 

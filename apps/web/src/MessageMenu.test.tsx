@@ -94,7 +94,7 @@ it("stays open with the selection while the thread scrolls by itself, and goes w
   // WebKit drops the selection when the menu takes the focus, and again when the button is released.
   const focus = HTMLElement.prototype.focus;
   vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement, options) { focus.call(this, options); document.getSelection()!.removeAllRanges(); });
-  fireEvent.contextMenu(text, { clientX: 40, clientY: 40 });
+  fireEvent.contextMenu(text, { clientX: 40, clientY: 40, buttons: 2 });
   expect(document.getSelection()!.toString()).toBe("先跑测试");
   document.getSelection()!.removeAllRanges();
   fireEvent.mouseUp(text, { button: 2 });
@@ -105,4 +105,16 @@ it("stays open with the selection while the thread scrolls by itself, and goes w
   expect(screen.getByTestId("quote-selection")).toBeInTheDocument();
   fireEvent.wheel(document.body);
   await waitFor(() => expect(screen.queryByTestId("msg-menu:u1")).not.toBeInTheDocument());
+});
+
+it.each([0, 2])("does not bring the selection back when a press elsewhere closes it (buttons %i)", async buttons => {
+  render(<UserMessage item={user} last={false} onQuote={vi.fn()} />);
+  const text = screen.getByText("先跑测试");
+  act(() => document.getSelection()!.selectAllChildren(text));
+  fireEvent.contextMenu(text, { clientX: 40, clientY: 40, buttons });
+  fireEvent.pointerDown(document.body);
+  act(() => document.getSelection()!.removeAllRanges());
+  fireEvent.mouseUp(document.body);
+  await waitFor(() => expect(screen.queryByTestId("msg-menu:u1")).not.toBeInTheDocument());
+  expect(document.getSelection()!.toString()).toBe("");
 });

@@ -76,13 +76,15 @@ function focusBeside(element: HTMLElement | null | undefined): () => void {
 }
 
 /** An open menu. The page draws it while it is open, and stops when `onClose` is called. */
-export function Menu({ label, items, anchor, align = "end", width, testId, onClose }: {
+export function Menu({ label, items, anchor, align = "end", width, testId, pressing = false, onClose }: {
   label: string;
   items: MenuItems;
   anchor: MenuAnchor;
   align?: "start" | "end";
   width?: number | undefined;
   testId?: string | undefined;
+  /** The mouse button that opened it is still down. */
+  pressing?: boolean;
   onClose: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
@@ -132,11 +134,14 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
     // The press that opened the menu can end over it, and WebKit then drops the selection once more.
     let settle: ReturnType<typeof setTimeout> | undefined;
     const released = () => { settle = setTimeout(keepSelection); };
-    window.addEventListener("mouseup", released, { capture: true, once: true });
+    if (pressing) window.addEventListener("mouseup", released, { capture: true, once: true });
     const outside = (event: globalThis.PointerEvent) => {
       const target = event.target as Node;
       // The button's own press closes the menu.
-      if (!panel.current?.contains(target) && !button?.current?.contains(target)) close(false);
+      if (!panel.current?.contains(target) && !button?.current?.contains(target)) {
+        window.removeEventListener("mouseup", released, true);
+        close(false);
+      }
     };
     const onScroll = (event: Event) => {
       if (button && !panel.current?.contains(event.target as Node)) put();
@@ -178,7 +183,7 @@ export function Menu({ label, items, anchor, align = "end", width, testId, onClo
       window.removeEventListener("resize", leave);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [button, close, put]);
+  }, [button, close, put, pressing]);
 
   /** One highlight that slides from row to row. */
   const light = (row: HTMLElement | null, danger = false) => {
@@ -297,12 +302,12 @@ export function useContextMenu({ label, items, width, testId, links, render }: {
   open: boolean;
   menu: ReactNode;
 } {
-  const [at, setAt] = useState<{ x: number; y: number; pressed: HTMLElement; time: number }>();
+  const [at, setAt] = useState<{ x: number; y: number; pressed: HTMLElement; time: number; pressing: boolean }>();
   const hold = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number }>(undefined);
   const held = useRef(false);
   const drop = () => { clearTimeout(hold.current?.timer); hold.current = undefined; };
   useEffect(() => drop, []);
-  const openAt = (x: number, y: number, pressed: HTMLElement) => { drop(); if (tidyMenu(items(pressed)).length > 0) setAt({ x, y, pressed, time: performance.now() }); };
+  const openAt = (x: number, y: number, pressed: HTMLElement, pressing = false) => { drop(); if (tidyMenu(items(pressed)).length > 0) setAt({ x, y, pressed, time: performance.now(), pressing }); };
   const on = {
     onContextMenu: (event: MouseEvent<HTMLElement>) => {
       // A link or a field keeps the browser's own menu.
@@ -314,7 +319,7 @@ export function useContextMenu({ label, items, width, testId, links, render }: {
       event.stopPropagation();
       // The keyboard's menu key has no pointer.
       const box = event.currentTarget.getBoundingClientRect();
-      if (!held.current) openAt(event.clientX || box.left + 16, event.clientY || box.bottom, pressed);
+      if (!held.current) openAt(event.clientX || box.left + 16, event.clientY || box.bottom, pressed, event.buttons !== 0);
     },
     onPointerDown: (event: PointerEvent<HTMLElement>) => {
       held.current = false;
@@ -351,6 +356,6 @@ export function useContextMenu({ label, items, width, testId, links, render }: {
   const onClose = () => setAt(undefined);
   const menu = at && (render
     ? render({ items: items(at.pressed), onClose })
-    : <Menu key={at.time} label={label} items={items(at.pressed)} anchor={at} width={width} testId={testId} onClose={onClose} />);
+    : <Menu key={at.time} label={label} items={items(at.pressed)} anchor={at} width={width} testId={testId} pressing={at.pressing} onClose={onClose} />);
   return { on, open: at !== undefined, menu };
 }

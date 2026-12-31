@@ -19,6 +19,7 @@ interface MarkdownNode {
   type: string;
   value?: string;
   children?: MarkdownNode[];
+  data?: { hName: string; hProperties: Record<string, string> };
 }
 
 /** Shows a line break as one. Agents write lists with one entry per line, which Markdown would run together. */
@@ -34,6 +35,25 @@ function remarkLineBreaks() {
         const text = value ? [{ type: "text", value }] : [];
         return i === 0 ? text : [{ type: "break" }, ...text];
       });
+    });
+  };
+  return visit;
+}
+
+/** Draws the indentation that `fencePastedCode` keeps as spaces, so that a copy of the text has spaces too. */
+function remarkIndents() {
+  const visit = (node: MarkdownNode) => {
+    if (!node.children) return;
+    node.children = node.children.flatMap((child, i, all): MarkdownNode[] => {
+      visit(child);
+      const spaces = child.type === "text" && (i === 0 || all[i - 1]!.type === "break") ? /^\u00a0+/.exec(child.value ?? "")?.[0] : undefined;
+      if (!spaces) return [child];
+      return [
+        // The spaces right after a break would be dropped.
+        { type: "text", value: "" },
+        { type: "indent", children: [{ type: "text", value: " ".repeat(spaces.length) }], data: { hName: "span", hProperties: { className: "md-indent" } } },
+        { type: "text", value: child.value!.slice(spaces.length) },
+      ];
     });
   };
   return visit;
@@ -93,8 +113,8 @@ export const MarkdownBody = React.memo(function MarkdownBody({ markdown, streami
   const { text, formulas } = message;
   const open = useMemo(() => (streaming ? openFence(text) : null), [streaming, text]);
   const plugins = useMemo(
-    () => [remarkGfm, remarkCjkFriendly, remarkLineBreaks, () => (tree: unknown) => markMath(tree as Parameters<typeof markMath>[0], formulas)],
-    [formulas],
+    () => [remarkGfm, remarkCjkFriendly, remarkLineBreaks, ...(typed ? [remarkIndents] : []), () => (tree: unknown) => markMath(tree as Parameters<typeof markMath>[0], formulas)],
+    [formulas, typed],
   );
   return (
     <MessageTextContext.Provider value={message}>

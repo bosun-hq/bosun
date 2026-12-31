@@ -1055,7 +1055,10 @@ test.skipIf(!testPostgresUrl || !testPostgresPoolerUrl)("dedicated direct lease 
   }
 });
 
-test.skipIf(!testPostgresUrl)("dedicated direct lease is lost when the business connection leads to another database than at startup", async () => {
+test.skipIf(!testPostgresUrl).each([
+  ["breaks", false],
+  ["hangs", true],
+] as const)("dedicated direct lease is lost when the business connection %s and then leads to another database than at startup", async (_, hangs) => {
   const database = await testPostgresDatabase(testPostgresUrl!);
   const other = await testPostgresDatabase(testPostgresUrl!);
   const target = new URL(testPostgresUrl!);
@@ -1063,6 +1066,8 @@ test.skipIf(!testPostgresUrl)("dedicated direct lease is lost when the business 
   // Stands in for a pooler that is pointed at a promoted standby while the old primary still runs. Both names have the
   // same length, so the startup message stays valid.
   let moved = false;
+  /** Connections from before the move that never answer again. */
+  const silent = new Set<Socket>();
   const sockets = new Set<Socket>();
   const proxy = createServer(client => {
     const server = connect(Number(target.port || 5432), target.hostname);
@@ -1073,6 +1078,7 @@ test.skipIf(!testPostgresUrl)("dedicated direct lease is lost when the business 
       socket.on("close", () => { client.destroy(); server.destroy(); });
     }
     client.on("data", chunk => {
+      if (silent.has(client)) return;
       server.write(first && moved ? Buffer.from(chunk.toString("latin1").replace(name(database.url), name(other.url)), "latin1") : chunk);
       first = false;
     });
@@ -1096,7 +1102,7 @@ test.skipIf(!testPostgresUrl)("dedicated direct lease is lost when the business 
     expect(losses).toBe(0);
 
     moved = true;
-    for (const socket of sockets) socket.destroy();
+    for (const socket of sockets) if (hangs) silent.add(socket); else socket.destroy();
     await Promise.race([lost.promise, Bun.sleep(3_000).then(() => { throw new Error("The lease outlived the move of the business connection"); })]);
     expect(losses).toBe(1);
   } finally {

@@ -40,6 +40,8 @@ button.msg-chip--artifact:hover { background: var(--fill); }
 .task-result__text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-result__title { color: var(--title); font-size: 13px; font-weight: 500; line-height: 20px; }
 .task-result__latest { color: var(--description); font-size: 12px; line-height: 16px; }
+.task-result__row > .msg-action > svg { transition: transform 120ms var(--ease-out); }
+.task-result__row > .msg-action[aria-expanded="true"] > svg { transform: rotate(180deg); }
 .task-result__detail { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--hairline); }
 /* Room for the marks of a list, which stand left of the text. */
 .task-result__body[data-folded] { max-height: 220px; margin-left: -24px; padding-left: 24px; overflow: hidden; }
