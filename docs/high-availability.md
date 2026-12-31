@@ -25,6 +25,22 @@ Without Redis, device lists, the order of work and live delivery are kept in the
 
 Do not use `canary`, or more than one replica, without Redis: both versions would get requests and take the work from each other every 15 seconds. That loses no data, but it disconnects everyone.
 
+### How many people one API carries
+
+One API uses one CPU core for almost all of its work, so more cores do not make it faster. Measured with [`load.ts`](../apps/api/scripts/load.ts) on a Google Cloud `e2-standard-8` with PostgreSQL, PgBouncer and the load itself on the same machine. Each person has three connections (machine, web page, phone), writes a record every two seconds, streams one frame per second and sends a command every ten seconds, which is far more than people do on average. In the middle of the 30 seconds a new API takes over and everybody reconnects at once, which is what the 95th percentile shows.
+
+| People | Connections | CPU of the API | Record stored, median | 95th percentile | All connected again |
+| --- | --- | --- | --- | --- | --- |
+| 300 | 900 | 33–48 % | 5 ms | 0.7 s | 1.8 s |
+| 1000 | 3000 | 73–109 % | 15 ms | 6.4 s | 5.7 s |
+| 2000 | 6000 | over 100 % | 16 s | 40 s | 11 s |
+
+- **The defaults end much earlier**: `BOSUN_API_MAX_CONNECTIONS` of 128 is about 40 people with three devices each. Raising it to 1000 is safe on a machine like this one. Memory stayed under 300 MB with 3000 connections. The API and the proxy before it each need as many open files.
+- Raise `BOSUN_API_MESSAGES_PER_SECOND` together with it, for example to 5000 for 1000 connections (an estimate; the test used 20000). 3000 connections that came back at once exceeded the default of 1000: they were closed with `1013` and came back again, so the API did not recover by itself.
+- Too much load makes messages late, not lost: 2500 people on a smaller machine overloaded the API, waited up to 32 seconds, and then everybody had everything once and in order. With 3500 people it had not caught up 30 seconds after the end.
+- More PostgreSQL connections help little: 20 instead of 6 stored 25 % more records under the heaviest load.
+- **Use replicas with Redis** when the CPU of the API stays above about 60 % of one core, from roughly 500 people at this rate (an estimate between the first two rows), or when a deployment must not interrupt anybody.
+
 ## How it works
 
 ```

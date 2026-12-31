@@ -19,6 +19,7 @@ const number = (name: string, fallback: number) => Number(Bun.env[name] ?? fallb
 const USERS = number("USERS", 200), SECONDS = number("SECONDS", 30), WORKERS = number("WORKERS", 2), POOL = number("POOL", 6);
 const RECORDS = number("RECORDS", 0.5), FRAMES = number("FRAMES", 1), COMMANDS = number("COMMANDS", 0.1);
 const RAMP_MS = number("RAMP_MS", 5000);
+const CATCH_UP_MS = number("CATCH_UP_MS", 30_000);
 const random = (bytes: number) => b64u(crypto.getRandomValues(new Uint8Array(bytes)));
 const sorted = (values: number[]) => values.sort((a, b) => a - b);
 const summary = (values: number[]) => {
@@ -200,7 +201,7 @@ async function worker() {
     if (message.port) { const before = port; port = message.port; if (!before) people = users.map(start); }
     if (message.send !== undefined) sending = message.send;
     if (message.finish) {
-      const end = Date.now() + 30_000;
+      const end = Date.now() + CATCH_UP_MS;
       while (!people.every(person => person.done()) && Date.now() < end) await Bun.sleep(100);
       const open = people.filter(person => !person.done());
       if (open.length) fail(`${open.length} people miss something, for example: ${open[0]!.state()}`);
