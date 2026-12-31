@@ -50,16 +50,18 @@ All replicas of a service must have the same Redis, prefix, database, `BETTER_AU
 
 Set `BOSUN_API_PG_POOL_MODE=transaction` behind a PgBouncer in transaction mode, and mount `BOSUN_API_PG_LEASE_URL_FILE` pointing **directly to the same PostgreSQL primary** (bypassing PgBouncer). Business traffic stays on the transaction pooler (`BOSUN_API_DATABASE_URL_FILE`) while each replica keeps one lightweight direct connection (`idle` outside startup) to hold the session-level PostgreSQL advisory lease.
 
-At startup, `bosun-api` verifies that `BOSUN_API_PG_LEASE_URL_FILE` is a direct, non-transaction-pooled session to the exact same writable PostgreSQL database as `BOSUN_API_DATABASE_URL_FILE`, and fails closed (`postgres_startup_failed` with `reason`) if pointed at a transaction pooler, a read replica, or a different database. Because the lease no longer keeps an open transaction on PgBouncer:
+At startup, `bosun-api` verifies that `BOSUN_API_PG_LEASE_URL_FILE` is a direct session to the exact same writable PostgreSQL database as `BOSUN_API_DATABASE_URL_FILE`, and fails closed (`postgres_startup_failed` with `reason`) if pointed at a pooler in any mode, a read replica, or a different database. To recognize a pooler it sends the startup parameter `bosun.lease_session`, so do not add that name to PgBouncer's `track_extra_parameters`. Because the lease no longer keeps an open transaction on PgBouncer:
 
-- PostgreSQL sees zero long-lived `idle in transaction` sessions from `bosun-api`.
+- PostgreSQL sees no long-lived `idle in transaction` session from `bosun-api`. While a replica starts and migrates, its lease connection has one open transaction.
 - PgBouncer `PAUSE` and PostgreSQL maintenance pre-checks that wait for open transactions to drain complete immediately.
-- `idle_transaction_timeout` in PgBouncer and `idle_in_transaction_session_timeout` in PostgreSQL can stay enabled safely.
+- `idle_transaction_timeout` in PgBouncer and `idle_in_transaction_session_timeout` in PostgreSQL can stay enabled. The startup transaction of the lease connection turns the PostgreSQL limit off for itself.
 - Single-instance exclusivity, multi-replica shared access, migration/import/restore exclusion, and fail-closed shutdown on lease loss all remain enforced on the same PostgreSQL advisory lock key.
 
 Deployment coordination for `BOSUN_API_PG_LEASE_URL_FILE`:
 
 - Allow network reachability from `bosun-api` directly to the PostgreSQL primary (not through PgBouncer in either transaction or session mode, since a PgBouncer session-mode connection still pins a server backend during `PAUSE`).
+- The URL must always lead to the **current** primary: a DNS name, virtual address or TCP proxy that follows it. With the address of one fixed member, the API does not start after a switchover (`lease_in_recovery`) until the file is changed.
+- Every 5 seconds each replica checks that both URLs still lead to the same server, and exits when they do not, for example after `PAUSE`, a new primary in PgBouncer and `RESUME` while the old primary still runs. For those few seconds the lease on the old primary does not keep another instance out of the new one, so stop or fence the old primary before `RESUME`.
 - Budget `max_connections` in PostgreSQL for 1 direct lease connection per `bosun-api` replica (plus 1 extra during rolling updates) in addition to PgBouncer's server pool.
 - Set `server_login_retry` to 1 or 2 in PgBouncer: with the default, PgBouncer refuses connections for 15 seconds after it found PostgreSQL down.
 

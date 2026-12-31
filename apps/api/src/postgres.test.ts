@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { connect } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -722,6 +722,8 @@ test.skipIf(!testPostgresUrl)("dedicated direct lease preserves shared replicas,
     await closeA();
     closeA = undefined;
     expect(unexpectedA).toBe(0);
+    // pg_locks has no order, so B's backend is the one that is left while A is away.
+    const [leaseB] = await leases();
     closeA = await acquirePostgresRelayLease(roleUrl.href, lostA.resolve, undefined, {
       poolMode: "transaction",
       leaseUrl: roleUrl.href,
@@ -731,7 +733,7 @@ test.skipIf(!testPostgresUrl)("dedicated direct lease preserves shared replicas,
     });
     const afterRejoin = await leases();
     expect(afterRejoin).toHaveLength(2);
-    const victimPid = afterRejoin.find(row => row.pid !== sharedLocks[1]!.pid)!.pid;
+    const victimPid = afterRejoin.find(row => row.pid !== leaseB!.pid)!.pid;
     await admin`SELECT pg_terminate_backend(${victimPid}, 3000)`;
     await Promise.race([lostA.promise, new Promise<never>((_, reject) => {
       deadline = setTimeout(() => reject(new Error("Direct-lease replica did not report backend loss")), 3_000);
@@ -1050,5 +1052,75 @@ test.skipIf(!testPostgresUrl || !testPostgresPoolerUrl)("dedicated direct lease 
     await admin.close();
     await database.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!testPostgresUrl)("dedicated direct lease is lost when the business connection leads to another database than at startup", async () => {
+  const database = await testPostgresDatabase(testPostgresUrl!);
+  const other = await testPostgresDatabase(testPostgresUrl!);
+  const target = new URL(testPostgresUrl!);
+  const name = (url: string) => new URL(url).pathname.slice(1);
+  // Stands in for a pooler that is pointed at a promoted standby while the old primary still runs. Both names have the
+  // same length, so the startup message stays valid.
+  let moved = false;
+  const sockets = new Set<Socket>();
+  const proxy = createServer(client => {
+    const server = connect(Number(target.port || 5432), target.hostname);
+    let first = true;
+    for (const socket of [client, server]) {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => { client.destroy(); server.destroy(); });
+    }
+    client.on("data", chunk => {
+      server.write(first && moved ? Buffer.from(chunk.toString("latin1").replace(name(database.url), name(other.url)), "latin1") : chunk);
+      first = false;
+    });
+    server.on("data", chunk => client.write(chunk));
+  });
+  await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  const business = new URL(database.url);
+  business.hostname = "127.0.0.1";
+  business.port = String((proxy.address() as { port: number }).port);
+  const lost = Promise.withResolvers<void>();
+  let losses = 0;
+  let close: (() => Promise<void>) | undefined;
+  try {
+    close = await acquirePostgresRelayLease(business.href, () => { losses++; lost.resolve(); }, undefined, {
+      poolMode: "transaction", leaseUrl: database.url, shared: true, heartbeatIntervalMs: 50, heartbeatTimeoutMs: 1_000,
+    });
+    // A business connection that breaks or is away says nothing about the lease.
+    await Bun.sleep(200);
+    for (const socket of sockets) socket.destroy();
+    await Bun.sleep(300);
+    expect(losses).toBe(0);
+
+    moved = true;
+    for (const socket of sockets) socket.destroy();
+    await Promise.race([lost.promise, Bun.sleep(3_000).then(() => { throw new Error("The lease outlived the move of the business connection"); })]);
+    expect(losses).toBe(1);
+  } finally {
+    await close?.();
+    for (const socket of sockets) socket.destroy();
+    proxy.close();
+    await database.close();
+    await other.close();
+  }
+});
+
+test.skipIf(!testPostgresUrl)("dedicated direct lease survives a startup that is longer than the server's idle-in-transaction limit", async () => {
+  const database = await testPostgresDatabase(testPostgresUrl!);
+  const admin = createPostgres(database.url);
+  let losses = 0;
+  try {
+    await admin.unsafe(`ALTER DATABASE "${new URL(database.url).pathname.slice(1)}" SET idle_in_transaction_session_timeout = '100ms'`);
+    const close = await acquirePostgresRelayLease(database.url, () => { losses++; }, async () => { await Bun.sleep(400); }, {
+      poolMode: "transaction", leaseUrl: database.url,
+    });
+    await close();
+    expect(losses).toBe(0);
+  } finally {
+    await admin.close();
+    await database.close();
   }
 });
