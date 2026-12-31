@@ -87,6 +87,8 @@
   --warning-border: #ffe3b2;
   --warning-fg: #c2670c;
   --info: #1d4f8f;
+  --mark: #6fb1ff;
+  --mark-fill: #6fb1ff1a;
   --info-bg: #eef4fd;
   --info-border: #c9dcf6;
   --info-fg: #1d4f8f;
@@ -211,6 +213,8 @@
   --warning-border: #7c4712;
   --warning-fg: #f0a043;
   --info: #6fb1ff;
+  --mark: #6fb1ff;
+  --mark-fill: #6fb1ff24;
   --info-bg: #173654;
   --info-border: #1e548a;
   --info-fg: #9accff;

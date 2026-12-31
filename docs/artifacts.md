@@ -250,10 +250,12 @@ NSH <WebView src="http://127.0.0.1:<port>/s/<token>/shell" incognito>
    - 复用同一套内容渲染器与回复状态条，顶部导航栏提供返回与「导出/删除」菜单。
 4. **主题变量注入映射（直接源自 `skills/design-system/SKILL.md` 与 `theme.json`）**：
    - 自动注入 `--background`、`--surface`、`--border`、`--text-title`、`--text-body`、`--text-subtitle`、`--text-description`、`--primary`、`--success`、`--warning`、`--danger`、`--info` 以及 `--font-sans`、`--font-mono`、`color-scheme`，让 Agent 编写的 HTML 页面无需手写样式即可融入 Bosun 浅色/深色视觉体系。
-5. **批注（仅桌面宽度的 React 界面）**：运行中的 `html`/`site` 产物右下角有「添加批注」和「批注列表」。
-   - 选点、框选和标记定位由注入页面的 `page-script.js` 完成，界面在 `AnnotatedFrame.tsx`，消息校验在 `artifact/annotation.ts`。页面消息必须来自当前 iframe、带有本次运行的 `pass`，且坐标、长度和类型都合法。
-   - 位置保存为选择器加元素内的比例，不保存屏幕坐标。元素不见时显示「原位置已失效」，不会自动挪到别的元素上。
-   - 悬停时元素以蓝色高亮并显示名称；指向列表里的一行时，页面里对应的位置也会高亮。「评论」只保存。「发给 Agent」用既有的 `artifact_reply` 发一次到产物所属线程，`data.kind` 为 `artifact_annotation`；页面自己的 `bosun.reply` 不能使用这个 `kind`。
+5. **批注（仅桌面宽度的 React 界面）**：运行中的 `html`/`site` 产物右下角有「批注列表」和「添加批注」。
+   - 进入批注模式后可以点击元素、划选文字或拖动框选；按住 ⌘/Ctrl 点击可以给同一条批注再选几处，最多 20 处。悬停时元素高亮，名称跟着鼠标走。
+   - 工具条可以暂停动画、隐藏标记、复制未解决的批注、清空当前版本的批注（可撤销）。暂停对 CSS 动画、过渡、视频和用 `requestAnimationFrame` 画的内容有效，对 `setInterval`/`setTimeout` 无效；退出批注模式会自动恢复播放。
+   - 选点、框选、选字和标记定位由注入页面的 `page-script.js` 完成，界面在 `AnnotatedFrame.tsx`，消息校验在 `artifact/annotation.ts`。页面消息必须来自当前 iframe、带有本次运行的 `pass`，且坐标、长度和类型都合法。
+   - 位置保存为选择器加元素内的比例；文字保存为所在元素、原文（最多 300 字）和起始位置。都不保存屏幕坐标。找不到时显示「原位置已失效」，不会自动挪到别的元素上。
+   - 「评论」只保存。「发给 Agent」用既有的 `artifact_reply` 发一次到产物所属线程，`data.kind` 为 `artifact_annotation`；页面自己的 `bosun.reply` 不能使用这个 `kind`。
    - 批注保存在这台设备的账号存储里（`artifact_annotations.v1:<thread>:<artifact>`），按账号、线程、产物、版本和页面区分，不同步到其他设备，也不会进入导出或发布的文件。没有账号存储时只保留到页面关闭。删除产物会一并删除批注。
    - 送达状态和「已解决」分开记录。只有确定没送达时才能重试；不确定时提示先到会话里核对。
    - 批注文字、草稿和表单里的值都不会交给页面，也不会从页面读取表单值。

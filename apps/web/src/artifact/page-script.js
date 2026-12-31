@@ -4,6 +4,8 @@
   // Taken now, because the page can put something else in their place later.
   const app = window.parent;
   const clock = performance.now.bind(performance);
+  const nextFrame = window.requestAnimationFrame.bind(window);
+  const dropFrame = window.cancelAnimationFrame.bind(window);
   const send = message => { if (hosted) app.postMessage(message, "*"); };
   const failure = (code, text) => Object.assign(new Error(text), { code });
 
@@ -105,11 +107,11 @@
     if (!hit || hit === document.documentElement) return document.body;
     return hit.closest(SEMANTIC) ?? hit.closest("svg") ?? hit;
   };
-  const pickElement = (x, y) => {
+  const pickElement = (x, y, more) => {
     const element = targetAt(x, y);
     const rect = element.getBoundingClientRect();
     const part = (at, start, size) => (size > 0 ? unit((at - start) / size) : 0.5);
-    tell("pick", { anchor: { type: "element", ...describe(element), x: part(x, rect.left, rect.width), y: part(y, rect.top, rect.height) }, rect: box(rect) });
+    tell("pick", { anchor: { type: "element", ...describe(element), x: part(x, rect.left, rect.width), y: part(y, rect.top, rect.height) }, rect: box(rect), more });
   };
   const pickRegion = ({ x, y, w, h }) => {
     // The smallest part of the page that holds all of it.
@@ -125,21 +127,137 @@
     tell("pick", { anchor: { type: "region", ...describe(element), x: left, y: top, w: right - left, h: bottom - top }, rect: { x, y, w, h } });
   };
 
+  // --- Text. A selection is kept as the words themselves and where they start in the part that holds them.
+  const LINES_MAX = 40;
+  const QUOTE_MAX = 300;
+  const textsOf = element => {
+    const nodes = [];
+    const walk = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, node =>
+      node.nodeType === Node.TEXT_NODE ? NodeFilter.FILTER_ACCEPT : node.matches(PRIVATE) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP);
+    while (walk.nextNode()) nodes.push(walk.currentNode);
+    return nodes;
+  };
+  const caretAt = (x, y) => {
+    const at = document.caretPositionFromPoint?.(x, y);
+    const range = at ? undefined : document.caretRangeFromPoint?.(x, y);
+    const [node, offset] = at ? [at.offsetNode, at.offset] : [range?.startContainer, range?.startOffset];
+    return node?.nodeType === Node.TEXT_NODE && !node.parentElement?.closest(PRIVATE) ? { node, offset } : undefined;
+  };
+  /** Only when the pointer is on the letters themselves. Beside them a drag draws a region. */
+  const textAt = (x, y) => {
+    if (document.elementFromPoint(x, y)?.closest(SEMANTIC)) return undefined;
+    const caret = caretAt(x, y);
+    if (!caret) return undefined;
+    const range = document.createRange();
+    range.selectNodeContents(caret.node);
+    return [...range.getClientRects()].some(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) ? caret : undefined;
+  };
+  const rangeOf = (from, to) => {
+    const range = document.createRange();
+    range.setStart(from.node, from.offset);
+    range.setEnd(from.node, from.offset);
+    if (range.comparePoint(to.node, to.offset) < 0) range.setStart(to.node, to.offset);
+    else range.setEnd(to.node, to.offset);
+    return range;
+  };
+  const linesOf = range => [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0).slice(0, LINES_MAX).map(box);
+  const pickText = range => {
+    const holder = range.commonAncestorContainer;
+    const element = holder.nodeType === Node.ELEMENT_NODE ? holder : holder.parentElement;
+    const nodes = textsOf(element);
+    let [start, quote] = [0, ""];
+    let before = 0;
+    for (const node of nodes) {
+      const from = node === range.startContainer ? range.startOffset : 0;
+      const to = node === range.endContainer ? range.endOffset : node.length;
+      if (range.intersectsNode(node) && to > from) {
+        if (!quote) start = before + from;
+        quote += node.data.slice(from, to);
+      }
+      before += node.length;
+    }
+    quote = quote.slice(0, QUOTE_MAX);
+    if (!quote.trim()) return;
+    tell("pick", { anchor: { type: "text", ...describe(element), label: quote.replace(/\s+/g, " ").trim().slice(0, TEXT_MAX), quote, start, x: 0, y: 0 }, rect: box(range.getBoundingClientRect()), lines: linesOf(range) });
+  };
+  /** The words where they were, or the only other place in the same part that has them. */
+  const findText = (element, { quote, start }) => {
+    const nodes = textsOf(element);
+    const all = nodes.map(node => node.data).join("");
+    let at = all.startsWith(quote, start) ? start : all.indexOf(quote);
+    if (at < 0 || (at !== start && all.indexOf(quote, at + 1) >= 0)) return undefined;
+    const range = document.createRange();
+    let end = at + quote.length;
+    let started = false;
+    for (const node of nodes) {
+      if (!started && at < node.length) { range.setStart(node, at); started = true; }
+      if (started && end <= node.length) { range.setEnd(node, end); return range; }
+      at -= node.length;
+      end -= node.length;
+    }
+    return undefined;
+  };
+
+  // --- Standing still, so that a part that moves can be pointed at: animations, videos, and what is drawn frame by frame.
+  const still = { on: false, frames: new Map(), animations: new Set(), videos: new Set() };
+  if (hosted) {
+    window.requestAnimationFrame = callback => {
+      if (typeof callback !== "function") return nextFrame(callback);
+      const id = nextFrame(time => { if (still.on) still.frames.set(id, callback); else callback(time); });
+      return id;
+    };
+    window.cancelAnimationFrame = id => {
+      still.frames.delete(id);
+      dropFrame(id);
+    };
+  }
+  const freeze = () => {
+    if (!still.on) return;
+    for (const animation of document.getAnimations?.() ?? []) {
+      if (animation.playState !== "running") continue;
+      still.animations.add(animation);
+      animation.pause();
+    }
+    for (const video of document.querySelectorAll("video")) {
+      if (video.paused) continue;
+      still.videos.add(video);
+      video.pause();
+    }
+  };
+  const setStill = on => {
+    if (still.on === on) return;
+    still.on = on;
+    if (on) return freeze();
+    for (const animation of still.animations) if (animation.playState === "paused") animation.play();
+    for (const video of still.videos) if (video.isConnected) video.play().catch(() => {});
+    still.animations.clear();
+    still.videos.clear();
+    nextFrame(time => {
+      if (still.on) return;
+      for (const [id, callback] of [...still.frames]) {
+        // One that ran before may have cancelled it.
+        if (!still.frames.delete(id)) continue;
+        try { callback(time); } catch (error) { reportError(error); }
+      }
+    });
+  };
+
   /** The same part again, or nothing: a place that only looks similar is worse than none. */
   const same = (element, { path, tag, role, label }, moved) =>
     tagOf(element) === tag && roleOf(element) === role && ((!moved && (path === "body" || /^#[\w-]+$/.test(path))) || words(element) === label);
   const locate = (anchor, search) => {
     let element = null;
     try { element = document.querySelector(anchor.path); } catch {}
+    if (anchor.type === "text") return element && tagOf(element) === anchor.tag && findText(element, anchor) ? element : undefined;
     // The text of a container changes with its content, and a region says more about the place than about the words.
     if (element && (same(element, anchor) || (anchor.type === "region" && tagOf(element) === anchor.tag && roleOf(element) === anchor.role))) return element;
     if (!search || !anchor.label) return undefined;
     const others = [...document.querySelectorAll(CSS.escape(anchor.tag))].slice(0, 2000).filter(other => same(other, anchor, true));
     return others.length === 1 ? others[0] : undefined;
   };
-  const visible = (element, x, y) => {
+  const visible = (element, x, y, inside) => {
     if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false;
-    for (let at = element.parentElement; at && at !== document.body && at !== document.documentElement; at = at.parentElement) {
+    for (let at = inside ? element : element.parentElement; at && at !== document.body && at !== document.documentElement; at = at.parentElement) {
       const { overflowX, overflowY } = getComputedStyle(at);
       if (overflowX === "visible" && overflowY === "visible") continue;
       const r = at.getBoundingClientRect();
@@ -160,17 +278,18 @@
       if (element) annotate.found.set(id, element);
       // A search found it elsewhere, and it is still what it was.
       const known = element ?? annotate.found.get(id);
-      const target = known?.isConnected && (known === element || same(known, anchor, true)) ? known : undefined;
+      const target = known?.isConnected && (known === element || (anchor.type !== "text" && same(known, anchor, true))) ? known : undefined;
       if (!target) {
         annotate.found.delete(id);
         missing ||= !search;
         return { id, state: "lost" };
       }
-      const r = target.getBoundingClientRect();
+      const range = anchor.type === "text" ? findText(target, anchor) : undefined;
+      const r = (range ?? target).getBoundingClientRect();
       if (r.width === 0 && r.height === 0) return { id, state: "hidden" };
       const [x, y] = [r.left + anchor.x * r.width, r.top + anchor.y * r.height];
       const rect = anchor.type === "region" ? { x, y, w: anchor.w * r.width, h: anchor.h * r.height } : box(r);
-      return { id, state: visible(target, x, y) ? "shown" : "hidden", x, y, rect };
+      return { id, state: visible(target, x, y, Boolean(range)) ? "shown" : "hidden", x, y, rect, ...(range && { lines: linesOf(range) }) };
     });
     if (missing) setTimeout(moved, SEARCH_MS);
     const said = JSON.stringify(places);
@@ -179,20 +298,23 @@
     if (annotate.on && !annotate.drag && annotate.at) hover(annotate.at.x, annotate.at.y);
   };
   const moved = () => {
-    if (!annotate.frame && (annotate.anchors.length > 0 || annotate.on)) annotate.frame = requestAnimationFrame(place);
+    if (!annotate.frame && (annotate.anchors.length > 0 || annotate.on)) annotate.frame = nextFrame(place);
   };
   const hover = (x, y) => {
     const element = targetAt(x, y);
-    const rect = box(element.getBoundingClientRect());
-    const key = JSON.stringify([tagOf(element), rect]);
+    // The words are read once for each part, not for each move.
+    if (element !== annotate.over) [annotate.over, annotate.name] = [element, { role: roleOf(element), label: words(element) }];
+    const said = { rect: box(element.getBoundingClientRect()), x, y, ...annotate.name };
+    const key = JSON.stringify(said);
     if (key === annotate.hovered) return;
     annotate.hovered = key;
-    tell("hover", { rect, role: roleOf(element), label: words(element) });
+    tell("hover", said);
   };
   const unhover = () => {
     annotate.at = undefined;
     if (annotate.hovered) tell("hover", { rect: null });
     annotate.hovered = undefined;
+    annotate.over = undefined;
   };
   const dropDrag = () => {
     if (annotate.drag?.moved) tell("drag", { rect: null });
@@ -218,7 +340,7 @@
     annotate.style = undefined;
     if (on) {
       annotate.style = document.createElement("style");
-      annotate.style.textContent = "* { cursor: crosshair !important; -webkit-user-select: none !important; user-select: none !important; }";
+      annotate.style.textContent = "* { cursor: crosshair !important; }";
       document.head.append(annotate.style);
     }
     watch();
@@ -227,16 +349,23 @@
     const take = event => { event.preventDefault(); event.stopImmediatePropagation(); };
     const pointer = {
       pointerdown(event) {
-        if (event.button === 0) annotate.drag = { x: event.clientX, y: event.clientY, id: event.pointerId, moved: false };
+        if (event.button === 0) annotate.drag = { x: event.clientX, y: event.clientY, id: event.pointerId, moved: false, text: textAt(event.clientX, event.clientY) };
       },
       pointermove(event) {
         const [x, y] = [event.clientX, event.clientY];
         annotate.at = { x, y };
         const { drag } = annotate;
-        if (!drag) return hover(x, y);
+        // At most once for each frame.
+        if (!drag) return moved();
         if (!drag.moved && Math.hypot(x - drag.x, y - drag.y) < DRAG_PX) return;
         if (!drag.moved) unhover();
         drag.moved = true;
+        if (drag.text) {
+          const to = caretAt(x, y);
+          if (to) drag.range = rangeOf(drag.text, to);
+          if (drag.range) tell("drag", { rect: box(drag.range.getBoundingClientRect()), lines: linesOf(drag.range) });
+          return;
+        }
         drag.rect = span(drag, x, y);
         tell("drag", { rect: drag.rect });
       },
@@ -244,7 +373,8 @@
         const { drag } = annotate;
         if (!drag || event.pointerId !== drag.id) return;
         dropDrag();
-        if (!drag.moved) pickElement(event.clientX, event.clientY);
+        if (!drag.moved) pickElement(event.clientX, event.clientY, event.metaKey || event.ctrlKey);
+        else if (drag.text) { if (drag.range && !drag.range.collapsed) pickText(drag.range); }
         else pickRegion(span(drag, event.clientX, event.clientY));
       },
       pointercancel: dropDrag,
@@ -276,6 +406,7 @@
       }, true);
     }
     for (const type of ["scroll", "transitionend", "animationend", "load"]) window.addEventListener(type, moved, true);
+    for (const type of ["animationstart", "transitionrun", "play"]) window.addEventListener(type, freeze, true);
     window.addEventListener("resize", moved);
     document.addEventListener("DOMContentLoaded", watch);
   }
@@ -321,6 +452,8 @@
     } else if (message?.type === "bosun.theme") {
       document.getElementById("bosun-theme-vars").textContent = message.css;
       document.documentElement.dataset.bosunTheme = message.colorScheme;
+    } else if (message?.type === "bosun.still") {
+      setStill(message.on === true);
     } else if (message?.type === "bosun.annotation.cancel") {
       dropDrag();
     } else if (message?.type === "bosun.annotate") {

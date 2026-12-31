@@ -109,8 +109,10 @@ describe("批注 on the page of an artifact", () => {
     expect(screen.getByTestId("annotation-delivery")).toHaveTextContent("已排队");
     expect(screen.queryByTestId("annotation-send-saved")).toBeNull();
     expect(screen.getByTestId("annotation-count")).toHaveTextContent("1");
-    fireEvent.click(screen.getByTestId("annotation-resolve:1"));
+    fireEvent.click(screen.getByTestId("annotation-resolve"));
     expect(screen.queryByTestId("annotation-count")).toBeNull();
+    expect(screen.queryByTestId("annotation-details")).toBeNull();
+    fireEvent.click(screen.getByTestId("annotation-list-toggle"));
     fireEvent.click(screen.getByTestId("annotation-show-resolved"));
     expect(screen.getByTestId("annotation-row:1")).toHaveTextContent("已解决");
   });
@@ -195,6 +197,7 @@ describe("批注 on the page of an artifact", () => {
     fireEvent.click(screen.getByTestId("annotation-send"));
     await waitFor(() => expect(reply).toHaveBeenCalledTimes(1));
     expect(reply.mock.calls[0]![1]).toMatchObject({ version: 3 });
+    fireEvent.click(screen.getByTestId("annotation-list-toggle"));
     // The earlier one stays with its version, without a mark on the new page.
     expect(within(screen.getByTestId("annotation-earlier")).getByText("第一条")).toBeInTheDocument();
     expect(screen.queryByTestId("annotation-pin:1")).toBeNull();
@@ -216,14 +219,74 @@ describe("批注 on the page of an artifact", () => {
     places({ state: "hidden" });
     expect(screen.queryByTestId("annotation-pin:1")).toBeNull();
     places({ state: "lost" });
+    expect(screen.getByTestId("annotation-details")).toHaveTextContent("原位置已失效");
+    fireEvent.click(screen.getByTestId("annotation-list-toggle"));
     expect(screen.getByTestId("annotation-row:1")).toHaveTextContent("原位置已失效");
-    fireEvent.click(screen.getByTestId("annotation-more:1"));
+    fireEvent.click(within(screen.getByTestId("annotation-row:1")).getByRole("button"));
+    fireEvent.click(screen.getByTestId("annotation-more"));
     fireEvent.click(screen.getByTestId("annotation-delete"));
+    fireEvent.click(screen.getByTestId("annotation-list-toggle"));
     expect(screen.queryByTestId("annotation-row:1")).toBeNull();
     fireEvent.click(screen.getByTestId("annotation-undo"));
     expect(screen.getByTestId("annotation-row:1")).toBeInTheDocument();
     act(() => forgetAnnotations("thr_child" as ThreadId, "art_tide"));
     await waitFor(() => expect([...kept.values()]).toEqual([null]));
+  });
+
+  it("takes several parts and selected words in one, and tells the agent about each", async () => {
+    const { store, kept } = memoryStore();
+    open("acc", store);
+    const reply = queued();
+    const view = render(<Pane source={sourceOf(reply)} />);
+    await choose();
+    const second = { ...anchor, path: "h1:nth-of-type(1)", tag: "h1", role: "heading", label: "潮汐手记" };
+    pick({ anchor: second, more: true });
+    expect(screen.getByTestId("annotation-target")).toHaveTextContent("按钮 · 播放一天，等 2 处");
+    pick({ anchor: second, more: true });
+    expect(screen.getByTestId("annotation-target").textContent).toBe("按钮 · 播放一天");
+    const words = { type: "text", path: "p:nth-of-type(1)", tag: "p", role: "p", label: "两次涨潮", quote: "两次涨潮", start: 2, x: 0, y: 0 };
+    pick({ anchor: { ...words, quote: "" }, more: true });
+    pick({ anchor: words, more: true, lines: [rect] });
+    write("统一字体");
+    fireEvent.click(screen.getByTestId("annotation-send"));
+    await waitFor(() => expect(reply).toHaveBeenCalledTimes(1));
+    const [, sent] = reply.mock.calls[0]!;
+    expect(sent.text).toContain("1. 按钮 · 播放一天");
+    expect(sent.text).toContain("2. 文字 · “两次涨潮”\n选择器：p:nth-of-type(1)\n选中的文字：\"两次涨潮\"");
+    expect(sent.data).toMatchObject({ anchor: { type: "element" }, more: [{ type: "text", quote: "两次涨潮", start: 2 }] });
+    await waitFor(() => expect(JSON.stringify([...kept])).toContain("queued"));
+    view.unmount();
+    end();
+    open("acc", store);
+    render(<Pane source={sourceOf(reply)} />);
+    await screen.findByTestId("annotation-count");
+    expect(listed()).toHaveTextContent("等 2 处");
+  });
+
+  it("copies what is open, hides the marks and clears a version with a way back", async () => {
+    open("acc", memoryStore().store);
+    const writeText = vi.fn(async (_: string) => {});
+    const own = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const posted: unknown[] = [];
+    render(<Pane source={sourceOf(queued())} />);
+    vi.spyOn(frame().contentWindow!, "postMessage").mockImplementation((message: unknown) => void posted.push(message));
+    for (const text of ["一", "二"]) { await choose(); write(text); fireEvent.click(screen.getByTestId("annotation-comment")); }
+    expect(screen.queryByTestId("annotation-copy")).toBeNull();
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByTestId("annotation-still"));
+    expect(posted).toContainEqual({ type: "bosun.still", on: true });
+    fireEvent.click(screen.getByTestId("annotation-copy"));
+    expect(await screen.findByText("已复制未解决的批注")).toBeInTheDocument();
+    expect(writeText.mock.calls[0]![0]).toMatch(/批注 #1[^]*一[^]*---[^]*批注 #2[^]*二/);
+    fireEvent.click(screen.getByTestId("annotation-clear"));
+    expect(screen.queryByTestId("annotation-count")).toBeNull();
+    fireEvent.click(screen.getByTestId("annotation-undo"));
+    expect(screen.getByTestId("annotation-count")).toHaveTextContent("2");
+    fireEvent.click(toggle());
+    expect(posted.at(-1)).toEqual({ type: "bosun.still", on: false });
+    if (own) Object.defineProperty(navigator, "clipboard", own);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
   });
 
   it("goes back one step for each Escape", async () => {

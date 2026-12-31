@@ -34,6 +34,8 @@ export interface FrameAnnotations {
   on: boolean;
   /** Escape in the page is for the app. */
   escape: boolean;
+  /** What moves in the page stands still. */
+  still?: boolean | undefined;
   /** A new value gives up the drag that goes on: Escape was pressed outside the page. */
   cancelled?: number | undefined;
   anchors: readonly PageAnchor[];
@@ -109,8 +111,9 @@ function RunningPage({ item, html, at, theme, reply, annotations, onStartOver, o
   const sendTheme = () => post({ type: "bosun.theme", css: artifactThemeCss(latest.current.theme), colorScheme: latest.current.theme });
 
   const sendMode = () => {
-    const { on = false, escape = false } = latest.current.annotations ?? {};
+    const { on = false, escape = false, still = false } = latest.current.annotations ?? {};
     post({ type: "bosun.annotate", on, escape });
+    post({ type: "bosun.still", on: still });
   };
   // Only places go to the page. What the person wrote about them does not.
   const sendAnchors = () => post({ type: "bosun.anchors", anchors: latest.current.annotations?.anchors ?? [] });
@@ -166,8 +169,8 @@ function RunningPage({ item, html, at, theme, reply, annotations, onStartOver, o
   // The app puts its new colours on the document in an effect of its own, after this one.
   useEffect(() => queueMicrotask(sendTheme), [theme]);
 
-  const { on, escape, cancelled, anchors, reveal } = annotations ?? {};
-  useEffect(() => { if (on !== undefined) sendMode(); }, [on, escape]);
+  const { on, escape, still, cancelled, anchors, reveal } = annotations ?? {};
+  useEffect(() => { if (on !== undefined) sendMode(); }, [on, escape, still]);
   useEffect(() => { if (cancelled) post({ type: "bosun.annotation.cancel" }); }, [cancelled]);
   useEffect(() => { if (anchors) sendAnchors(); }, [anchors]);
   useEffect(() => { if (reveal) post({ type: "bosun.reveal", id: reveal.id }); }, [reveal]);
