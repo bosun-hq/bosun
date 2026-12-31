@@ -10,6 +10,9 @@ fn try_git(dir: &Path, args: &[&str], input: Option<&[u8]>) -> (bool, String) {
     cmd.arg("-C")
         .arg(dir)
         .args(["-c", "protocol.file.allow=always"])
+        // A commit can leave Git packing the repository in the background, which changes files
+        // while a test compares them.
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
