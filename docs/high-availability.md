@@ -38,8 +38,8 @@ Without a deployment, on a 4-core container that also ran PostgreSQL, PgBouncer 
 
 **A deployment is the hard moment**, because everybody reconnects at once and each connection has to be checked and brought up to date. Then it took 2.3 s until 95 % of 1000 busy people (3000 connections) were back, and 5 s for 2500 quiet ones (7500 connections). On a Google Cloud `e2-standard-8`, whose cores are slower, and before the reads of a connection were made cheaper, all of 300 busy people were back after 1.8 s, 1000 after 5.7 s and 2000 after 11 s, and the 2000 did not catch up within the 15 seconds that were measured. Late is not lost: whenever the test waited long enough, everybody had everything once and in order.
 
-- **The defaults end much earlier**: `BOSUN_API_MAX_CONNECTIONS` of 128 is about 40 people with three devices each. The API and the proxy before it each need as many open files as connections.
-- Raise `BOSUN_API_MESSAGES_PER_SECOND` together with it, for example to 5000 for 1000 connections (an estimate; the test used 20000). 3000 connections that came back at once exceeded the default of 1000: they were closed with `1013` and came back again, so the API did not recover by itself.
+- **The defaults fit about 1000 people** with three devices each: 3000 connections and 10,000 messages per second. With them, 1000 busy people came through a deployment without being refused. The API and the proxy before it each need as many open files as connections.
+- For more connections raise `BOSUN_API_MAX_CONNECTIONS` and `BOSUN_API_MESSAGES_PER_SECOND` together. When everybody comes back at once and the messages exceed the limit, connections are closed with `1013`, come back again, and the API does not recover by itself.
 - **The live relay is separate.** It carries terminals and development servers (protocol §11.12). Records, commands and the live text of a thread go through the API, and live text is the cheapest of them.
 - **Use replicas with Redis** when the CPU of the API stays above about 60 % of one core, or when a deployment must not interrupt anybody.
 
@@ -78,8 +78,8 @@ New for the API:
 | `BOSUN_API_REDIS_URL` | | The URL itself, when a file is not possible. |
 | `BOSUN_API_REDIS_PREFIX` | `bosun:api:` | Start of every key. Change it when several deployments share a Redis. |
 | `BOSUN_API_SHUTDOWN_DELAY_SECONDS` | `5` with Redis, else `0` | How long a stopping replica keeps serving after it reports that it is not ready. |
-| `BOSUN_API_MAX_CONNECTIONS` | `128` | WebSocket connections **per replica**. |
-| `BOSUN_API_MESSAGES_PER_SECOND` | `1000` | WebSocket messages of all accounts together, **per replica**. Twice as many may arrive at once. Beyond that, connections are closed with `1013`. |
+| `BOSUN_API_MAX_CONNECTIONS` | `3000` | WebSocket connections **per replica**. |
+| `BOSUN_API_MESSAGES_PER_SECOND` | `10000` | WebSocket messages of all accounts together, **per replica**. Twice as many may arrive at once. Beyond that, connections are closed with `1013`. |
 
 New for the relay: `BOSUN_RELAY_REDIS_URL_FILE`, `BOSUN_RELAY_REDIS_URL` (set only one), `BOSUN_RELAY_REDIS_PREFIX` (default `bosun:relay:`) and `BOSUN_RELAY_SHUTDOWN_DELAY_SECONDS`, with the same meaning.
 

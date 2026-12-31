@@ -123,7 +123,7 @@ describe("quotes", () => {
 
     fireEvent.click(quote());
     fireEvent.keyDown(input(), { key: "Enter" });
-    await waitFor(() => expect(send).toHaveBeenLastCalledWith(threadId, "> 第一行\n> 第二行", []));
+    await waitFor(() => expect(send).toHaveBeenLastCalledWith(threadId, "> 第一行\n> 第二行", [], undefined, expect.any(Function)));
   });
 });
 

@@ -238,7 +238,7 @@ async function main() {
       env: {
         PATH: Bun.env.PATH, PORT: String(port), BOSUN_API_ORIGIN: "http://127.0.0.1", BETTER_AUTH_SECRET_FILE: file("secret", "x".repeat(40)),
         BOSUN_API_DATABASE_URL_FILE: file("url", url.href), BOSUN_TRUSTED_IP_HEADER: "x-test-ip", BOSUN_API_PG_POOL_MAX: String(POOL),
-        BOSUN_API_MAX_CONNECTIONS: String(Math.max(128, USERS * 3 + 100)), ...(pooler && { BOSUN_API_PG_POOL_MODE: "transaction" }),
+        ...(USERS * 3 > 3000 && { BOSUN_API_MAX_CONNECTIONS: String(USERS * 3 + 100) }), ...(pooler && { BOSUN_API_PG_POOL_MODE: "transaction" }),
         ...(Bun.env.MESSAGES && { BOSUN_API_MESSAGES_PER_SECOND: Bun.env.MESSAGES }),
       },
     });

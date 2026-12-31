@@ -167,13 +167,13 @@ account's capability available.
 
 | Default | Result when exceeded |
 | --- | --- |
-| 128 WebSocket connections total, including sockets waiting for hello | HTTP 503 before upgrading |
+| 3,000 WebSocket connections total, including sockets waiting for hello (`BOSUN_API_MAX_CONNECTIONS`) | HTTP 503 before upgrading |
 | 64 authenticated connections for the shared token | `1013 token connection limit` |
-| 32 pair sockets globally and 10 per peer IP with the default 128-socket relay limit | `1013 pair connection limit` |
+| 750 pair sockets globally (a quarter of all connections) and 10 per peer IP | `1013 pair connection limit` |
 | 5 seconds for an admitted pair socket to open or join a rendezvous | `1008 pair admission timeout` |
 | 32 incoming messages/second per pair socket, burst 32 | `1013 message rate limit` |
 | 250 admitted messages/second per account (or for the shared-token development namespace), burst 500 | `1013 message rate limit` |
-| 1,000 admitted messages/second across those namespaces, burst 2,000 | `1013 message rate limit` |
+| 10,000 admitted messages/second across those namespaces, burst 20,000 (`BOSUN_API_MESSAGES_PER_SECOND`) | `1013 message rate limit` |
 | 256 pending handlers or 4 MiB of pending message payload per socket | `1013 pending message limit` |
 | 4096 thread and account subscriptions combined per socket, named as `maxSubscriptions` in `welcome` | Scoped `subscription_limit` error with existing subscriptions still active |
 | 1 MiB inbound WebSocket message, or 2 MiB for device-authenticated `meta_publish` | WebSocket message rejected |
