@@ -14,7 +14,8 @@
 .ws-popover { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 52; width: min(320px, calc(100vw - 32px)); padding: 12px; overflow-y: auto; border: 1px solid var(--hairline); border-radius: 16px; background: var(--popover); box-shadow: var(--shadow-popover); }
 .ws-popover--below { top: calc(100% + 8px); bottom: auto; }
 
-.ws-section { padding-top: 8px; }
+.ws-section > .ws-details { gap: 4px; }
+.ws-section .ws-details__actions { padding: 4px 0 0 68px; }
 .ws-details { display: flex; flex-direction: column; gap: 6px; font-size: 12px; line-height: 20px; color: var(--description); }
 .ws-details p { margin: 0; }
 .ws-details__head { display: flex; align-items: center; gap: 8px; }

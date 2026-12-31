@@ -5336,6 +5336,10 @@ impl EngineTurnDispatcher {
                     if self.shared.worktrees.checkouts.holds(st.workspace_root.as_ref().unwrap_or(&st.cwd)) {
                         return DispatchOutcome::RetryLater("thread_held".into());
                     }
+                    // So does a merge of a subtask.
+                    if self.shared.integrations.holds(thread_id) {
+                        return DispatchOutcome::RetryLater("thread_held".into());
+                    }
                     st.active_run = Some(run_id.clone());
                 }
             }

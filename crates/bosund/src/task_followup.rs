@@ -232,7 +232,12 @@ pub(crate) async fn send_tool(
     }
     let command = format!("cmd_task_send_{}", crate::service::uuid_v4());
     let route = shared.thread_route(&caller.thread_id);
-    match ask(shared, route, &task.target_machine, &command, &body).await {
+    let answer = ask(shared, route, &task.target_machine, &command, &body).await;
+    // Without an answer the message may still arrive.
+    if answer.as_ref().map_or_else(|code| *code == "delivery_unknown", |result| result["outcome"] == "accepted") {
+        crate::task_integration::followed_up(shared, &orch, &task);
+    }
+    match answer {
         Ok(result) if result["outcome"] == "accepted" => Ok(reply(
             result["disposition"].as_str().unwrap_or("queued"),
             result["run"].as_str(),

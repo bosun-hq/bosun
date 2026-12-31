@@ -431,6 +431,9 @@ export function useElapsed(active: boolean, from?: number): string {
   return active && elapsed >= 1000 ? thoughtDuration(elapsed) : "";
 }
 
+/** The mark of a run that goes on: four dots that take turns. */
+const Working = () => <span className="working" aria-hidden="true"><i /><i /><i /><i /></span>;
+
 /** Thinking after the calls of a run, in the line of the run. */
 function ThinkingNote({ label }: { label: string }) {
   const elapsed = useElapsed(true);
@@ -457,12 +460,13 @@ export function ThoughtLine({ row, live }: { row: Extract<WorkRow, { kind: "thou
   if (thought.mode === "none") return null;
   const clock = elapsed && <span className="work-run__clock">{elapsed}</span>;
   if (!opens(thought)) {
-    return <div className="work"><div className="work-run" data-thinking={streaming || undefined}><span className="work-run__sentence">{thought.label}</span>{clock}</div></div>;
+    return <div className="work"><div className="work-run" data-thinking={streaming || undefined}>{streaming && <Working />}<span className="work-run__sentence">{thought.label}</span>{clock}</div></div>;
   }
   const preview = streaming && !open ? liveThoughtPreview(thought.text) : undefined;
   return (
     <div className="work" data-testid={`thought:${row.id}`}>
       <button type="button" className="work-run" data-thinking={streaming || undefined} aria-expanded={open} onClick={() => setOpen(!open)}>
+        {streaming && <Working />}
         <span className="work-run__sentence">{thought.label}</span>
         {preview && <span className="work-run__preview">· {preview}</span>}
         {clock}
@@ -478,6 +482,7 @@ export function ThinkingLine({ label = "思考中" }: { label?: string }) {
   const elapsed = useElapsed(true);
   return (
     <div className="work-run" data-thinking="true" data-testid="thread-running-indicator">
+      <Working />
       <span className="work-run__sentence">{label}</span>
       {elapsed && <span className="work-run__clock">{elapsed}</span>}
     </div>

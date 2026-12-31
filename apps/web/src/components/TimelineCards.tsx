@@ -52,13 +52,13 @@ export function ArtifactCard({ item, isOpen = false, onOpenPreview, onOpenExtern
   };
   const text = (
     <>
-      <span className="artifact-card__icon"><Icon name={icon} size={16} /></span>
+      <Icon name={icon} size={16} />
       <span className="artifact-card__text">
         <b className="truncate">{item.title}</b>
         <small className="truncate tabular">{artifactMeta(item)}</small>
       </span>
       {onOpenPreview && (
-        <span className="artifact-card__open">
+        <span className="card-go">
           {isOpen ? <><Icon name="panel-right" size={14} />已打开</> : <>打开<Icon name="chevron-right" size={14} /></>}
         </span>
       )}

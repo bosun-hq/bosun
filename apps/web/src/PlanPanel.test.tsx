@@ -30,12 +30,13 @@ function show(items: TimelineItem[] = [], { thread = KV, width = 1440, keep = tr
 const pane = () => screen.getByTestId("desktop-split-pane");
 const count = () => screen.getByTestId("needs-you-count").textContent;
 
-it("names everything that waits under the header, whatever its kind, and opens each in the panel", () => {
+it("counts everything that waits under the header, whatever its kind, and lists each in the panel", () => {
   show([ask("f1", "用哪种颜色？")]);
   expect(count()).toBe("需要你 · 3");
-  expect(screen.getByTestId("needs-you:itm_kv_plan1")).toBeInTheDocument();
-  fireEvent.click(screen.getByTestId("needs-you:f1"));
+  fireEvent.click(screen.getByTestId("needs-you-count"));
   expect(pane()).toHaveAttribute("data-view", "plan");
+  expect(within(pane()).getByTestId("plan-matter:itm_kv_plan1")).toBeInTheDocument();
+  fireEvent.click(screen.getByTestId("question-line:f1"));
   const row = within(pane()).getByTestId("plan-matter:f1");
   expect(row).toHaveAttribute("data-highlight");
   expect(within(row).getByTestId("question-option:f1:1")).toBeInTheDocument();
@@ -62,7 +63,7 @@ it("answers one of several questions, closes no other, and shows it once as a wh
   expect(count()).toBe("需要你 · 2");
   await act(() => source.sendMessage(KV, "顺便看下日志"));
   expect(count()).toBe("需要你 · 2");
-  fireEvent.click(screen.getByTestId("needs-you:f2"));
+  fireEvent.click(screen.getByTestId("question-line:f2"));
   fireEvent.click(within(pane()).getByTestId("question-option:f2:2"));
   await waitFor(() => expect(count()).toBe("需要你 · 1"));
   expect(screen.getByTestId("needs-you:f1")).toBeInTheDocument();
@@ -144,7 +145,7 @@ it("names the choices of a question that waits, and says what became of one that
     ask("f1", "先备份吗？", { questions: [{ id: "q", header: "", prompt: "先备份吗？", options: [pick("备份 (Recommended)"), pick("不备份")], multiSelect: false, allowOther: true }] }),
     ask("f2", "用哪种字体？", { state: "skipped" }),
   ], { keep: false });
-  expect(screen.getByTestId("question-line:f1")).toHaveTextContent("先备份吗？等你回答 · 备份、不备份");
+  expect(screen.getByTestId("question-line:f1")).toHaveTextContent("先备份吗？等你回答备份、不备份");
   const ignored = screen.getByTestId("question-line:f2");
   expect(ignored).toHaveTextContent("已忽略");
   expect(ignored.querySelector("svg")).toBeInTheDocument();

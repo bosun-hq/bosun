@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import React, { useContext, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   formatClock,
   offeredScopes,
@@ -14,7 +14,7 @@ import { Icon } from "../Icon.tsx";
 import { Menu } from "../Menu.tsx";
 import { Button, CopyButton, Modal } from "../kit.tsx";
 import { askedFor, clip, counts, ownTool, toolName } from "./asked-for.ts";
-import { Card, CardError, Choice, errorText, Kbd, OpenInPanel, useItemPlace, useSettled } from "./Card.tsx";
+import { Card, CardError, Choice, errorText, Kbd, MatterPlace, OpenInPanel, useItemPlace, useSettled } from "./Card.tsx";
 
 export { askedFor };
 
@@ -192,6 +192,7 @@ function CommandEffects({ item }: { item: ApprovalItem }) {
 /** What is being approved. `whole` is for a request that was decided: only the exact action. */
 function ApprovalBody({ item, place, shownCommand, whole = false }: { item: ApprovalItem; place?: string | undefined; shownCommand?: string; whole?: boolean }) {
   const { tool } = item;
+  const { panel } = useContext(MatterPlace);
   const reason = !whole && item.reason && <p>原因：{item.reason}</p>;
   return (
     <>
@@ -215,7 +216,8 @@ function ApprovalBody({ item, place, shownCommand, whole = false }: { item: Appr
           {tool.writes && <span className="ask__badge" data-tone="warning">写入操作</span>}
         </div>
       ) : (
-        <div className="ask__row">
+        // In the panel the line above it already says so.
+        !(panel && item.command && askedFor(item).startsWith(item.command)) && <div className="ask__row">
           <span className="ask__title">{item.command}</span>
           {counts(item) && <span className="ask__mono">{counts(item)}</span>}
         </div>

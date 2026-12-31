@@ -36,7 +36,7 @@ export function PullRequestLink({ pr, threadId, inThread }: { pr: WorkTaskPullRe
       href={pr.url}
       data-testid={`task-pr:${pr.number}`}
       className="bosun-pr-row"
-      title={`${pr.repo} #${pr.number}`}
+      title={[`${pr.repo} #${pr.number}`, pr.title].filter(Boolean).join("\n")}
     >
       <span className={`bosun-pr-row__icon${pr.state ? ` bosun-pr-row__icon--${pr.state}` : ""}`}>
         {pr.state === "merged" ? <GitMerge size={14} strokeWidth={2} /> : <GitPullRequest size={14} strokeWidth={2} />}
@@ -47,17 +47,19 @@ export function PullRequestLink({ pr, threadId, inThread }: { pr: WorkTaskPullRe
   );
 }
 
-/** The pull request of a thread's branch, under the thread's header. With `fixIn`, its agent can be asked to fix it. */
-export function ThreadPullRequest({ pr, threadId, fixIn }: { pr: WorkTaskPullRequest; threadId?: ThreadId; fixIn?: { source: BosunDataSource; threadId: ThreadId } }) {
+/** The pull request of a thread's branch, in the line under the thread's header. */
+export function ThreadPullRequest({ pr, threadId }: { pr: WorkTaskPullRequest; threadId?: ThreadId }) {
   return (
-    <div className="bosun-thread-pr" data-testid="thread-pr">
-      <div className="bosun-thread-pr__row">
-        <PullRequestLink pr={pr} threadId={threadId} />
-        {pr.title && <span className="truncate">{pr.title}</span>}
-      </div>
-      {fixIn && pr.fixes?.map(fix => <PullRequestFixRow key={fix.key} fix={fix} {...fixIn} />)}
-    </div>
+    <span className="thread-strip__pr" data-testid="thread-pr">
+      <PullRequestLink pr={pr} threadId={threadId} />
+    </span>
   );
+}
+
+/** What stops the pull request of a thread's branch. Its agent can be asked to fix it. */
+export function ThreadPullRequestFixes({ pr, source, threadId }: { pr: WorkTaskPullRequest; source: BosunDataSource; threadId: ThreadId }) {
+  if (!pr.fixes?.length) return null;
+  return <div className="bosun-thread-pr">{pr.fixes.map(fix => <PullRequestFixRow key={fix.key} fix={fix} source={source} threadId={threadId} />)}</div>;
 }
 
 /** The conversation itself says whether it was sent, so every device knows. */

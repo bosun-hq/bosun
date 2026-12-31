@@ -21,20 +21,22 @@ use crate::engine_dispatch::publish_message;
 use crate::files;
 use crate::identity_ext::DeviceInfo;
 use crate::orchestration::{Orchestrator, SubtaskRecord};
-use crate::protocol::{QueueVia, TaskState};
+use crate::protocol::{PermissionMode, QueueVia, TaskState};
 use crate::task_followup;
 use crate::task_outcome::JsonResult;
 use crate::task_queue::{self, Delegation};
 use crate::task_store;
 use crate::thread_move::{self, blob_json, blocking, fetch_blob, store_blob};
-use crate::thread_ops::{ParsedTaskIntegrate, TaskIntegrateAction};
-use crate::workspace_bundle::{pack_commits, unpack_commits};
+use crate::thread_ops::{ParsedTaskIntegrate, TaskIntegrateAction, TASK_COMMAND_REJECTIONS};
+use crate::workspace_bundle::{merge_tree, pack_commits, unpack_commits};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const MERGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// How often an unfinished one is judged again without a reason. Someone may commit by hand.
 const RECHECK: Duration = Duration::from_secs(30);
 const RECHECK_REMOTE: Duration = Duration::from_secs(60);
+/// The wait doubles with each answer that is of no use, up to this many times. Each can cost the other machine a bundle.
+const MAX_DOUBLINGS: u32 = 7;
 /// Another machine packs and stores its commits before it answers.
 const COMMITS_TIMEOUT: Duration = Duration::from_secs(150);
 const MAX_FILES: usize = 30;
@@ -186,6 +188,8 @@ pub(crate) struct Row {
     refused: bool,
     /// The parent's commit after the merge.
     merged: Option<String>,
+    /// The parent agent or the other machine has not heard of this state yet.
+    untold: bool,
 }
 
 enum Base {
@@ -194,18 +198,34 @@ enum Base {
     Failed(Refusal),
 }
 
+/// The last question to another machine about a subtask.
+struct Asked {
+    attempt: String,
+    at: Instant,
+    is_open: bool,
+    /// Answers in a row that were of no use.
+    failures: u32,
+}
+
+impl Asked {
+    fn is_over(&self) -> bool {
+        !self.is_open && self.at.elapsed() >= RECHECK_REMOTE * 2u32.pow(self.failures.saturating_sub(1).min(MAX_DOUBLINGS))
+    }
+}
+
 /// The working state. What must survive a restart is in the task store.
 #[derive(Default)]
 pub(crate) struct Integrations {
     /// One judgement or decision at a time.
     turn: Mutex<()>,
+    /// Held only while a row is read and written. `turn` takes as long as Git, so nothing async waits for it.
+    rows: Mutex<()>,
     notify: Notify,
     /// Threads whose branch is being moved. No turn starts in them.
     held: Mutex<HashSet<String>>,
     /// What each row was judged by last, and when.
     seen: Mutex<HashMap<String, (String, Instant)>>,
-    /// Rows whose machine was asked last with this state, and when. An open question has no time.
-    asked: Mutex<HashMap<String, (String, Option<Instant>)>>,
+    asked: Mutex<HashMap<String, Asked>>,
     /// Commits on their way to another machine, by attempt.
     bases: Mutex<HashMap<String, Base>>,
     wanted: Mutex<Vec<(String, String)>>,
@@ -227,21 +247,28 @@ impl Integrations {
     }
 }
 
-/// No turn starts in the thread while this exists.
-struct Hold<'a>(&'a EngineShared, &'a str);
+/// No turn starts in the thread, or in another one in the same worktree, while this exists.
+struct Hold<'a>(&'a EngineShared, Vec<String>);
 
 impl<'a> Hold<'a> {
-    fn new(shared: &'a EngineShared, thread: &'a str) -> Self {
-        shared.integrations.held.lock().unwrap().insert(thread.to_owned());
-        Self(shared, thread)
+    fn new(shared: &'a EngineShared, thread: &str) -> Self {
+        let mut held = vec![thread.to_owned()];
+        {
+            let threads = shared.threads.lock().unwrap();
+            let tree = threads.get(thread).and_then(|st| st.worktree_id.as_ref());
+            let others = threads.iter().filter(|(id, st)| *id != thread && tree.is_some() && st.worktree_id.as_ref() == tree);
+            held.extend(others.map(|(id, _)| id.clone()));
+        }
+        shared.integrations.held.lock().unwrap().extend(held.iter().cloned());
+        Self(shared, held)
     }
 }
 
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        self.0.integrations.held.lock().unwrap().remove(self.1);
+        self.0.integrations.held.lock().unwrap().retain(|id| !self.1.contains(id));
         if let Some(queue) = self.0.current_queue_engine() {
-            queue.wake_pump(self.1);
+            self.1.iter().for_each(|id| queue.wake_pump(id));
         }
     }
 }
@@ -308,8 +335,7 @@ enum Trial {
 
 /// Merges without touching a branch, an index or a file.
 fn try_merge(dir: &Path, tip: &str, head: &str) -> Option<Trial> {
-    let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", tip, head];
-    let (code, out) = files::git(dir, &args, MERGE_TIMEOUT)?;
+    let (code, out) = merge_tree(dir, tip, head, MERGE_TIMEOUT).ok()?;
     let text = String::from_utf8_lossy(&out);
     let mut fields = text.split_terminator('\0').filter(|field| !field.is_empty());
     let tree = fields.next()?.trim().to_owned();
@@ -318,6 +344,18 @@ fn try_merge(dir: &Path, tip: &str, head: &str) -> Option<Trial> {
         1 => Some(Trial::Conflict(fields.take(MAX_FILES).map(|path| path.chars().take(300).collect()).collect())),
         _ => None,
     }
+}
+
+/// New files of `next` where the worktree has a file that Git does not track.
+fn in_the_way(dir: &Path, tip: &str, next: &str) -> Vec<String> {
+    let args = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--diff-filter=A", tip, next, "--"];
+    let Some((0, out)) = files::git(dir, &args, GIT_TIMEOUT) else { return Vec::new() };
+    let is_taken = |path: &&str| {
+        let mut above = Path::new(path).ancestors().skip(1).take_while(|dir| !dir.as_os_str().is_empty());
+        dir.join(path).symlink_metadata().is_ok() || above.any(|part| dir.join(part).symlink_metadata().is_ok_and(|info| !info.is_dir()))
+    };
+    let out = String::from_utf8_lossy(&out);
+    out.split_terminator('\0').filter(is_taken).take(MAX_FILES).map(|path| path.chars().take(300).collect()).collect()
 }
 
 /// The commit that the branch moves to. The confirmed commit stays as it is, so nothing is rebased.
@@ -379,22 +417,62 @@ fn save(shared: &EngineShared, task: &str, row: &Row) -> bool {
     }).is_ok()
 }
 
+/// Changes the stored row, if `edit` wants to. Whoever holds an older copy cannot save it any more.
+fn change_row(shared: &EngineShared, task: &str, edit: impl FnOnce(&mut Row) -> bool) -> Option<Row> {
+    let _rows = shared.integrations.rows.lock().unwrap();
+    let mut row = row(shared, task)?;
+    (edit(&mut row) && save(shared, task, &row)).then_some(row)
+}
+
+/// Saves what was made of `old`, unless the row changed since it was read.
+pub(crate) fn replace(shared: &EngineShared, task: &str, old: &Row, new: &Row) -> bool {
+    change_row(shared, task, |row| {
+        let is_same = row == old;
+        *row = new.clone();
+        is_same
+    })
+    .is_some()
+}
+
 /// A new attempt starts from nothing. Its reviews stay the same tasks.
 pub(crate) fn staged(shared: &EngineShared, d: &Delegation) {
     let e = &d.entry;
     if e.integrate {
-        let reviews = row(shared, &e.task_id).map(|row| row.reviews).unwrap_or_default();
-        let new = Row { thread: d.parent_thread.clone(), attempt: e.attempt_id.clone(), reviews, ..Default::default() };
-        save(shared, &e.task_id, &new);
+        {
+            let _rows = shared.integrations.rows.lock().unwrap();
+            let reviews = row(shared, &e.task_id).map(|row| row.reviews).unwrap_or_default();
+            let new = Row { thread: d.parent_thread.clone(), attempt: e.attempt_id.clone(), reviews, ..Default::default() };
+            save(shared, &e.task_id, &new);
+        }
         shared.integrations.forget(&e.task_id);
     }
     if let Some(ref reviewed) = e.reviews {
+        let _rows = shared.integrations.rows.lock().unwrap();
         let mut row = row(shared, reviewed)
             .unwrap_or_else(|| Row { thread: d.parent_thread.clone(), ..Default::default() });
         if !row.reviews.contains(&e.task_id) {
             row.reviews.push(e.task_id.clone());
             save(shared, reviewed, &row);
         }
+    }
+}
+
+/// The parent sent a subtask on another machine more work. What that machine said before is out of date.
+pub(crate) fn followed_up(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecord) {
+    if task.target_machine == shared.identity.device {
+        return;
+    }
+    let is_known = change_row(shared, &task.task_id, |row| {
+        let is_current = row.attempt == task.attempt_id;
+        *row = Row {
+            stage: Stage::Working, remote: None, refused: false, reason: None, review: None, conflicts: Vec::new(), untold: false,
+            ..row.clone()
+        };
+        is_current
+    });
+    if is_known.is_some() {
+        shared.integrations.forget(&task.task_id);
+        emit_task_card_if_tracked(shared, orch, task);
     }
 }
 
@@ -425,7 +503,14 @@ pub(crate) fn shown(shared: &EngineShared, task: &SubtaskRecord) -> Option<Value
 
 /// Whether `task`, which `d` depends on, is far enough for it.
 pub(crate) fn lets_start(shared: &EngineShared, d: &Delegation, task: &SubtaskRecord) -> bool {
-    let Some(row) = row(shared, &task.task_id).filter(|row| !row.attempt.is_empty()) else { return true };
+    let row = match shared.task_store.get::<Row>(task_store::INTEGRATION, &task.task_id) {
+        Ok(Some(row)) if !row.attempt.is_empty() => row,
+        Ok(_) => return task_queue::delegation(shared, &task.task_id).is_none_or(|d| !d.entry.integrate),
+        Err(err) => {
+            error!(task = %task.task_id, error = %err, "failed to read the integration of a task");
+            return false;
+        }
+    };
     if row.attempt != task.attempt_id {
         return false;
     }
@@ -473,7 +558,13 @@ fn reviewed(shared: &EngineShared, orch: &Orchestrator, row: &Row, head: &str) -
         _ => 3,
     };
     for id in &row.reviews {
-        let Some(review) = orch.get_task(id) else { continue };
+        let Some(review) = orch.get_task(id) else {
+            // It could not be read, so nobody knows its verdict.
+            if rank(worst.0) == 0 {
+                worst = (Some(Stage::Reviewing), Some(json!({ "task": id })));
+            }
+            continue;
+        };
         let verdict = orch.task_meta(id).and_then(|meta| meta.json_result);
         let looked_at = task_queue::delegation(shared, id)
             .filter(|d| d.entry.attempt_id == review.attempt_id)
@@ -499,6 +590,23 @@ fn reviewed(shared: &EngineShared, orch: &Orchestrator, row: &Row, head: &str) -
         }
     }
     worst
+}
+
+/// Whether a merge needs the user's word. A parent that may only read changes nothing by itself.
+fn asks(shared: &EngineShared, thread: &str) -> bool {
+    let mode = shared.threads.lock().unwrap().get(thread).map(|st| st.mode);
+    level(shared, thread) != Level::Auto
+        || mode.is_none_or(|mode| shared.permissions.effective_thread_mode(thread, mode) == PermissionMode::ReadOnly)
+}
+
+/// Whether the user agreed to this commit and this branch, on a device that is still theirs.
+fn is_agreed(shared: &EngineShared, row: &Row) -> Result<bool, Refusal> {
+    let is_same = |c: &&Confirmed| Some(&c.head) == row.head.as_ref() && Some(&c.target) == row.target.as_ref();
+    let Some(confirmed) = row.confirmed.as_ref().filter(is_same) else { return Ok(false) };
+    let list = shared.terminal_device_list.lock().unwrap();
+    // The list is not there yet after a start.
+    list.head().ok_or("unavailable")?;
+    Ok(list.require_active(&confirmed.by, Some(DeviceRole::Client)).is_ok())
 }
 
 /// Where the change stands now. Everything the user decided is taken from `row`.
@@ -544,6 +652,7 @@ fn judge(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecord, row: 
         if next.confirmed.is_none() && row.change.is_none() {
             next.reason = Some("no_changes".to_owned());
         }
+        next.confirmed = None;
         return Ok(next);
     }
     next.merged = None;
@@ -570,13 +679,13 @@ fn judge(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecord, row: 
         next.stage = stage;
         return Ok(next);
     }
-    let agreed = row.confirmed.as_ref().is_some_and(|c| c.head == head && c.target == parent.branch);
-    next.stage = if agreed || level(shared, &task.root_thread) == Level::Auto { Stage::Queued } else { Stage::Confirm };
+    let may_merge = is_agreed(shared, &next)? || !asks(shared, &task.root_thread);
+    next.stage = if may_merge { Stage::Queued } else { Stage::Confirm };
     Ok(next)
 }
 
-/// Moves the parent's branch, when nothing works there.
-fn merge(shared: &EngineShared, task: &SubtaskRecord, row: &mut Row) -> Result<(), Refusal> {
+/// Moves the parent's branch, when nothing works there. `row` is what is stored.
+pub(crate) fn merge(shared: &EngineShared, task: &SubtaskRecord, row: &mut Row) -> Result<(), Refusal> {
     let _hold = Hold::new(shared, &task.root_thread);
     let parent = parent_tree(shared, &task.root_thread)?;
     let is_working = {
@@ -588,8 +697,10 @@ fn merge(shared: &EngineShared, task: &SubtaskRecord, row: &mut Row) -> Result<(
         row.reason = Some("parent_busy".to_owned());
         return Ok(());
     }
-    // Files that Git does not know stay. The merge itself refuses to overwrite one.
-    let status = files::git(&parent.dir, &["status", "--porcelain", "--untracked-files=no"], GIT_TIMEOUT);
+    // Files that Git does not track stay, and the merge refuses to overwrite one. It never touches a submodule, which
+    // looks changed as soon as a merge moved its commit.
+    let args = ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"];
+    let status = files::git(&parent.dir, &args, GIT_TIMEOUT);
     if !status.is_some_and(|(code, out)| code == 0 && out.is_empty()) {
         row.reason = Some("target_dirty".to_owned());
         return Ok(());
@@ -607,14 +718,25 @@ fn merge(shared: &EngineShared, task: &SubtaskRecord, row: &mut Row) -> Result<(
         let message = format!("Merge subtask: {title}\n\nTask: {}", task.task_id);
         merge_commit(&parent.dir, &tree, &parent.tip, &head, &message).ok_or("unavailable")?
     };
-    let args = ["-c", "merge.verifySignatures=false", "merge", "--ff-only", "--quiet", &next];
+    // The level, the mode, a review or the confirmation may have changed while Git worked.
+    let is_same = self::row(shared, &task.task_id).as_ref() == Some(&*row);
+    if !is_same || asks(shared, &task.root_thread) && !is_agreed(shared, row)? {
+        return Err("stale");
+    }
+    // `branch.<name>.mergeOptions` could say otherwise. Git overwrites ignored files unless it is told not to.
+    let args = [
+        "merge", "--ff-only", "--no-squash", "--no-autostash", "--no-verify-signatures", "--no-overwrite-ignore", "--quiet", &next,
+    ];
     let _ = files::git(&parent.dir, &args, MERGE_TIMEOUT);
     let tip = commit_of(&parent.dir, "HEAD").ok_or("unavailable")?;
     if contains(&parent.dir, &tip, &head) {
         row.stage = Stage::Merged;
         row.merged = Some(tip);
+        // It was for this merge. After an undo the user is asked again.
+        row.confirmed = None;
     } else {
         row.reason = Some("target_dirty".to_owned());
+        row.conflicts = in_the_way(&parent.dir, &parent.tip, &next);
     }
     Ok(())
 }
@@ -622,14 +744,26 @@ fn merge(shared: &EngineShared, task: &SubtaskRecord, row: &mut Row) -> Result<(
 /// Judges one row, merges it when its turn has come, and tells whoever has to know.
 fn settle(shared: &EngineShared, orch: &Orchestrator, id: &str) {
     let Some(task) = orch.get_task(id) else { return };
-    let Some(old) = row(shared, id).filter(|row| row.attempt == task.attempt_id) else { return };
+    let Some(mut old) = row(shared, id).filter(|row| row.attempt == task.attempt_id) else { return };
+    if old.untold {
+        old = announce(shared, &task, &old).unwrap_or(old);
+    }
+    let mut stored = old.clone();
     let new = judge(shared, orch, &task, &old).and_then(|mut new| {
         if new.stage == Stage::Queued {
             // A crash during the merge must find what was merged.
-            if new != old && !save(shared, id, &new) {
-                return Err("unavailable");
+            if new != stored && !replace(shared, id, &stored, &new) {
+                return Err("stale");
             }
+            stored = new.clone();
             merge(shared, &task, &mut new)?;
+        }
+        if new != old {
+            new.untold = new.stage == Stage::Merged || notice(&task, &new).is_some();
+        }
+        // A review that was added meanwhile counts too.
+        if new != stored && !replace(shared, id, &stored, &new) {
+            return Err("stale");
         }
         Ok(new)
     });
@@ -641,25 +775,41 @@ fn settle(shared: &EngineShared, orch: &Orchestrator, id: &str) {
             return;
         }
     };
-    if new == old || orch.get_task(id).is_none_or(|now| now.attempt_id != new.attempt) || !save(shared, id, &new) {
+    if new == old || orch.get_task(id).is_none_or(|now| now.attempt_id != new.attempt) {
         return;
     }
     emit_task_card_if_tracked(shared, orch, &task);
-    let is_merged = new.stage == Stage::Merged && old.stage != Stage::Merged;
-    if is_merged {
-        let head = new.head.clone().unwrap_or_default();
-        if task.target_machine == shared.identity.device {
-            crate::worktree_cleanup::merged_into_parent(shared, &task.child_thread, &head);
-        } else {
-            send_merged(shared, &task, &head);
-        }
-    }
-    if let Some((key, text)) = notice(&task, &new) {
-        tell_parent(shared, &task, &key, &text);
+    if new.untold {
+        announce(shared, &task, &new);
     }
     // Stages after this one may start now.
     orch.changed.notify_one();
     shared.task_wait_notify.notify_waiters();
+}
+
+/// Tells the parent agent, and after a merge the machine of the subtask. Either takes the same news only once, so it can
+/// be told again after a crash. Returns the row when all is told.
+fn announce(shared: &EngineShared, task: &SubtaskRecord, row: &Row) -> Option<Row> {
+    let mut is_told = true;
+    if row.stage == Stage::Merged {
+        let head = row.head.as_deref().unwrap_or_default();
+        if task.target_machine == shared.identity.device {
+            crate::worktree_cleanup::merged_into_parent(shared, &task.child_thread, head);
+        } else {
+            is_told = send_merged(shared, task, head);
+        }
+    }
+    if let Some((key, text)) = notice(task, row) {
+        is_told &= tell_parent(shared, task, &key, &text);
+    }
+    if !is_told {
+        return None;
+    }
+    change_row(shared, &task.task_id, |now| {
+        let is_same = now == row;
+        now.untold = false;
+        is_same
+    })
 }
 
 /// What the parent agent has to know about the new state, and what makes it a new message.
@@ -690,15 +840,16 @@ fn notice(task: &SubtaskRecord, row: &Row) -> Option<(String, String)> {
         Stage::Unavailable => format!("[integration of {id}] Its commits cannot be merged: {}.", row.reason.as_deref().unwrap_or_default()),
         Stage::Queued if row.reason.as_deref() == Some("target_dirty") => format!(
             "[integration of {id}] It is ready to merge, but your worktree has uncommitted changes or a file in the way. \
-             Commit or remove them and end your turn."
+             Commit or remove them and end your turn.{}",
+            if row.conflicts.is_empty() { String::new() } else { format!(" In the way:\n{}", row.conflicts.join("\n")) }
         ),
         _ => return None,
     };
     Some((format!("{}|{:?}|{head}|{}", task.attempt_id, row.stage, row.conflicts.join("|")), text))
 }
 
-fn tell_parent(shared: &EngineShared, task: &SubtaskRecord, key: &str, text: &str) {
-    let Some(queue) = shared.current_queue_engine() else { return };
+fn tell_parent(shared: &EngineShared, task: &SubtaskRecord, key: &str, text: &str) -> bool {
+    let Some(queue) = shared.current_queue_engine() else { return false };
     let item = format!("itm_integration_{}", &sha256_b64u(key)[..22]);
     let payload = json!({
         "text": text, "item": item, "origin": "agent", "from": task.child_thread, "delivery": "queue", "signedQueue": true,
@@ -710,8 +861,12 @@ fn tell_parent(shared: &EngineShared, task: &SubtaskRecord, key: &str, text: &st
             queue.wake_pump(&task.root_thread);
         }
         Ok(_) => {}
-        Err(err) => error!(task = %task.task_id, error = %err, "failed to tell a thread about an integration"),
+        Err(err) => {
+            error!(task = %task.task_id, error = %err, "failed to tell a thread about an integration");
+            return false;
+        }
     }
+    true
 }
 
 /// Everything that can change the judgement and is known without Git.
@@ -723,7 +878,7 @@ fn signature(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecord, r
     }
     let reviews: Vec<_> = row.reviews.iter().filter_map(|id| orch.get_task(id)).map(|t| (t.attempt_id, t.state)).collect();
     let parent = is_busy(shared, &task.root_thread);
-    format!("{own}|{parent}|{:?}|{reviews:?}|{:?}", level(shared, &task.root_thread), row.confirmed)
+    format!("{own}|{parent}|{}|{reviews:?}|{:?}", asks(shared, &task.root_thread), row.confirmed)
 }
 
 /// Rows that something happened to, or that were not looked at for a while.
@@ -746,8 +901,8 @@ fn due(shared: &EngineShared, orch: &Orchestrator) -> Vec<String> {
         let known = seen.get(&id);
         let is_due = match known {
             // What was merged before the daemon started is over.
-            None => row.stage != Stage::Merged,
-            Some((before, at)) => *before != now || row.stage != Stage::Merged && at.elapsed() >= RECHECK,
+            None => row.stage != Stage::Merged || row.untold,
+            Some((before, at)) => *before != now || (row.stage != Stage::Merged || row.untold) && at.elapsed() >= RECHECK,
         };
         if is_due || known.is_none() {
             seen.insert(id.clone(), (now, Instant::now()));
@@ -769,9 +924,20 @@ fn round(shared: &EngineShared) {
     }
 }
 
+/// Nothing is judged while a test holds this.
+#[cfg(test)]
+pub(crate) fn pause(shared: &EngineShared) -> std::sync::MutexGuard<'_, ()> {
+    shared.integrations.turn.lock().unwrap()
+}
+
 pub(crate) fn spawn(shared: &Arc<EngineShared>, mut shutdown: watch::Receiver<bool>) {
     let shared = Arc::clone(shared);
+    // No bundle of this daemon is open yet.
+    let left = std::fs::read_dir(shared.paths.home.join("integration")).into_iter().flatten().flatten();
+    let left: Vec<PathBuf> = left.map(|entry| entry.path()).collect();
     tokio::spawn(async move {
+        let work = Arc::clone(&shared);
+        let _ = tokio::task::spawn_blocking(move || sweep(&work, left)).await;
         loop {
             tokio::select! {
                 _ = shared.integrations.notify.notified() => {}
@@ -784,6 +950,33 @@ pub(crate) fn spawn(shared: &Arc<EngineShared>, mut shutdown: watch::Receiver<bo
             let _ = tokio::task::spawn_blocking(move || round(&work)).await;
         }
     });
+}
+
+/// Removes what a crash or an ended task left: bundles, and refs that kept commits for a task that needs them no more.
+fn sweep(shared: &EngineShared, bundles: Vec<PathBuf>) {
+    for dir in bundles {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    for project in shared.projects.list() {
+        let dir = Path::new(&project.path);
+        let refs = line(dir, &["for-each-ref", "--format=%(refname)", "refs/bosun/tasks", "refs/bosun/bases"]).unwrap_or_default();
+        if refs.is_empty() {
+            continue;
+        }
+        // Read after the refs, so that a ref that is new now has its task here.
+        let (Ok(rows), Ok(incoming)) =
+            (shared.task_store.load::<Row>(task_store::INTEGRATION), shared.task_store.load::<Value>(task_store::INCOMING))
+        else {
+            return;
+        };
+        let tasks = rows.iter().filter(|(_, row)| row.stage != Stage::Merged).map(|(id, _)| kept_ref(id));
+        // Without the ref Git keeps a commit for another two weeks, longer than a spawn that is on its way stays valid.
+        let bases = incoming.iter().filter_map(|(_, task)| task["base"].as_str()).map(base_ref);
+        let needed: HashSet<String> = tasks.chain(bases).collect();
+        for name in refs.lines().filter(|name| !needed.contains(*name)) {
+            let _ = files::git(dir, &["update-ref", "-d", name], GIT_TIMEOUT);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -820,8 +1013,12 @@ pub(crate) async fn decide(
         let is_return = matches!(command.action, TaskIntegrateAction::Return { .. });
         let before = row(&work, id).filter(|row| row.attempt == task.attempt_id).ok_or("stale_attempt")?;
         // Another device was faster, or this one asked twice.
-        let agreed = before.confirmed.as_ref().is_some_and(|c| c.head == *head && c.target == *target);
-        if !is_return && agreed && matches!(before.stage, Stage::Queued | Stage::Merged) && before.head.as_ref() == Some(head) {
+        let is_done = match before.stage {
+            Stage::Merged => true,
+            Stage::Queued => is_agreed(&work, &before)?,
+            _ => false,
+        };
+        if !is_return && is_done && before.head.as_ref() == Some(head) && before.target.as_ref() == Some(target) {
             return Ok(false);
         }
         if is_return && before.returned.as_ref() == Some(head) {
@@ -829,7 +1026,8 @@ pub(crate) async fn decide(
         }
         // The user decided about what the card said. The worktree may have moved on since.
         settle(&work, &orch, id);
-        let mut row = row(&work, id).ok_or("stale_attempt")?;
+        let judged = row(&work, id).ok_or("stale_attempt")?;
+        let mut row = judged.clone();
         let is_same = row.head.as_ref() == Some(head) && row.target.as_ref() == Some(target);
         let is_open = row.stage == Stage::Confirm || is_return && matches!(row.stage, Stage::Queued | Stage::Changes | Stage::Conflict | Stage::Stale);
         if !is_same || !is_open {
@@ -844,8 +1042,8 @@ pub(crate) async fn decide(
             row.confirmed = Some(Confirmed { head: head.clone(), target: target.clone(), by: device });
             row.stage = Stage::Queued;
         }
-        if !save(&work, id, &row) {
-            return Err("unavailable");
+        if !replace(&work, id, &judged, &row) {
+            return Err("stale");
         }
         emit_task_card_if_tracked(&work, &orch, &task);
         Ok(true)
@@ -854,14 +1052,17 @@ pub(crate) async fn decide(
     if let TaskIntegrateAction::Return { ref reason, .. } = action {
         // Sent again after a crash between the two. The item keeps it from arriving twice.
         let text = format!("The user looked at your commits and did not merge them yet. Change this and commit again:\n{reason}");
-        if let Err(code) = task_followup::send_back(shared, &task, &text, item).await {
-            if is_new {
-                let mut row = row(shared, &task.task_id).ok_or("unavailable")?;
-                row.returned = None;
-                save(shared, &task.task_id, &row);
-                shared.integrations.forget(&task.task_id);
+        match task_followup::send_back(shared, &task, &text, item).await {
+            // The machine is away. The message waits for it, so the user's word stands.
+            Ok(()) | Err("delivery_unknown") => {}
+            Err(code) => {
+                // Where nobody asks again, the commit would be merged after all.
+                if is_new && asks(shared, &task.root_thread) {
+                    change_row(shared, &task.task_id, |row| row.attempt == task.attempt_id && row.returned.take().is_some());
+                    shared.integrations.forget(&task.task_id);
+                }
+                return Err(if TASK_COMMAND_REJECTIONS.contains(&code) { code } else { "unavailable" });
             }
-            return Err(code);
         }
     }
     shared.integrations.forget(&task.task_id);
@@ -937,7 +1138,7 @@ async fn unpack(shared: &EngineShared, repository: PathBuf, bundle: &Value, tip:
     .await
 }
 
-fn kept_ref(task: &str) -> String {
+pub(crate) fn kept_ref(task: &str) -> String {
     format!("refs/bosun/tasks/{}", &sha256_b64u(task)[..22])
 }
 
@@ -968,22 +1169,30 @@ fn ask_machines(shared: &Arc<EngineShared>) {
         {
             continue;
         }
+        let at = Instant::now();
         {
             let mut asked = shared.integrations.asked.lock().unwrap();
-            let is_open = match asked.get(&id) {
-                None => true,
-                Some((_, None)) => false,
-                Some((attempt, Some(at))) => *attempt != task.attempt_id || at.elapsed() >= RECHECK_REMOTE,
-            };
-            if !is_open {
+            let last = asked.get(&id).filter(|last| last.attempt == task.attempt_id);
+            if last.is_some_and(|last| !last.is_over()) {
                 continue;
             }
-            asked.insert(id.clone(), (task.attempt_id.clone(), None));
+            let failures = last.map_or(0, |last| last.failures);
+            asked.insert(id.clone(), Asked { attempt: task.attempt_id.clone(), at, is_open: true, failures });
         }
         let shared = Arc::clone(shared);
         tokio::spawn(async move {
             let result = ask_commits(&shared, &task).await;
-            shared.integrations.asked.lock().unwrap().insert(id.clone(), (task.attempt_id.clone(), Some(Instant::now())));
+            {
+                let mut asked = shared.integrations.asked.lock().unwrap();
+                // The subtask got more work since, or a new attempt. The next answer counts.
+                let Some(asked) = asked.get_mut(&id).filter(|asked| asked.is_open && asked.at == at) else { return };
+                (asked.is_open, asked.at) = (false, Instant::now());
+                match result {
+                    Ok(_) => asked.failures = 0,
+                    Err("delivery_unknown") => {}
+                    Err(_) => asked.failures += 1,
+                }
+            }
             let facts = match result {
                 Ok(facts) => Some(facts),
                 Err(reason) => {
@@ -999,12 +1208,13 @@ fn ask_machines(shared: &Arc<EngineShared>) {
             let _ = tokio::task::spawn_blocking(move || {
                 let _turn = work.integrations.turn.lock().unwrap();
                 let refused = facts.is_none();
-                let is_news = |row: &Row| row.attempt == task.attempt_id && (row.remote != facts || row.refused != refused);
-                if let Some(mut row) = row(&work, &id).filter(is_news) {
-                    row.remote = facts;
-                    row.refused = refused;
-                    save(&work, &id, &row);
-                }
+                change_row(&work, &id, |row| {
+                    // Asked again while this waited for its turn.
+                    let is_last = work.integrations.asked.lock().unwrap().get(&id).is_some_and(|asked| !asked.is_open);
+                    let is_news = row.attempt == task.attempt_id && (row.remote != facts || row.refused != refused);
+                    (row.remote, row.refused) = (facts, refused);
+                    is_last && is_news
+                });
             })
             .await;
             shared.integrations.poke();
@@ -1082,6 +1292,15 @@ async fn answer_commits(shared: &Arc<EngineShared>, sender: &str, body: &Value) 
     Ok(reply)
 }
 
+/// Whether the target is being asked or could not be reached, so that it need not be known yet which commit it is.
+pub(crate) fn is_sending_base(shared: &EngineShared, d: &Delegation) -> bool {
+    match shared.integrations.bases.lock().unwrap().get(&d.entry.attempt_id) {
+        Some(Base::Asking) => true,
+        Some(Base::RetryAt(at)) => Instant::now() < *at,
+        _ => false,
+    }
+}
+
 /// Whether the target has the commit that the attempt starts from. Asks and sends in the background.
 pub(crate) fn base_is_there(shared: &EngineShared, d: &Delegation, base: &str) -> Result<bool, (Refusal, String)> {
     if d.base_sent.as_deref() == Some(base) {
@@ -1089,15 +1308,10 @@ pub(crate) fn base_is_there(shared: &EngineShared, d: &Delegation, base: &str) -
         return Ok(true);
     }
     let mut bases = shared.integrations.bases.lock().unwrap();
-    match bases.get(&d.entry.attempt_id) {
-        Some(Base::Asking) => return Ok(false),
-        Some(Base::RetryAt(at)) if Instant::now() < *at => return Ok(false),
-        Some(Base::Failed(code)) => {
-            let code = *code;
-            bases.remove(&d.entry.attempt_id);
-            return Err((code, "The commit it starts from could not be sent to the machine".to_owned()));
-        }
-        _ => {}
+    if let Some(Base::Failed(code)) = bases.get(&d.entry.attempt_id) {
+        let code = *code;
+        bases.remove(&d.entry.attempt_id);
+        return Err((code, "The commit it starts from could not be sent to the machine".to_owned()));
     }
     bases.insert(d.entry.attempt_id.clone(), Base::Asking);
     shared.integrations.wanted.lock().unwrap().push((d.entry.task_id.clone(), base.to_owned()));
@@ -1207,16 +1421,19 @@ async fn answer_base(shared: &Arc<EngineShared>, sender: &str, body: &Value) -> 
     .await
 }
 
-fn send_merged(shared: &EngineShared, task: &SubtaskRecord, head: &str) {
+fn send_merged(shared: &EngineShared, task: &SubtaskRecord, head: &str) -> bool {
     let body = json!({ "op": "task_merged", "task": task.task_id, "attempt": task.attempt_id, "head": head });
     let command = format!("cmd_task_merged_{}_{}", task.attempt_id, &head[..12.min(head.len())]);
     let route = shared.thread_route(&task.root_thread);
-    if let Err(code) = shared.send_peer_command_on(route, &task.target_machine, &command, &body, shared.checkpoint()) {
+    let sent = shared.send_peer_command_on(route, &task.target_machine, &command, &body, shared.checkpoint());
+    if let Err(code) = sent {
         warn!(task = %task.task_id, code, "failed to tell another machine about a merge");
     }
     if let Ok(parent) = parent_tree(shared, &task.root_thread) {
         let _ = files::git(&parent.dir, &["update-ref", "-d", &kept_ref(&task.task_id)], GIT_TIMEOUT);
     }
+    // A machine that left the account has nothing to clean up.
+    matches!(sent, Ok(()) | Err("unknown_target"))
 }
 
 /// `task_commits`, `task_base` and `task_merged` from another machine of the account.

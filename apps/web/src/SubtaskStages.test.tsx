@@ -38,7 +38,7 @@ it("shows what would be merged and merges it", async () => {
   expect(within(card).getByTestId(`stage-review:${FILTER}`)).toHaveTextContent("检查通过 · 检查标签筛选的改动");
   const decide = vi.spyOn(source, "integrateSubtask");
   fireEvent.click(within(card).getByTestId(`stage-merge:${FILTER}`));
-  await waitFor(() => expect(within(card).getByTestId(`stage-state:${FILTER}`)).toHaveTextContent("已合并"));
+  await waitFor(() => expect(within(card).getByTestId(`subtask-state:${FILTER}`)).toHaveTextContent("已合并"));
   expect(decide).toHaveBeenCalledWith(FILTER, { action: "merge" });
   expect(screen.queryByTestId(`needs-you:${FILTER}`)).toBeNull();
   expect(within(card).queryByTestId(`stage-merge:${FILTER}`)).toBeNull();
@@ -73,12 +73,12 @@ it("does not take a press that was meant for other commits", async () => {
 it("lists stages under 需要你 and starts one from the panel", async () => {
   const source = show();
   expect(screen.getByTestId("needs-you-count")).toHaveTextContent("需要你 · 2");
-  expect(screen.getByRole("button", { name: "等你合并：合并「实现标签筛选和界面」" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "等你开始：开始「更新使用说明」" }));
+  fireEvent.click(screen.getByRole("button", { name: "需要你处理 2 项，第一项是等你合并：合并「实现标签筛选和界面」" }));
   const row = within(screen.getByTestId("desktop-split-pane")).getByTestId("plan-matter:tsk_stage_docs");
+  fireEvent.click(within(row).getByTestId("plan-matter-toggle:tsk_stage_docs"));
   fireEvent.click(within(row).getByTestId("stage-start:tsk_stage_docs"));
   await waitFor(() => expect(taskOf(source, "tsk_stage_docs").state).toBe("running"));
-  await waitFor(() => expect(screen.queryByTestId("needs-you:tsk_stage_docs")).toBeNull());
+  await waitFor(() => expect(screen.getByTestId("needs-you-count")).toHaveTextContent("需要你 · 1"));
   // A decided stage is no entry of what was decided.
   expect(mattersOf(source.thread(THREAD)!.items)).toMatchObject({ open: [{ id: FILTER }], handled: [] });
 });
@@ -118,7 +118,7 @@ it("changes when the machine asks, and hides that where it cannot merge", async 
   const set = vi.spyOn(source, "setStageLevel").mockRejectedValueOnce(new Error("机器离线"));
   const { rerender } = render(details());
   expect(screen.getByTestId("stage-level:each")).toBeChecked();
-  expect(screen.getByTestId("stage-level")).toHaveTextContent("直接合并进会话的分支，不再问你");
+  expect(screen.getByTestId("stage-level")).toHaveTextContent("没有冲突、检查通过就直接合并，不再问你");
   expect(screen.getByTestId(`details-subtask:${FILTER}`)).toHaveTextContent("等你合并");
   fireEvent.click(screen.getByTestId("stage-level:auto"));
   expect(await screen.findByTestId("stage-level-error")).toHaveTextContent("机器离线");

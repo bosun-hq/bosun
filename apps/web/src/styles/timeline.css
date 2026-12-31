@@ -56,8 +56,13 @@ button.msg-chip--artifact:hover { background: var(--fill); }
 .work-run { display: flex; align-items: center; gap: 8px; align-self: flex-start; min-width: 0; max-width: 100%; min-height: 24px; color: var(--description); font-size: 14px; line-height: 20px; text-align: left; }
 .work-run__sentence { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .work-run[data-live] .work-run__sentence { color: var(--body); }
-/* Thinking starts where the settled line starts, so nothing moves when it ends. */
-.work-run[data-thinking] .work-run__sentence { animation: thinking-pulse 1800ms ease-in-out infinite; }
+.work-run[data-thinking] .work-run__sentence { color: var(--title); }
+.work-run[data-thinking] .work-run__clock { color: var(--description); font-size: 14px; line-height: 20px; }
+.working { flex-shrink: 0; width: 16px; height: 16px; padding: 2px; display: grid; grid-template-columns: repeat(2, 4px); gap: 4px; }
+.working > i { width: 4px; height: 4px; border-radius: 50%; background: var(--thinking-hot); animation: work-pulse 1400ms ease-in-out infinite; }
+.working > i:nth-child(2) { animation-delay: 175ms; }
+.working > i:nth-child(4) { animation-delay: 350ms; }
+.working > i:nth-child(3) { animation-delay: 525ms; }
 .work-run__lead { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 14px; height: 20px; }
 .work-run__thinking { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; color: var(--description); font-size: 12px; line-height: 16px; }
 .work-run__ok { display: flex; color: var(--success-fg); }
@@ -179,11 +184,10 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 @media (hover: none) { .msg-actions { opacity: 1; } }
 
 @keyframes work-pulse { 50% { opacity: 0.22; } }
-@keyframes thinking-pulse { 50% { opacity: 0.5; } }
 @keyframes work-spin { to { transform: rotate(360deg); } }
 @keyframes work-swap { from { opacity: 0; transform: translateY(8px); } }
 @media (prefers-reduced-motion: reduce) {
-  .thinking-dot, .work-run__sentence, .work-state svg, .work-opened, .work-detail, .work-ticker { animation: none !important; }
+  .thinking-dot, .working > i, .pic, .pic img, .work-run__sentence, .work-state svg, .work-opened, .work-detail, .work-ticker { animation: none !important; }
   .work-chevron { transition: none; }
 }
 
@@ -225,20 +229,15 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 .msg--user .pics { justify-content: flex-end; }
 .pic { display: block; position: relative; max-width: 100%; overflow: hidden; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); }
 .pic[data-large] { border-radius: 16px; }
-.pic--sending img { width: auto; height: auto; max-width: min(260px, 100%); max-height: 260px; min-width: 72px; }
-.pics[data-several] > .pic--sending { width: 172px; height: 129px; }
-.timeline--phone .pics[data-several] > .pic--sending { width: 146px; height: 110px; }
-.pics[data-several] > .pic--sending img { width: 100%; height: 100%; max-width: none; max-height: none; }
 .pic > button { display: block; width: 100%; height: 100%; cursor: zoom-in; }
 .pic > button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .pic img { display: block; width: 100%; height: 100%; object-fit: cover; animation: bosun-fade-in 180ms var(--ease-out); }
 .pic[data-large] img,
 .pic--project img { object-fit: contain; }
 .pic--project { width: 440px; height: 200px; margin-block: 4px; }
-/* A soft light that goes over the place while the picture is drawn or read. It says nothing about how far that is. */
-.pic[data-large][data-state="loading"]::before { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, var(--fill) 50%, transparent 70%); transform: translateX(-100%); animation: pic-wait 1.8s ease-in-out infinite; }
-@keyframes pic-wait { to { transform: translateX(100%); } }
-.pic[data-large] > .pic-wait { position: relative; }
+/* The place of a picture comes and goes softly while it is drawn, read or sent. It says nothing about how far that is. */
+.pic[data-state="loading"], .pic[data-state="sending"] img { animation: pic-wait 1.8s ease-in-out infinite; }
+@keyframes pic-wait { 50% { opacity: 0.45; } }
 .pic-wait { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 100%; padding: 8px 10px; color: var(--description); font-size: 12px; line-height: 16px; text-align: center; }
 .work-files { margin: 0 10px 6px 34px; }
 .work-files .msg-chips { justify-content: flex-start; margin-top: 6px; }

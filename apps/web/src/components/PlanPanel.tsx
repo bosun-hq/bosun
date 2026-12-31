@@ -20,8 +20,9 @@ import { askedOf, QaText } from "./Answered.tsx";
 import { InsideCard, MatterPlace } from "./cards/Card.tsx";
 import { MatterCard, takesAnswers } from "./cards/MatterCard.tsx";
 import { textOnly } from "./cards/QuestionCard.tsx";
+import { Steps } from "./cards/Steps.tsx";
 import { Icon } from "./Icon.tsx";
-import { Button, Spinner } from "./kit.tsx";
+import { Button } from "./kit.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import type { PanelViewProps } from "./panel-views.tsx";
 import { PullRequestLink, taskMeta, taskOpener, useWorkTasks } from "./TaskRow.tsx";
@@ -108,16 +109,7 @@ function CurrentPlan({ plan, threadId }: { plan: StepListItem | PlanReviewItem; 
       <h3>当前计划{known && <span className="tabular">{steps.filter(step => step.state === "done").length} / {steps.length}</span>}</h3>
       {plan.kind === "plan_review" && <p className="plan-title">{plan.title}</p>}
       {markdown && <MarkdownBody markdown={markdown} size="card" />}
-      {steps.length > 0 && (
-        <ol className="plan-steps">
-          {steps.map((step, index) => (
-            <li key={index} data-state={step.state}>
-              {step.state === "done" ? <Icon name="circle-check" size={16} /> : step.state === "running" && (plan.kind !== "step_list" || plan.active) ? <Spinner size={16} /> : <span className="plan-steps__number">{index + 1}</span>}
-              <span>{step.text}</span>
-            </li>
-          ))}
-        </ol>
-      )}
+      {steps.length > 0 && <Steps steps={steps} active={plan.kind !== "step_list" || plan.active === true} />}
       {showInChat && <Button label="在对话中查看" variant="tertiary" compact testId="show-plan-in-chat" onClick={() => showInChat(threadId, plan.id)} />}
     </section>
   );

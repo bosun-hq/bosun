@@ -35,7 +35,7 @@ export function OpenInPanel({ id }: { id: string }) {
   );
 }
 
-/** A card in the conversation that asks the person for something. Its border has a color while it waits. */
+/** A card in the conversation that asks the person for something. Its state is in words, and only while it waits do they have a color. */
 export function Card({ id, testId, ring, icon, origin, badge, highlighted, label, children }: {
   /** The item, so that a link can jump to the card. Without it the card is not the item's place in the conversation. */
   id?: string | undefined;
@@ -55,12 +55,12 @@ export function Card({ id, testId, ring, icon, origin, badge, highlighted, label
   return (
     <section {...place} className="ask" data-testid={testId} data-ring={ring} data-highlight={highlighted || undefined} aria-label={label}>
       <header className="ask__head" data-testid={testId.replace(":", "-head:")}>
-        <span className="ask__icon" aria-hidden="true"><Icon name={icon} size={14} /></span>
+        <Icon name={icon} size={16} />
         <span className="ask__origin">
           <span className="truncate">{from}</span>
           {origin.runtime && <><span aria-hidden="true">·</span><RuntimeLogo runtime={origin.runtime} size={14} /><span className="truncate">{origin.runtime}</span></>}
         </span>
-        <span className="ask__badge" data-tone={badge.tone}>{badge.text}</span>
+        <span className="ask__state" data-tone={badge.tone}>{badge.text}</span>
         {id && <OpenInPanel id={id} />}
       </header>
       <div className="ask__body">{children}</div>

@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import {
   stageAsks, type BosunDataSource, type StageLevel, type SubtaskIntegration, type SubtaskIntegrationDecision, type SubtaskIntegrationState,
   type SubtaskItem, type ThreadId,
@@ -42,7 +42,7 @@ function explain({ state, reason, review }: SubtaskIntegration): string | undefi
   switch (state) {
     case "working": return "子任务完成后，提交会合并进会话的分支。";
     case "uncommitted": return "子任务有改动还没提交，提交后才能合并。已告诉会话的智能体。";
-    case "conflict": return "和会话的分支有冲突，什么都没有合并。已告诉会话的智能体。有冲突的文件：";
+    case "conflict": return "和会话的分支有冲突，什么都没有合并。已告诉会话的智能体。";
     case "reviewing": return "检查通过后才能合并。";
     case "changes": return review?.verdict ? "检查要求修改，改好并重新检查后才能合并。" : "检查结束了，但没有给出结论，需要重新检查。";
     case "stale": return "检查之后又有了新的提交，需要重新检查。";
@@ -59,12 +59,12 @@ const Counts = ({ added, removed }: { added: number; removed: number }) => (
 );
 
 /** One changed file. It opens to the lines that would be merged, which the worktree of the subtask has. */
-function ChangedFile({ source, child, base, head, path, added, removed }: {
-  source: BosunDataSource; child: ThreadId | undefined; base: string | undefined; head: string | undefined; path: string; added: number; removed: number;
+function ChangedFile({ source, child, base, head, path, added, removed, conflicts }: {
+  source: BosunDataSource; child: ThreadId | undefined; base: string | undefined; head: string | undefined; path: string; added: number; removed: number; conflicts: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const file = useMemo(() => ({ path, kind: "update" as const }), [path]);
-  const counts = <Counts added={added} removed={removed} />;
+  const counts = <>{conflicts && <span className="stage__conflict">有冲突</span>}<Counts added={added} removed={removed} /></>;
   if (!child || !base || !source.workspaceDiff) {
     return <li><span className="stage__file"><span className="stage__path truncate" title={path}><bdi>{path}</bdi></span>{counts}</span></li>;
   }
@@ -82,7 +82,7 @@ function ChangedFile({ source, child, base, head, path, added, removed }: {
 
 function Files({ task, integration, source }: { task: SubtaskItem; integration: SubtaskIntegration; source: BosunDataSource }) {
   const [all, setAll] = useState(false);
-  const { files = [], added = 0, removed = 0, base, head } = integration;
+  const { files = [], added = 0, removed = 0, base, head, conflicts = [] } = integration;
   const count = integration.fileCount ?? files.length;
   if (count === 0) return null;
   const shown = all ? files : files.slice(0, FILES);
@@ -93,7 +93,7 @@ function Files({ task, integration, source }: { task: SubtaskItem; integration: 
         <Counts added={added} removed={removed} />
       </div>
       <ul>
-        {shown.map(file => <ChangedFile key={file.path} source={source} child={task.childThreadId} base={base} head={head} {...file} />)}
+        {shown.map(file => <ChangedFile key={file.path} source={source} child={task.childThreadId} base={base} head={head} conflicts={conflicts.includes(file.path)} {...file} />)}
       </ul>
       {files.length > FILES && <button type="button" className="ask__plain" aria-expanded={all} onClick={() => setAll(on => !on)}>{all ? "收起" : `显示全部 ${files.length} 个`}</button>}
       {(all || files.length <= FILES) && count > files.length && <small>另外 {count - files.length} 个文件没有列出。</small>}
@@ -117,13 +117,15 @@ function Review({ task, integration: { review }, title }: { task: SubtaskItem; i
 }
 
 /** How the commits of a subtask get into the branch of its thread, and what the person decides about that. */
-export function SubtaskStage({ task, siblings, source, inPanel = false }: {
+export function SubtaskStage({ task, siblings, source, inPanel = false, actions }: {
   task: SubtaskItem;
   /** Every subtask of the thread. */
   siblings: readonly SubtaskItem[];
   source: BosunDataSource;
   /** It stands under a heading that already says its state. */
   inPanel?: boolean;
+  /** More buttons for the row of the decision. */
+  actions?: ReactNode;
 }) {
   const { id, integration } = task;
   const wait = stageAsks(task);
@@ -156,6 +158,8 @@ export function SubtaskStage({ task, siblings, source, inPanel = false }: {
 
   const look = stageLook(task);
   const said = wait === "start" ? "前面的阶段已经就绪。你开始后，它才会运行。" : integration && explain(integration);
+  // The list of files marks the others.
+  const unlisted = integration?.conflicts?.filter(path => !integration.files?.slice(0, FILES).some(file => file.path === path)) ?? [];
   const target = integration?.target && branchOf(integration.target);
   return (
     <section className="stage" data-testid={`stage:${id}`} data-state={wait === "start" ? "held" : integration?.state} aria-label={`合并：${look?.label ?? "完成后合并"}`}>
@@ -169,8 +173,8 @@ export function SubtaskStage({ task, siblings, source, inPanel = false }: {
         </div>
       )}
       {said && <p>{said}</p>}
-      {integration?.conflicts && integration.conflicts.length > 0 && (
-        <ul className="stage__conflicts" aria-label="有冲突的文件">{integration.conflicts.map(path => <li key={path}>{path}</li>)}</ul>
+      {unlisted.length > 0 && (
+        <ul className="stage__conflicts" aria-label="有冲突的文件">{unlisted.map(path => <li key={path}>{path}</li>)}</ul>
       )}
       {integration && <Review task={task} integration={integration} title={siblings.find(other => other.id === integration.review?.task)?.title} />}
       {integration && <Files source={source} task={task} integration={integration} />}
@@ -187,10 +191,11 @@ export function SubtaskStage({ task, siblings, source, inPanel = false }: {
         <div className="ask__row">
           <Button testId={`stage-merge:${id}`} label="合并" busyLabel="正在合并…" variant="primary" busy={sending === "merge"} disabled={locked} onClick={() => decide({ action: "merge" })} />
           <Button testId={`stage-return:${id}`} label="退回" variant="secondary" disabled={locked} onClick={() => setReturning(true)} />
+          {actions}
         </div>
       ))}
       {wait === "start" && decides && (
-        <div className="ask__row"><Button testId={`stage-start:${id}`} label="开始" busyLabel="正在开始…" variant="primary" busy={sending === "start"} disabled={locked} onClick={() => decide({ action: "start" })} /></div>
+        <div className="ask__row"><Button testId={`stage-start:${id}`} label="开始" busyLabel="正在开始…" variant="primary" busy={sending === "start"} disabled={locked} onClick={() => decide({ action: "start" })} />{actions}</div>
       )}
       {error && <CardError testId={`stage-error:${id}`}>{error}</CardError>}
     </section>
@@ -198,9 +203,9 @@ export function SubtaskStage({ task, siblings, source, inPanel = false }: {
 }
 
 const LEVELS: readonly { id: StageLevel; label: string; note: string }[] = [
-  { id: "each", label: "每个阶段都确认", note: "每个阶段开始前和合并前都等你确认。" },
-  { id: "merge", label: "合并前确认", note: "阶段自动开始，每次合并前等你确认。" },
-  { id: "auto", label: "自动合并", note: "没有冲突、检查也通过的提交直接合并进会话的分支，不再问你。没有安排检查的阶段，完成后就合并。" },
+  { id: "each", label: "每个阶段都确认", note: "开始前和合并前都等你确认。" },
+  { id: "merge", label: "合并前确认", note: "自动开始，合并前等你确认。" },
+  { id: "auto", label: "自动合并", note: "没有冲突、检查通过就直接合并，不再问你。没有安排检查的，完成后就合并。" },
 ];
 
 /** When the machine asks about the stages of a thread. Draws nothing where its machine cannot merge them. */

@@ -105,6 +105,7 @@ struct Git {
 
 struct GitOutput {
     ok: bool,
+    code: Option<i32>,
     signal: Option<i32>,
     stdout: Vec<u8>,
     stderr: String,
@@ -274,6 +275,7 @@ fn run(mut cmd: Command, input: Option<Vec<u8>>, timeout: Duration) -> Result<Gi
         let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
         status.map(|status| GitOutput {
             ok: status.success(),
+            code: status.code(),
             signal: status.signal(),
             stdout,
             stderr,
@@ -894,6 +896,31 @@ fn write_bundle(
 // ---------------------------------------------------------------------------
 // Commits without working files, for the stages of a task
 // ---------------------------------------------------------------------------
+
+/// Merges two commits without touching a branch, an index or a file, and returns Git's exit code and output.
+///
+/// A merge driver is a command from the repository's configuration, which a subtask can write. Every driver fails here, so
+/// that the files it would merge count as conflicts.
+pub(crate) fn merge_tree(repository: &Path, tip: &str, head: &str, timeout: Duration) -> Result<(i32, Vec<u8>), Reason> {
+    let git = Git::new(repository);
+    let args = ["config", "--null", "--name-only", "--get-regexp", r"^merge\..*\.driver$"].map(OsStr::new);
+    let drivers = git.output(&args, None)?;
+    if !matches!(drivers.code, Some(0 | 1)) {
+        return Err("unavailable");
+    }
+    let mut cmd = git.command();
+    let mut count = 0;
+    // A name may have a `=`, which `-c` would take for the end of the name.
+    for key in split_nul(&drivers.stdout) {
+        cmd.env(format!("GIT_CONFIG_KEY_{count}"), OsStr::from_bytes(key)).env(format!("GIT_CONFIG_VALUE_{count}"), "false");
+        count += 1;
+    }
+    cmd.env("GIT_CONFIG_COUNT", count.to_string())
+        .args(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", tip, head])
+        .stdin(Stdio::null());
+    let out = run(cmd, None, timeout)?;
+    Ok((out.code.ok_or("unavailable")?, out.stdout))
+}
 
 /// Writes the history of `tip` into `bundle`, without what the `known` commits contain.
 pub(crate) fn pack_commits(repository: &Path, tip: &str, known: &[String], bundle: &Path) -> Result<(), Reason> {

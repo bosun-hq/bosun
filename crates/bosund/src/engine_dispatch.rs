@@ -1572,13 +1572,13 @@ async fn handle_interrupt(
 
 /// Emits an updated canonical `itm_thread` (`kind: "thread"`, `status: "completed"`) header
 /// record reflecting the current `ThreadRuntimeState` so connected clients immediately update
-/// `location.permissionMode`, `location.mode`, `location.model`, and `writerSettings`.
-pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) {
+/// `location.permissionMode`, `location.mode`, `location.model`, and `writerSettings`. Returns whether it is stored.
+pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) -> bool {
     let now = Utc::now().timestamp_millis();
     let header_opt = {
         let mut threads = shared.threads.lock().unwrap();
         let Some(st) = threads.get_mut(thread_id) else {
-            return;
+            return false;
         };
         let mut data = match st.last_header.as_ref().and_then(|h| h.data.as_object()) {
             Some(existing) => existing.clone(),
@@ -1655,9 +1655,7 @@ pub(crate) fn emit_thread_header_update(shared: &EngineShared, thread_id: &str) 
         Some(header)
     };
 
-    if let Some(header) = header_opt {
-        let _ = shared.emit_thread_record(thread_id, &header);
-    }
+    header_opt.is_some_and(|header| shared.emit_thread_record(thread_id, &header).is_ok())
 }
 
 async fn handle_thread_settings(
@@ -5315,14 +5313,19 @@ fn handle_task_stages_set(
     let (Some(level), Some(thread), true, true) = (level, body["thread"].as_str(), is_closed, body["origin"] == "user") else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    {
+    let put = |level: Value| {
         let mut threads = shared.threads.lock().unwrap();
-        let Some(header) = threads.get_mut(thread).and_then(|st| st.last_header.as_mut()) else {
-            return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
-        };
-        header.data["stages"] = json!(level.as_str());
+        let data = threads.get_mut(thread).and_then(|st| st.last_header.as_mut())?.data.as_object_mut()?;
+        Some(if level.is_null() { data.remove("stages") } else { data.insert("stages".into(), level) }.unwrap_or_default())
+    };
+    let Some(before) = put(json!(level.as_str())) else {
+        return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    };
+    if !emit_thread_header_update(shared, thread) {
+        // Another level would come back with the next start.
+        put(before);
+        return session.send_rejected(shared, sender, cmd_id, "unavailable");
     }
-    emit_thread_header_update(shared, thread);
     if let Some(orch) = shared.current_orchestrator() {
         // Held stages and finished work are judged again.
         orch.changed.notify_one();

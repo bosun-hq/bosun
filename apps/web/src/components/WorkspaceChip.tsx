@@ -26,7 +26,11 @@ type Workspace = ReturnType<typeof useWorkspace>;
 /** A folder can have dozens of threads. More of them would push the figures below out of sight. */
 const LISTED_SHARERS = 3;
 
-function WorkspaceDetails({ workspace, onOpenThread }: { workspace: Workspace; onOpenThread: ((id: ThreadId) => void) | undefined }) {
+function WorkspaceDetails({ workspace, onOpenThread, rows = false }: {
+  workspace: Workspace; onOpenThread: ((id: ThreadId) => void) | undefined;
+  /** The panel has a column for the labels. */
+  rows?: boolean;
+}) {
   const { chip, sharers, actions, threads } = workspace;
   const [all, setAll] = useState(false);
   const [now, setNow] = useState(Date.now);
@@ -36,17 +40,26 @@ function WorkspaceDetails({ workspace, onOpenThread }: { workspace: Workspace; o
   }, []);
   if (!chip) return null;
   const shared = sharersLine(chip.sharers);
+  const base = chip.baseCommit && `基于 ${chip.baseCommit}`;
+  const line = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" · ");
+  const rest = [cleanAtText(chip, now), chip.size && `占用 ${chip.size}`, chip.pinned && "已固定"];
+  const facts = line(chip.kindLabel, base, ...rest);
   const listed = all ? sharers : sharers.slice(0, LISTED_SHARERS);
   return (
     <div className="ws-details" data-testid="workspace-details">
-      <div className="ws-details__head">
+      {rows && <>
+        {chip.branch && <div className="bosun-details__fact"><span>分支</span><div><code className="truncate" title={chip.branch}>{chip.branch}</code></div></div>}
+        <div className="bosun-details__fact"><span>工作区</span><div>
+          <span className="truncate" title={facts} data-testid="workspace-facts">{line(chip.kindLabel, ...rest)}</span>
+          {chip.stateLabel && <span className="bosun-details__state" data-tone={chip.stateTone} data-testid="workspace-state">{chip.stateLabel}</span>}
+        </div></div>
+      </>}
+      {!rows && <><div className="ws-details__head">
         <Icon name="branch" size={14} color="var(--description)" />
         <strong className="truncate">{chip.branch || chip.kindLabel}</strong>
         {chip.stateLabel && <span className={`badge badge--${chip.stateTone ?? "neutral"}`} data-testid="workspace-state">{chip.stateLabel}</span>}
       </div>
-      <p data-testid="workspace-facts">
-        {[chip.kindLabel, chip.baseCommit && `基于 ${chip.baseCommit}`, cleanAtText(chip, now), chip.size && `占用 ${chip.size}`, chip.pinned && "已固定"].filter(Boolean).join(" · ")}
-      </p>
+      <p data-testid="workspace-facts">{facts}</p></>}
       {chip.ownerTitle && <p data-testid="workspace-owner">来自「{chip.ownerTitle}」</p>}
       {chip.note && <p className="ws-details__note" data-testid="workspace-note">{chip.note}</p>}
       {chip.attachedThreads && (
@@ -150,7 +163,7 @@ export function WorkspaceSection({ source, thread, onOpenThread }: { source: Bos
   if (!workspace.chip) return null;
   return (
     <div data-testid="details-workspace" className="ws-section">
-      <WorkspaceDetails workspace={workspace} onOpenThread={onOpenThread} />
+      <WorkspaceDetails rows workspace={workspace} onOpenThread={onOpenThread} />
       <WorkspaceConfirm actions={workspace.actions} />
     </div>
   );

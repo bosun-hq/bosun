@@ -3,6 +3,7 @@ import type { PendingAttachment, ThreadId, ThreadSnapshot } from "@bosun/client-
 import { keepSentPictures } from "../state/pictures.ts";
 import { FileCard } from "./FileCard.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
+import { SendingPicture, SEVERAL, SEVERAL_ON_PHONE } from "./Pictures.tsx";
 
 /** How long a delivered message may take to come back from its machine before it is no longer shown as sending. */
 const ECHO_MS = 10_000;
@@ -114,21 +115,16 @@ export function usePreparing(snapshot: ThreadSnapshot | undefined): boolean {
   return waits;
 }
 
-export function SendingBubble({ text, files, state = "正在发送…" }: { text: string; files: readonly PendingAttachment[]; state?: string }) {
+export function SendingBubble({ text, files, phone = false, delivered = false }: { text: string; files: readonly PendingAttachment[]; phone?: boolean; delivered?: boolean }) {
   const pictures = files.filter(file => file.kind === "image" && file.previewUrl);
   const others = files.filter(file => !pictures.includes(file));
+  const frame = pictures.length > 1 ? (phone ? SEVERAL_ON_PHONE : SEVERAL) : undefined;
   return (
-    <div className="msg--user" data-testid="sending-message" style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-      {text && (
-        <div className="user-bubble" style={{ fontSize: 14 }}>
-          <MarkdownBody markdown={text} typed />
-        </div>
-      )}
-      {pictures.length > 0 && (
-        <div className="pics" data-several={pictures.length > 1 || undefined}>{pictures.map(file => <span key={file.id} className="pic pic--sending"><img src={file.previewUrl} alt={file.name} /></span>)}</div>
-      )}
+    <div className="msg msg--user" data-testid="sending-message">
+      {pictures.length > 0 && <div className="pics">{pictures.map(file => <SendingPicture key={file.id} file={file} frame={frame} sending={!delivered} />)}</div>}
       {others.length > 0 && <div className="msg-chips">{others.map(file => <FileCard key={file.id} name={file.name} bytes={file.bytes} />)}</div>}
-      <span role="status" style={{ fontSize: 11, color: "var(--helper)" }}>{state}</span>
+      {text && <div className="user-bubble"><MarkdownBody markdown={text} typed /></div>}
+      <div className="msg-footer"><span role="status" className="msg-time">{delivered ? "已送达" : "正在发送…"}</span></div>
     </div>
   );
 }

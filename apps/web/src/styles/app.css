@@ -77,7 +77,7 @@ a[href] {
   }
 
   /* WebKit before 18.2 does not know scrollbar-width, which hides the bar of these elsewhere. */
-  :is(.ask-tabs, .panel-tabs, .usage-heat__weeks, .usage-phone__filters, .bosun-thread-links ul, .bosun-attachments__list)::-webkit-scrollbar {
+  :is(.ask-tabs, .panel-tabs, .usage-heat__weeks, .usage-phone__filters, .bosun-attachments__list)::-webkit-scrollbar {
     display: none;
   }
 
@@ -2182,24 +2182,29 @@ a:focus-visible,
   gap: 12px;
 }
 
-/* What a thread runs on, in a card at the top right of the thread */
+/* What a thread runs on: a column of the thread's own card, or a card over the thread where there is no room */
 .bosun-details {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: 0;
+  right: 0;
+  bottom: 0;
   width: 340px;
-  max-width: calc(100% - 24px);
-  max-height: calc(100% - 24px);
+  padding: 4px 0 12px;
   overflow-y: auto;
   z-index: 35;
-  border-radius: 16px;
-  border: 1px solid var(--hairline);
+  border-left: 1px solid var(--hairline);
   background: var(--surface);
-  box-shadow: var(--shadow-md);
 }
 
 .bosun-details--overlay {
+  top: 12px;
+  right: 12px;
+  bottom: auto;
+  max-width: calc(100% - 24px);
   max-height: calc(100% - 180px);
+  border: 1px solid var(--hairline);
+  border-radius: 16px;
+  box-shadow: var(--shadow-popover);
 }
 
 .bosun-details-scrim {
@@ -2209,54 +2214,100 @@ a:focus-visible,
   background: var(--overlay);
 }
 
-/* The thread is centred in the room that the card leaves. */
+/* The thread is centred in the room that the column leaves. */
 .bosun-workspace-card--details .bosun-thread {
-  padding-right: 364px;
+  padding-right: 340px;
 }
 
-.bosun-details__head {
+.bosun-details__facts {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.bosun-details__fact {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 24px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.bosun-details__fact > span {
+  color: var(--description);
+}
+
+.bosun-details__fact > div {
+  min-width: 0;
   display: flex;
   align-items: center;
+  gap: 8px;
+  color: var(--title);
 }
 
-.bosun-details__head > .bosun-chrome-icon-btn {
-  margin-right: 12px;
+.bosun-details__fact > div > svg {
+  flex-shrink: 0;
+}
+
+.bosun-details__fact > div > .truncate:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.bosun-details__fact code {
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
 .bosun-details__machine {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 12px;
-  width: 100%;
-  padding: 14px 14px 10px;
+  gap: 8px;
   text-align: left;
 }
 
-.bosun-details__machine > span:first-child {
-  position: relative;
-  flex: 0 0 36px;
-  height: 36px;
-  border: 1px solid var(--hairline);
-  border-radius: 12px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.bosun-details__machine:hover > span {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
-.bosun-details__machine i {
-  position: absolute;
-  right: -4px;
-  bottom: -4px;
-  width: 11px;
-  height: 11px;
-  border: 2px solid var(--surface);
-  border-radius: 999px;
+.bosun-details__machine > small {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-details__machine > i {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  margin: 0 4px;
+  border-radius: 50%;
   background: var(--fill-strong);
 }
 
-.bosun-details__machine i[data-online] {
+.bosun-details__machine > i[data-online] {
   background: var(--success);
 }
+
+/* Words are enough here: only what waits or went wrong has a color. */
+.bosun-details__state {
+  flex-shrink: 0;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-details__state[data-tone="warning"] { color: var(--warning-fg); }
+.bosun-details__state[data-tone="danger"] { color: var(--danger); }
+.bosun-details__state[data-tone="info"] { color: var(--info-fg); }
 
 .bosun-details__text {
   flex: 1 1 auto;
@@ -2283,32 +2334,8 @@ a:focus-visible,
   color: var(--description);
 }
 
-.bosun-details__facts {
-  padding: 0 14px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.bosun-details__facts > div {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--description);
-}
-
-.bosun-details__facts span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .bosun-details__editor {
-  padding: 0 14px 8px;
+  padding: 0 16px 8px;
 }
 
 .bosun-details__editor > div {
@@ -2325,8 +2352,8 @@ a:focus-visible,
 }
 
 .bosun-details__section {
-  margin: 0 14px;
-  padding: 12px 0;
+  margin: 0 16px;
+  padding: 16px 0;
   border-top: 1px solid var(--hairline);
   display: flex;
   flex-direction: column;
@@ -2336,10 +2363,10 @@ a:focus-visible,
 .bosun-details__section > h3 {
   margin: 0;
   padding-bottom: 4px;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 400;
-  color: var(--description);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
 }
 
 .bosun-details__section > h3:has(> button) {
@@ -2349,46 +2376,16 @@ a:focus-visible,
 }
 
 .bosun-details__section > h3 > button {
-  padding: 2px 6px;
+  margin-right: -8px;
+  padding: 0 8px;
   border-radius: 6px;
-  color: var(--subtitle);
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--description);
 }
 
 .bosun-details__section > h3 > button:hover {
   background: var(--fill-weak);
-}
-
-.bosun-details__dependency {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 4px;
-  padding: 8px;
-  border-radius: 6px;
-  background: var(--fill-weak);
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--description);
-}
-
-.bosun-details__dependency > div {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bosun-details__dependency > div + div {
-  padding-left: 8px;
-}
-
-.bosun-details__dependency > div > :first-child {
-  flex: 1;
-  min-width: 0;
-}
-
-.bosun-details__dependency b {
-  font-weight: 500;
-  color: var(--title);
 }
 
 .bosun-details__servers {
@@ -2409,6 +2406,13 @@ a:focus-visible,
 .bosun-details__pr { display: flex; align-items: center; gap: 8px; }
 .bosun-details__pr > .bosun-details__row { flex: 1 1 auto; min-width: 0; text-decoration: none; }
 .bosun-details__pr > .kit-btn { flex: none; }
+
+/* Its words line up with the heading, and the hover fill reaches past them. */
+.bosun-details__section > button.bosun-details__row {
+  width: calc(100% + 16px);
+  margin: 0 -8px;
+  padding: 6px 8px;
+}
 
 button.bosun-details__row:hover {
   background: var(--fill-weak);
@@ -4744,9 +4748,8 @@ button.status-list__line:hover,
 
 .bosun-wake-strip {
   border-radius: 12px;
-  border: 1px solid var(--hairline);
   background: var(--fill-weak);
-  padding: 6px 8px 6px 10px;
+  padding: 8px 8px 8px 16px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -4997,10 +5000,9 @@ button.status-list__line:hover,
 
 .bosun-review-bar {
   min-height: 34px;
-  padding: 4px 8px 4px 12px;
+  padding: 8px 8px 8px 16px;
   border-radius: 12px;
-  border: 1px solid var(--warning-border);
-  background: color-mix(in srgb, var(--warning-bg) 55%, var(--surface));
+  background: var(--fill-weak);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -6467,19 +6469,16 @@ button.status-list__line:hover,
 .bosun-attachments__list {
   flex: 0 0 100%;
   min-width: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
   gap: 8px;
-}
-
-.bosun-attachments__list > .bosun-attachment {
-  width: auto;
 }
 
 /* On a phone the files stay in one row, so the message box keeps its place. */
 @media (max-width: 767px) {
   .bosun-attachments__list {
-    display: flex;
+    flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -6664,6 +6663,64 @@ button.file-card:hover:not(:disabled) {
 
 .bosun-attachment__remove:hover:not(:disabled) {
   background: var(--fill-medium);
+}
+
+/* A picture is its own label. */
+.bosun-attachments__list > .bosun-attachment--picture {
+  flex: 0 0 72px;
+  width: 72px;
+  height: 72px;
+  padding: 0;
+}
+
+.bosun-attachment--picture > .bosun-attachment__open {
+  flex: 1;
+  height: 100%;
+  border-radius: 11px;
+}
+
+.bosun-attachment--picture .bosun-attachment__thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 11px;
+}
+
+.bosun-attachment--picture > .bosun-attachment__text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.bosun-attachment--picture > .bosun-attachment__remove,
+.bosun-attachment--picture > .bosun-attachment__retry {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: var(--surface);
+}
+
+.bosun-attachment--picture > .bosun-attachment__retry {
+  inset: 22px;
+  margin: 0;
+}
+
+.bosun-attachment[data-busy] > :is(.bosun-attachment__open, .bosun-attachment__tile) {
+  animation: bosun-soft-wait 1.8s ease-in-out infinite;
+}
+
+@keyframes bosun-soft-wait {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bosun-attachment[data-busy] > * {
+    animation: none !important;
+  }
 }
 
 .bosun-composer-note {
@@ -8709,11 +8766,6 @@ button.file-card:hover:not(:disabled) {
   stroke: currentColor;
 }
 
-.bosun-task-icon--running,
-.bosun-task-icon--done {
-  color: var(--success);
-}
-
 .bosun-task-icon--needs_you {
   color: var(--warning);
 }
@@ -8723,15 +8775,28 @@ button.file-card:hover:not(:disabled) {
 }
 
 .bosun-task-icon--todo .bosun-task-icon__ring {
-  stroke-dasharray: 8 6;
+  stroke-width: 2;
+  stroke-dasharray: 0 12.25;
+  stroke-linecap: round;
 }
 
-.bosun-task-icon__pie {
-  stroke-dasharray: 70 100;
+.bosun-task-icon--running .bosun-task-icon__ring {
+  stroke-dasharray: 66 32;
+  stroke-linecap: round;
+  transform-origin: center;
+  animation: bosun-task-turn 1.4s linear infinite;
 }
 
-.bosun-task-icon--running .bosun-task-icon__pie {
-  animation: bosun-task-pie 2.8s ease-in-out infinite alternate;
+.bosun-task-icon--done {
+  color: var(--helper);
+}
+
+.bosun-task-icon--done .bosun-task-icon__ring {
+  fill: currentColor;
+}
+
+.bosun-task-icon--done .bosun-task-icon__check {
+  stroke: var(--surface);
 }
 
 .bosun-task-icon__check {
@@ -8744,12 +8809,9 @@ button.file-card:hover:not(:disabled) {
   animation: bosun-task-settle 320ms var(--ease-out);
 }
 
-@keyframes bosun-task-pie {
-  from {
-    stroke-dasharray: 12 100;
-  }
+@keyframes bosun-task-turn {
   to {
-    stroke-dasharray: 88 100;
+    transform: rotate(360deg);
   }
 }
 
@@ -8833,12 +8895,13 @@ button.file-card:hover:not(:disabled) {
   flex-shrink: 0;
 }
 
+/* Under the line that it opens from */
 .bosun-thread-servers {
-  flex-shrink: 0;
+  flex: 0 0 100%;
+  order: 1;
   max-height: 168px;
   overflow-y: auto;
-  padding: 4px 16px;
-  border-bottom: 1px solid var(--hairline);
+  padding: 4px 8px;
   font-size: 13px;
   color: var(--description);
 }
@@ -8891,94 +8954,6 @@ button.file-card:hover:not(:disabled) {
 
 pre.bosun-server-preview__frame {
   padding: 12px;
-}
-
-/* The line that opens a Thread's brief, in the same place and form */
-.bosun-brief-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  min-width: 0;
-  min-height: 32px;
-  text-align: left;
-}
-
-.bosun-brief-bar:hover {
-  background: var(--fill-weak);
-}
-
-.bosun-brief-bar svg,
-.bosun-brief-bar__label {
-  flex-shrink: 0;
-}
-
-.bosun-brief-bar__label {
-  color: var(--title);
-}
-
-.bosun-brief-bar__when {
-  flex-shrink: 0;
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-/* The threads linked to this one, under the thread's header */
-.bosun-thread-links {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--hairline);
-  font-size: 13px;
-  color: var(--description);
-}
-
-.bosun-thread-links > span {
-  flex-shrink: 0;
-}
-
-.bosun-thread-links ul {
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.bosun-thread-links li {
-  flex-shrink: 0;
-  max-width: min(280px, 100%);
-}
-
-.bosun-thread-links button {
-  max-width: 100%;
-  min-height: 32px;
-  padding: 0 8px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--title);
-}
-
-.bosun-thread-links button:hover .truncate {
-  text-decoration: underline;
-}
-
-.bosun-thread-links svg,
-.bosun-thread-links small {
-  flex-shrink: 0;
-}
-
-.bosun-thread-links small {
-  font-size: 12px;
-  color: var(--description);
 }
 
 .bosun-link-threads__search {
@@ -10254,14 +10229,46 @@ pre.bosun-server-preview__frame {
 }
 
 .bosun-share-banner {
+  flex-shrink: 0;
+  min-height: 40px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 14px;
-  border-bottom: 1px solid var(--warning-border);
+  gap: 8px;
+  padding: 4px 8px 4px 16px;
   background: var(--warning-bg);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--subtitle);
+}
+
+.bosun-share-banner > svg {
   flex-shrink: 0;
+  color: var(--warning-fg);
+}
+
+.bosun-share-banner > .truncate {
+  flex: 1;
+  min-width: 0;
+}
+
+.bosun-share-banner b {
+  margin-right: 4px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-share-banner__stop {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--danger);
+}
+
+.bosun-share-banner__stop:hover:not(:disabled) {
+  background: var(--danger-bg);
 }
 
 .sr-only {
@@ -13585,11 +13592,14 @@ pre.bosun-server-preview__frame {
 }
 
 /* The last row stays clear of the part that fades out. */
-.bosun-float-top > :is(.bosun-thread-pr, .bosun-thread-links, .bosun-thread-servers):last-child {
+.bosun-float-top > :is(.thread-strip, .bosun-thread-pr, .bosun-thread-servers):last-child {
   margin-bottom: 20px;
   border-bottom: 0;
 }
 
+.bosun-float-top .thread-strip { background: transparent; }
+
+.bosun-float-top .thread-strip,
 .bosun-float-top .bosun-thread-pr,
 .bosun-float-top .bosun-find-bar,
 .bosun-float-top .bosun-mobile-parent-bar {

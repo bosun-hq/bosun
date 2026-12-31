@@ -52,7 +52,7 @@ interface Draft {
 // Kept while the app is open, so that looking something up in another Thread does not lose what was typed.
 const drafts = new Map<ThreadId, Draft>();
 
-/** One line under a Thread's header that opens its brief: what the Thread has to do and why. */
+/** Opens the brief of a Thread from the line under its header: what the Thread has to do and why. */
 export function ThreadBriefBar({ source, threadId }: { source: BosunDataSource; threadId: ThreadId }) {
   const [open, setOpen] = useState(false);
   const threads = source.threads();
@@ -69,19 +69,15 @@ export function ThreadBriefBar({ source, threadId }: { source: BosunDataSource; 
     if (brief) markSeen(thread.id, brief.rev);
     setOpen(false);
   };
+  const about = brief?.text
+    ? `需求文档：${briefHeadline(brief.text)}（${brief.by === "agent" ? "智能体 " : ""}${formatRelativeTime(brief.ts)}更新）`
+    : "还没有需求文档，点这里写";
   return (
     <>
-      <button type="button" className="bosun-thread-pr bosun-brief-bar" data-testid="thread-brief" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+      <button type="button" className="thread-strip__item" data-testid="thread-brief" aria-haspopup="dialog" title={about} aria-label={about} onClick={() => setOpen(true)}>
         <FileText size={14} strokeWidth={1.8} aria-hidden="true" />
-        <span className="bosun-brief-bar__label">需求文档</span>
-        <span className="truncate">{brief?.text ? briefHeadline(brief.text) : "还没有，点这里写"}</span>
-        {brief?.text && (
-          <span className="bosun-brief-bar__when tabular">
-            {unseen && <StatusDot tone="info" />}
-            {brief.by === "agent" ? "智能体 " : ""}
-            {formatRelativeTime(brief.ts)}更新
-          </span>
-        )}
+        <span className="thread-strip__label">{brief?.text ? "需求文档" : "写需求文档"}</span>
+        {unseen && <StatusDot tone="info" />}
       </button>
       {open && <ThreadBriefDialog source={source} thread={thread} editable={editable} onClose={close} />}
     </>

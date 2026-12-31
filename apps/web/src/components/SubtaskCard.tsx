@@ -125,6 +125,12 @@ const bodyOf = (task: SubtaskItem): string => {
   return task.currentAction ?? task.summary;
 };
 
+/** A badge is for what still holds the next one up. */
+function DependencyState({ task }: { task: SubtaskItem }) {
+  const { label, tone } = stageLook(task) ?? LOOK[task.state];
+  return tone === "success" ? <small>{label}</small> : <span className="ask__badge" data-tone={tone}>{label}</span>;
+}
+
 /** A subtask in the conversation, where the agent started it. Its state changes in place. */
 export function SubtaskCard({ work, task, siblings, source, shownBeside = false, onOpen, onOpenTarget, onOpenThread, onReply }: {
   work: WorkTask;
@@ -154,16 +160,24 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
   const asks = connected ? (child?.items ?? []).filter(waits) : [];
   // Its session can ask before the parent's record says so.
   const asked = LOOK[asks.length === 0 ? state : asks.some(item => item.kind !== "question") ? "waiting_approval" : "waiting_input"];
-  const look = stageAsks(task) ? { ...stageLook(task)!, ring: "warning" as const } : asked;
+  const ask = stageAsks(task);
+  // Once it is done, what matters is where its commits are.
+  const stage = ask || (state === "done" && asks.length === 0) ? stageLook(task) : undefined;
+  const look = stage ? { ...stage, ring: ask ? "warning" as const : asked.ring } : asked;
   const shownHere = new Set(asks.map(item => item.id));
   // Whatever is not answered in the card keeps its way there.
   const requests = work.requests.filter(({ target }) => !(target.type === "thread" && target.itemId && shownHere.has(target.itemId)));
   const over = state === "done" || state === "failed" || state === "declined" || state === "cancelled" || state === "not_started";
   const unreachable = task.machineOnline === false && machine?.presenceUnknown !== true;
   const offline = !over && unreachable;
-  const text = state === "waiting_input" ? (asks.length > 0 ? "" : task.pendingPrompt ?? bodyOf(task))
+  const text = ask === "start" ? "" : state === "waiting_input" ? (asks.length > 0 ? "" : task.pendingPrompt ?? bodyOf(task))
     : state === "waiting_approval" && asks.length > 0 ? "" : bodyOf(task);
   const place = child?.summary.location.project;
+
+  // One line says enough about work that goes on or is over. What needs the person is open from the start.
+  const [folded, setFolded] = useState<boolean>();
+  const calls = ask !== undefined || asks.length > 0 || requests.length > 0 || work.status === "needs_you" || state === "waiting_input" || state === "waiting_approval" || state === "failed" || state === "not_started" || look.tone === "danger" || offline;
+  const unfolded = !(folded ?? !calls);
 
   const run = async (name: string, action: () => Promise<void>) => {
     if (doing) return;
@@ -202,24 +216,29 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
       </React.Fragment>
     ),
     connected && canReopenSubtask(source, task) && <React.Fragment key="reopen">{action("reopen", "重新打开", "正在重新打开…", "primary", () => reopenSubtask(source, task))}</React.Fragment>,
-    canReply && <Button key="reply" testId={`task-reply:${id}`} label="回复这个子任务" variant="tertiary" compact={state === "done"} onClick={() => onReply!(task)} />,
-    canSeeContext && <Button key="context" testId={`task-context:${id}`} label={context ? "收起带去的上下文" : "带去的上下文"} variant="tertiary" compact onClick={() => setContext(on => !on)} />,
+    canReply && <Button key="reply" testId={`task-reply:${id}`} label="回复这个子任务" variant="tertiary" compact={state === "done" && !ask} onClick={() => onReply!(task)} />,
+    canSeeContext && <Button key="context" testId={`task-context:${id}`} label={context ? "收起带去的上下文" : "带去的上下文"} variant="tertiary" compact={!ask} onClick={() => setContext(on => !on)} />,
   ].filter(Boolean);
 
+  // The stage puts them beside its own buttons.
+  const decides = ask !== undefined && connected && source.integrateSubtask !== undefined;
+
   return (
-    <section {...itemPlace} className="ask subtask-card" data-testid={`subtask:${id}`} data-ring={look.ring} data-beside={shownBeside || undefined} aria-label={`子任务：${task.title} · ${look.label}${shownBeside ? "，右栏当前会话" : ""}`}>
-      <header className="ask__head">
+    <section {...itemPlace} className="ask subtask-card" data-testid={`subtask:${id}`} data-ring={look.ring} data-open={unfolded || undefined} data-beside={shownBeside || undefined} aria-label={`子任务：${task.title} · ${look.label}${shownBeside ? "，右栏当前会话" : ""}`}>
+      <header className="subtask-card__line">
         <TaskStatusIcon status={work.status} size={16} />
-        <span className="ask__origin">
-          <span className="truncate">子任务 · {task.machine} · {task.runtime}</span>
-          {place && <><span aria-hidden="true">·</span><span className="truncate subtask-card__place">{place}</span></>}
-        </span>
-        <span className="ask__badge" data-tone={look.tone} data-testid={`subtask-state:${id}`}>{look.label}</span>
-      </header>
-      <div className="ask__body">
         {childId
-          ? <button type="button" className="subtask-card__title" title={task.title} onClick={() => onOpen(task)}>{task.title}</button>
+          ? <button type="button" className="subtask-card__title" title={task.title} data-testid={`task-open:${id}`} onClick={() => onOpen(task)}>{task.title}</button>
           : <strong className="subtask-card__title" title={task.title}>{task.title}</strong>}
+        {!unfolded && work.pullRequests.map(pr => <PullRequestLink key={pr.url} pr={pr} threadId={childId} inThread={child?.summary.parentThreadId} />)}
+        {!unfolded && <small className="truncate subtask-card__where">{task.machine}</small>}
+        <span className="ask__state" data-tone={look.tone} data-testid={`subtask-state:${id}`}>{look.label}</span>
+        <button type="button" className="subtask-card__fold" aria-label={unfolded ? "收起子任务" : "展开子任务"} aria-expanded={unfolded} data-testid={`subtask-fold:${id}`} onClick={() => setFolded(unfolded)}>
+          <Icon name="chevron-right" size={14} />
+        </button>
+      </header>
+      {unfolded && <div className="ask__body">
+        <small className="truncate subtask-card__meta">{[task.machine, task.runtime, place, work.code, formatRelativeTime(task.updatedAt), shownBeside && "正在右侧显示"].filter(Boolean).join(" · ")}</small>
         {offline && <small data-testid={`subtask-target-offline:${id}`}>执行机离线{machine?.lastSeenAt ? ` · 最后在线 ${formatRelativeTime(machine.lastSeenAt)}` : ""}</small>}
         {text && (
           <div className="task-result__body" data-testid={`subtask-body:${id}`} data-folded={(folds(text) && !open) || undefined}>
@@ -241,7 +260,6 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
         {requests.map(request => <TaskRequestRow key={request.id} request={request} source={source} onOpenTarget={onOpenTarget} />)}
         {state === "waiting_input" && connected && asks.length === 0 && requests.length === 0 && <ReplyField task={task} source={source} />}
 
-        <SubtaskStage task={task} siblings={siblings} source={source} />
         {task.dependsOn && task.dependsOn.length > 0 && !over && (
           <div className="subtask-card__deps" data-testid={`task-dependencies:${id}`}>
             <small>前置任务</small>
@@ -250,12 +268,13 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
               return (
                 <div key={name}>
                   <span className="truncate">{before?.title ?? name}</span>
-                  {before && <span className="ask__badge" data-tone={(stageLook(before) ?? LOOK[before.state]).tone}>{(stageLook(before) ?? LOOK[before.state]).label}</span>}
+                  {before && <DependencyState task={before} />}
                 </div>
               );
             })}
           </div>
         )}
+        <SubtaskStage task={task} siblings={siblings} source={source} inPanel actions={decides && buttons} />
         {work.pullRequests.length > 0 && (
           <div className="subtask-card__prs">
             {work.pullRequests.map((pr, index) => (
@@ -269,20 +288,12 @@ export function SubtaskCard({ work, task, siblings, source, shownBeside = false,
             ))}
           </div>
         )}
-        {buttons.length > 0 && <div className="ask__row" data-testid={`subtask-actions:${id}`}>{buttons}</div>}
+        {buttons.length > 0 && !decides && <div className="ask__row" data-testid={`subtask-actions:${id}`}>{buttons}</div>}
         {context && canSeeContext && <SentContext childId={childId!} source={source} />}
         {error && <p className="ask__error" role="alert" data-testid={`task-action-error:${id}`}>{error}</p>}
         <SubtaskMoveNotes task={task} source={source} withReassign />
         <EarlierAttempts task={work} onOpenThread={onOpenThread} />
-      </div>
-      {childId && (
-        <button type="button" className="subtask-card__foot" data-testid={`task-open:${id}`} onClick={() => onOpen(task)}>
-          {shownBeside && <Icon name="panel-right" size={14} />}
-          <span>{shownBeside ? "正在右侧显示" : "打开子会话"}</span>
-          <small className="tabular">{work.code} · {formatRelativeTime(task.updatedAt)}</small>
-          <Icon name="chevron-right" size={14} />
-        </button>
-      )}
+      </div>}
       {confirming && (
         <SubtaskRetryDialog
           source={source} task={task} available={canRetry && !unreachable} onClose={() => setConfirming(false)}

@@ -167,7 +167,7 @@ describe("the tasks in the details", () => {
   it("shows what a task waits for", () => {
     const at = setup();
     openDetails(at, [...siblings, { ...waiting, id: "lost", dependsOn: ["没有这个任务"] }]);
-    const graph = screen.getByTestId("task-dependency-graph");
+    const graph = screen.getByTestId("thread-relationships");
     expect(within(graph).getByTestId(`task-edge:${waiting.id}:${waiting.dependsOn![0]}`)).not.toHaveTextContent("状态未知");
     expect(within(graph).getByTestId("task-edge:lost:没有这个任务")).toHaveTextContent("状态未知");
   });

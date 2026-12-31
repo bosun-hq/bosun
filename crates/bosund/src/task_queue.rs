@@ -307,26 +307,27 @@ pub(crate) fn advance(shared: &EngineShared, quiet: &HashSet<String>) -> HashMap
             d.entry.effective_mode = PermissionMode::strictest(d.entry.effective_mode, mode);
         }
         // The commit is only known now, and another machine may have to get it first.
+        let is_away = d.entry.has_stages() && !d.entry.is_local;
         let mut unready = None;
-        if d.entry.late_base {
+        let mut sends_base = is_away && task_integration::is_sending_base(shared, &d);
+        if d.entry.late_base && !sends_base {
             match task_integration::late_base(shared, &d) {
                 Ok(base) => d.entry.base = Some(base),
                 Err(refusal) => unready = Some(refusal),
             }
         }
-        if unready.is_none() && d.entry.has_stages() && !d.entry.is_local {
+        if is_away && unready.is_none() && !sends_base {
             let base = d.entry.base.clone().unwrap_or_default();
             match task_integration::base_is_there(shared, &d, &base) {
-                Ok(true) => {}
-                Ok(false) => {
-                    let waiting = Waiting { sends_base: true, ..Default::default() };
-                    if let Some(rec) = orch.set_waiting(&task, TaskState::Blocked, waiting) {
-                        emit_task_card_if_tracked(shared, &orch, &rec);
-                    }
-                    continue;
-                }
+                Ok(is_there) => sends_base = !is_there,
                 Err(refusal) => unready = Some(refusal),
             }
+        }
+        if sends_base {
+            if let Some(rec) = orch.set_waiting(&task, TaskState::Blocked, Waiting { sends_base, ..Default::default() }) {
+                emit_task_card_if_tracked(shared, &orch, &rec);
+            }
+            continue;
         }
         let mut text = if d.include_results && !deps.is_empty() {
             dependency_text(&d.entry.text, &deps)

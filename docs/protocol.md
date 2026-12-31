@@ -7062,10 +7062,10 @@ and every restart. The first match wins:
 | `merged` | The parent's branch contains its `head`. `reason: "no_changes"` when it made no commit of its own |
 | `returned` | The person sent back exactly this `head` |
 | `conflict` | A trial merge conflicts; `conflicts` names the files |
-| `reviewing` | A review has not ended |
+| `reviewing` | A review has not ended, or the machine cannot read it |
 | `stale` | A review ended on another commit than `head` |
 | `changes` | A review asks for changes, or ended without a verdict |
-| `queued` | The person confirmed this `head` into this branch, or the level is `auto`. It merges when its turn comes |
+| `queued` | The person confirmed this `head` into this branch, or the level is `auto` and the parent thread is not `read_only`. It merges when its turn comes |
 | `confirm` | It waits for the person |
 
 With several reviews the worst one decides, in the order `changes`, `stale`,
@@ -7079,11 +7079,17 @@ a fast-forward when the branch has not moved. `head` itself is never rewritten.
 Then `git merge --ff-only` moves the branch in the parent's worktree. While the
 parent thread runs or has a pending request the row stays `queued` with
 `reason: "parent_busy"`; while its worktree has changed tracked files, or an
-untracked file is in the way, with `target_dirty`. No turn starts in the parent
-thread during the merge. A branch that moved since the trial is judged again,
+untracked or ignored file is in the way, with `target_dirty`; `conflicts` then
+names the files in the way, and none is overwritten. A submodule is never
+updated and does not count as changed. No turn starts in the parent thread, or
+in another thread in the same worktree, during the merge. A branch that moved since the trial is judged again,
 and a confirmed `head` that still merges cleanly does not ask again. A `head`
 that the branch already contains counts as merged, so a crash at any point
-repeats nothing. The merge is integration evidence for the cleanup of the
+repeats nothing. Right before the branch moves, the level, the mode, the reviews
+and the confirmation are checked once more. A confirmation ends with its merge,
+and does not count once its device is no longer an active client. No configured
+hook or merge driver runs: files that a merge driver would merge count as
+conflicts. The merge is integration evidence for the cleanup of the
 subtask's worktree (§5.11).
 
 The parent agent gets a queued message `[integration of <task>] …` with
@@ -7096,11 +7102,14 @@ asked:
 - `each`: before every task that has dependencies starts, and before a merge.
   Such a task stays `blocked` with `held: true`.
 - `merge` (default): before a merge.
-- `auto`: never. Reviews and conflicts still hold a merge back.
+- `auto`: never. Reviews and conflicts still hold a merge back. While the parent
+  thread is `read_only`, nothing merges by itself: each merge waits for the
+  person, as with `merge`.
 
 `task_stages_set` is the closed command
 `{ op, thread, level, origin: "user" }` plus `ckpt`. A level never changes a
-permission mode, an approval or an accept policy. No agent tool can set it.
+permission mode, an approval or an accept policy. No agent tool can set it. A
+level that could not be stored is `unavailable` and changes nothing.
 
 **`task_integrate`.** Closed, plus `ckpt`:
 
@@ -7117,15 +7126,17 @@ exactly as on the card the person saw. `reason` has 1 to 16,384 bytes.
   nothing else, and answers before the merge runs.
 - `return` applies in `confirm`, `queued`, `changes`, `conflict` and `stale`.
   It withdraws a confirmation and sends `reason` to the same subtask as a
-  follow-up. The worktree stays.
+  follow-up. The worktree stays. A machine that is away gets the follow-up when
+  it is back, and the return stands meanwhile. If the follow-up is refused, the
+  command is rejected. The commits then wait for the person again, except where
+  they would merge by themselves: there they stay returned.
 - `start` lets an attempt start that the level `each` holds.
 
 The writer judges the row again before it applies `merge` or `return`. Another
 `head`, branch or state is `stale`, and the card is published again. Other
 rejections are `invalid`, `not_client`, `stale_attempt` (another attempt or
 thread, or no `integrate` task), `closed` (`start` for an attempt that no
-longer waits) and `unavailable`; `return` can also fail with the reasons of a
-follow-up. The same decision from a second device, or a repeat, is accepted and
+longer waits) and `unavailable`, also for a `return` whose follow-up was refused. The same decision from a second device, or a repeat, is accepted and
 changes nothing.
 
 **Card.** The parent writer adds to `task.data`:
@@ -7134,7 +7145,8 @@ changes nothing.
   `{ state, level, head?, target?, reason?, merged?, base?, files?, fileCount?, added?, removed?, conflicts?, review? }`.
   `files` holds up to 30 `{ path, added, removed }`, with `fileCount`, `added`
   and `removed` over all of them, compared from `base`. `merged` is the
-  parent's commit after the merge. `conflicts` holds up to 30 paths. `review`
+  parent's commit after the merge. `conflicts` holds up to 30 paths, also of the
+  files in the way with `target_dirty`. `review`
   is `{ task, verdict?, summary?, findings? }` of the review that decides.
 - `reviews`: the task that this one reviews.
 - `dependsOn`: the ids it depends on.
@@ -7155,7 +7167,10 @@ are listed as `known`.
 
 - **`task_commits { task, attempt, known }`**, from the parent's machine to the
   attempt's target, once the attempt is `done` and at most every 60 seconds
-  until it is merged. The answer is `accepted: applied` with
+  until it is merged. After each further refusal or unusable answer in a row the
+  parent waits twice as long, up to about two hours. A follow-up that the parent
+  agent sends makes the state `working` until the next answer, also after a
+  merge. The answer is `accepted: applied` with
   `worktree: { head, clean, busy }`, and `bundle` when the worktree is not busy
   and no `known` commit contains `head`. The parent machine keeps the commits
   under `refs/bosun/tasks/` until the merge. Rejections: `unknown_task`,

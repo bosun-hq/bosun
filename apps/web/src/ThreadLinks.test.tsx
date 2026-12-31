@@ -36,11 +36,13 @@ const linkedTo = (id: string) => linkedThreads(demo.threads(), id).map(t => t.id
 describe("links between threads", () => {
   it("shows a link on both sides and opens the other thread", () => {
     openThread(375, "thr_web_push");
-    const strip = screen.getByTestId("thread-links");
+    fireEvent.click(screen.getByTestId("thread-links"));
+    const strip = screen.getByTestId("thread-links-menu");
     expect(strip).toHaveTextContent("移动端安全区域与统一分段控件校准");
     expect(strip).toHaveTextContent("进行中");
     fireEvent.click(within(strip).getByTestId("thread-link:thr_mobile_tabs"));
     expect(current()).toBe("thr_mobile_tabs");
+    fireEvent.click(screen.getByTestId("thread-links"));
     expect(screen.getByTestId("thread-link:thr_web_push")).toBeInTheDocument();
   });
 
