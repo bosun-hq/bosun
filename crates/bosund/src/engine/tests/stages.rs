@@ -703,6 +703,7 @@ async fn a_merge_checks_the_level_and_the_confirmation_again() {
         list.append(&entry).unwrap();
     }
     git(&s.tree(), &["checkout", "-q", "file"]);
+    crate::task_integration::look_again(&s.daemon.shared);
     s.reaches(task, Stage::Confirm).await;
     assert!(!s.tree().join("new").exists());
     s.daemon.shutdown().await;
@@ -718,7 +719,15 @@ async fn an_undone_merge_is_asked_about_again() {
     assert_eq!(s.command(agree).await["outcome"], "accepted");
     s.reaches(task, Stage::Merged).await;
     git(&s.tree(), &["reset", "-q", "--hard", &before]);
+    let seen = crate::task_integration::signature_of(&s.daemon.shared, task);
     s.send(task, "Is it done?").await;
+    let child = s.record(task).child_thread;
+    s.until("the answer", |s| {
+        let is_idle = s.daemon.shared.threads.lock().unwrap()[&child].active_run.is_none();
+        s.told(&child, &["Is it done?"]) && is_idle && s.daemon.shared.queue_store.depth(&child).unwrap() == 0
+    }).await;
+    // The turn shows even when nobody saw it run.
+    assert_ne!(crate::task_integration::signature_of(&s.daemon.shared, task), seen);
     s.reaches(task, Stage::Confirm).await;
     assert!(!s.tree().join("new").exists());
     s.daemon.shutdown().await;
@@ -784,6 +793,7 @@ async fn news_that_a_crash_cut_off_are_told_and_what_it_left_goes() {
     let mut row: Value = store.get(crate::task_store::INTEGRATION, task).unwrap().unwrap();
     (row["stage"], row["reason"], row["untold"]) = (json!("unavailable"), json!("no_commits"), json!(true));
     store.put(crate::task_store::INTEGRATION, task, &row).unwrap();
+    crate::task_integration::look_again(&s.daemon.shared);
     s.until("the parent hears of it", |s| s.told(&s.parent, &["cannot be merged: no_commits"])).await;
     s.reaches(task, Stage::Confirm).await;
 

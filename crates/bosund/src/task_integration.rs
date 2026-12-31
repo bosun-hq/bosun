@@ -226,6 +226,8 @@ pub(crate) struct Integrations {
     /// What each row was judged by last, and when.
     seen: Mutex<HashMap<String, (String, Instant)>>,
     asked: Mutex<HashMap<String, Asked>>,
+    /// How many turns ended in each thread. A short one is over before anybody sees that it runs.
+    turns: Mutex<HashMap<String, u64>>,
     /// Commits on their way to another machine, by attempt.
     bases: Mutex<HashMap<String, Base>>,
     wanted: Mutex<Vec<(String, String)>>,
@@ -234,6 +236,12 @@ pub(crate) struct Integrations {
 impl Integrations {
     pub(crate) fn poke(&self) {
         self.notify.notify_one();
+    }
+
+    /// A turn of the thread is over, and may have left new commits.
+    pub(crate) fn turn_ended(&self, thread: &str) {
+        *self.turns.lock().unwrap().entry(thread.to_owned()).or_default() += 1;
+        self.poke();
     }
 
     pub(crate) fn holds(&self, thread: &str) -> bool {
@@ -898,7 +906,8 @@ fn tell_parent(shared: &EngineShared, task: &SubtaskRecord, key: &str, text: &st
 /// Everything that can change the judgement and is known without Git.
 fn signature(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecord, row: &Row) -> String {
     let child = is_busy(shared, &task.child_thread);
-    let own = format!("{}|{:?}|{}|{child}|{:?}|{}", task.attempt_id, task.state, task.updated_at, row.remote, row.refused);
+    let turns = shared.integrations.turns.lock().unwrap().get(&task.child_thread).copied().unwrap_or_default();
+    let own = format!("{}|{:?}|{}|{child}|{turns}|{:?}|{}", task.attempt_id, task.state, task.updated_at, row.remote, row.refused);
     if row.stage == Stage::Merged {
         return own;
     }
@@ -948,6 +957,21 @@ fn round(shared: &EngineShared) {
         let _turn = shared.integrations.turn.lock().unwrap();
         settle(shared, &orch, &id);
     }
+}
+
+/// What decides whether a task is looked at again.
+#[cfg(test)]
+pub(crate) fn signature_of(shared: &EngineShared, task: &str) -> String {
+    let orch = shared.current_orchestrator().unwrap();
+    signature(shared, &orch, &orch.get_task(task).unwrap(), &row(shared, task).unwrap())
+}
+
+/// The regular look at everything that is not merged comes now.
+#[cfg(test)]
+pub(crate) fn look_again(shared: &EngineShared) {
+    let before = Instant::now().checked_sub(RECHECK).unwrap();
+    shared.integrations.seen.lock().unwrap().values_mut().for_each(|(_, at)| *at = before);
+    shared.integrations.poke();
 }
 
 /// Nothing is judged while a test holds this.

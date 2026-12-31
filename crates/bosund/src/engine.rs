@@ -4560,6 +4560,7 @@ impl Drop for ActiveRunGuard {
                 }
             }
         }
+        self.shared.integrations.turn_ended(&self.thread_id);
         crate::turn_attachments::release(&self.shared.steered_files, &self.run_id);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
