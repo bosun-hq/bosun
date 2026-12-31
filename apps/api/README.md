@@ -17,7 +17,8 @@ Provision PostgreSQL and the runtime secrets below before starting the service.
 > **Configuration compatibility:** `bosun-api` prefers `BOSUN_API_*` environment
 > variables and retains backwards compatibility with existing non-gateway
 > `BOSUN_ACCOUNT_*` variables (for example `BOSUN_ACCOUNT_ORIGIN`,
-> `BOSUN_ACCOUNT_DATABASE_URL_FILE`, `BOSUN_ACCOUNT_SQLITE_PATH`,
+> `BOSUN_ACCOUNT_DATABASE_URL_FILE`, `BOSUN_ACCOUNT_PG_LEASE_URL_FILE`,
+> `BOSUN_ACCOUNT_SQLITE_PATH`,
 > `BOSUN_ACCOUNT_REGISTRATION`, `BOSUN_ACCOUNT_EMAIL_FROM`,
 > `BOSUN_ACCOUNT_GITHUB_*`, `BOSUN_ACCOUNT_GOOGLE_*`,
 > `BOSUN_ACCOUNT_RELAY_TRANSPORT`, `BOSUN_ACCOUNT_SIGNING_*`,
@@ -40,9 +41,14 @@ advisory lock for its lifetime, and a second one waits until it ends.
 To run several replicas, set `BOSUN_API_REDIS_URL_FILE` to a mounted file with
 the URL of the Redis they share. They then hold the lock together and share
 socket routing, subscriptions, pairing and limits. Behind PgBouncer in
-transaction mode, set `BOSUN_API_PG_POOL_MODE=transaction`. Read
+transaction mode, set `BOSUN_API_PG_POOL_MODE=transaction` and mount
+`BOSUN_API_PG_LEASE_URL_FILE` pointing directly to the same PostgreSQL primary
+so the serving lease uses an idle direct session lock instead of a long-lived
+read-only transaction on the pooler (which would otherwise block PgBouncer
+`PAUSE` and maintenance pre-checks). Read
 [Running several replicas](../../docs/high-availability.md) for the settings,
-updates, failures and the first change from a single instance.
+verification checks, fallback limitations, updates, failures and the first
+change from a single instance.
 
 Production account sign-in also requires `BOSUN_API_ORIGIN` and
 `BETTER_AUTH_SECRET_FILE`. The sign-in and attachment options below list the

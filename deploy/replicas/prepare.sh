@@ -9,6 +9,7 @@ random() { openssl rand -hex 32; }
 . ./.env
 [ -f secrets/auth-secret ] || printf %s "$(random)" > secrets/auth-secret
 [ -f secrets/database-url ] || printf %s "postgres://bosun:$POSTGRES_PASSWORD@pgbouncer:5432/bosun" > secrets/database-url
+[ -f secrets/database-lease-url ] || printf %s "postgres://bosun:$POSTGRES_PASSWORD@postgres:5432/bosun" > secrets/database-lease-url
 [ -f secrets/redis-url ] || printf %s "redis://:$REDIS_PASSWORD@redis:6379/0" > secrets/redis-url
 if [ ! -f secrets/signing-key ]; then
   base64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }

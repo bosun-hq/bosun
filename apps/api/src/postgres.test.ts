@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,14 +12,83 @@ import {
   parsePostgresPoolMax,
   parsePostgresPoolMode,
   postgresClientConfig,
+  PostgresLeaseConfigError,
+  PostgresLeaseHeldError,
+  resolvePostgresLeaseMode,
   resolvePostgresPoolMax,
   TRANSACTION_POSTGRES_POOL_MAX,
 } from "./postgres.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
 import { exportPostgresDeletionJournal } from "./postgres-deletion-restore.ts";
+import { initializeRecoveryCheckpointLedger } from "./recovery-checkpoints.ts";
 import { testPostgresDatabase, testPostgresUrl } from "./test-postgres.ts";
 
 const testPostgresPoolerUrl = Bun.env.BOSUN_TEST_POSTGRES_POOLER_URL;
+const testPgBouncerAdminUrl = Bun.env.BOSUN_TEST_PGBOUNCER_ADMIN_URL;
+
+/** Sends one simple-protocol SQL command to PgBouncer's admin console (which rejects extended protocol). */
+async function runPgBouncerAdminCommand(adminUrl: string, query: string, timeoutMs = 5_000): Promise<void> {
+  const parsed = new URL(adminUrl);
+  const user = decodeURIComponent(parsed.username || "postgres");
+  const database = decodeURIComponent(parsed.pathname.replace(/^\//, "") || "pgbouncer");
+  const host = parsed.hostname || "127.0.0.1";
+  const port = Number(parsed.port || 5432);
+
+  await new Promise<void>((resolve, reject) => {
+    const socket = connect(port, host);
+    let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let sentQuery = false;
+    let settled = false;
+    const done = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => done(new Error(`PgBouncer admin command timed out after ${timeoutMs}ms: ${query}`)), timeoutMs);
+
+    const startupPayload = Buffer.from(`user\0${user}\0database\0${database}\0\0`, "utf8");
+    const startup = Buffer.alloc(8 + startupPayload.length);
+    startup.writeInt32BE(startup.length, 0);
+    startup.writeInt32BE(196608, 4); // protocol 3.0
+    startupPayload.copy(startup, 8);
+
+    socket.on("connect", () => socket.write(startup));
+    socket.on("error", err => done(err instanceof Error ? err : new Error(String(err))));
+    socket.on("close", () => done(new Error("PgBouncer admin connection closed unexpectedly")));
+    socket.on("data", chunk => {
+      buffer = Buffer.concat([buffer, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
+      while (buffer.length >= 5) {
+        const type = String.fromCharCode(buffer[0]!);
+        const len = buffer.readInt32BE(1);
+        if (buffer.length < 1 + len) break;
+        const body = buffer.subarray(5, 1 + len);
+        buffer = buffer.subarray(1 + len);
+        if (type === "E") {
+          done(new Error(`PgBouncer admin error: ${body.toString("utf8")}`));
+          return;
+        }
+        if (type === "Z") {
+          if (!sentQuery) {
+            sentQuery = true;
+            const q = Buffer.from(`${query}\0`, "utf8");
+            const msg = Buffer.alloc(5 + q.length);
+            msg[0] = "Q".charCodeAt(0);
+            msg.writeInt32BE(4 + q.length, 1);
+            q.copy(msg, 5);
+            socket.write(msg);
+          } else {
+            socket.write(Buffer.from(["X".charCodeAt(0), 0, 0, 0, 4]));
+            done();
+            return;
+          }
+        }
+      }
+    });
+  });
+}
 
 test("parsePostgresPoolMode defaults to direct and fails closed on unknown values", () => {
   expect(parsePostgresPoolMode(undefined)).toBe("direct");
@@ -83,10 +153,32 @@ test("postgresClientConfig preserves direct defaults and bounds transaction pool
   expect(() => postgresClientConfig(url, { poolMode: "session" as never })).toThrow("BOSUN_API_PG_POOL_MODE");
 });
 
-test("acquirePostgresRelayLease rejects invalid pool mode or heartbeat options before connecting", async () => {
+test("resolvePostgresLeaseMode selects direct when leaseUrl is provided and rejects empty leaseUrl", () => {
+  expect(resolvePostgresLeaseMode("direct")).toBe("direct");
+  expect(resolvePostgresLeaseMode("transaction")).toBe("transaction");
+  expect(resolvePostgresLeaseMode("transaction", "postgres://127.0.0.1:5432/bosun")).toBe("direct");
+  expect(resolvePostgresLeaseMode("direct", "postgres://127.0.0.1:5432/bosun")).toBe("direct");
+
+  for (const bad of ["", "   "]) {
+    let caught: unknown;
+    try {
+      resolvePostgresLeaseMode("transaction", bad);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PostgresLeaseConfigError);
+    expect((caught as PostgresLeaseConfigError).code).toBe("lease_url_invalid");
+  }
+});
+
+test("acquirePostgresRelayLease rejects invalid pool mode, empty leaseUrl, or heartbeat options before connecting", async () => {
   await expect(acquirePostgresRelayLease("postgres://127.0.0.1:1/unused", () => {}, undefined, {
     poolMode: "session" as never,
   })).rejects.toThrow("BOSUN_API_PG_POOL_MODE");
+  await expect(acquirePostgresRelayLease("postgres://127.0.0.1:1/unused", () => {}, undefined, {
+    poolMode: "transaction",
+    leaseUrl: "   ",
+  })).rejects.toBeInstanceOf(PostgresLeaseConfigError);
   await expect(acquirePostgresRelayLease("postgres://127.0.0.1:1/unused", () => {}, undefined, {
     poolMode: "transaction",
     heartbeatIntervalMs: 10,
@@ -97,11 +189,15 @@ test("acquirePostgresRelayLease rejects invalid pool mode or heartbeat options b
   })).rejects.toThrow("heartbeatTimeoutMs");
 });
 
-test("main.ts fails closed on invalid BOSUN_API_PG_POOL_MODE or BOSUN_API_PG_POOL_MAX", async () => {
+test("main.ts fails closed on invalid BOSUN_API_PG_POOL_MODE, BOSUN_API_PG_POOL_MAX, or BOSUN_API_PG_LEASE_URL_FILE", async () => {
   const dir = mkdtempSync(join(tmpdir(), "bosun-pg-mode-env-"));
   const tokenFile = join(dir, "dev-token");
+  const leaseFileA = join(dir, "lease-a");
+  const leaseFileB = join(dir, "lease-b");
   try {
     await Bun.write(tokenFile, "synthetic-token");
+    await Bun.write(leaseFileA, "postgres://127.0.0.1:5432/bosun");
+    await Bun.write(leaseFileB, "postgres://127.0.0.1:5432/other");
     const badMode = Bun.spawnSync([process.execPath, "src/main.ts"], {
       cwd: import.meta.dir + "/..",
       env: {
@@ -126,6 +222,31 @@ test("main.ts fails closed on invalid BOSUN_API_PG_POOL_MODE or BOSUN_API_PG_POO
     });
     expect(badMax.exitCode).not.toBe(0);
     expect(badMax.stderr.toString()).toContain("BOSUN_API_PG_POOL_MAX");
+
+    const leaseWithoutDb = Bun.spawnSync([process.execPath, "src/main.ts"], {
+      cwd: import.meta.dir + "/..",
+      env: {
+        BOSUN_SHARED_TOKEN_RELAY: "1",
+        BOSUN_API_DEV_TOKEN_FILE: tokenFile,
+        BOSUN_API_PG_LEASE_URL_FILE: leaseFileA,
+        PORT: "0",
+      },
+    });
+    expect(leaseWithoutDb.exitCode).not.toBe(0);
+    expect(leaseWithoutDb.stderr.toString()).toContain("BOSUN_API_PG_LEASE_URL_FILE");
+
+    const conflictingLease = Bun.spawnSync([process.execPath, "src/main.ts"], {
+      cwd: import.meta.dir + "/..",
+      env: {
+        BOSUN_SHARED_TOKEN_RELAY: "1",
+        BOSUN_API_DEV_TOKEN_FILE: tokenFile,
+        BOSUN_API_PG_LEASE_URL_FILE: leaseFileA,
+        BOSUN_ACCOUNT_PG_LEASE_URL_FILE: leaseFileB,
+        PORT: "0",
+      },
+    });
+    expect(conflictingLease.exitCode).not.toBe(0);
+    expect(conflictingLease.stderr.toString()).toContain("Conflicting settings for BOSUN_API_PG_LEASE_URL_FILE");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -490,5 +611,444 @@ test.skipIf(!testPostgresUrl || !testPostgresPoolerUrl)("transaction pool mode r
     await account?.stop();
     await admin.close();
     await database.close();
+  }
+});
+
+test.skipIf(!testPostgresUrl)("dedicated direct lease rejects a different database without leaking probe locks", async () => {
+  const dbA = await testPostgresDatabase(testPostgresUrl!);
+  const dbB = await testPostgresDatabase(testPostgresUrl!);
+  const adminA = createPostgres(dbA.url);
+  const adminB = createPostgres(dbB.url);
+  let unexpectedLoss = 0;
+  try {
+    let caught: unknown;
+    try {
+      await acquirePostgresRelayLease(dbA.url, () => { unexpectedLoss++; }, undefined, {
+        poolMode: "transaction",
+        leaseUrl: dbB.url,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PostgresLeaseConfigError);
+    expect((caught as PostgresLeaseConfigError).code).toBe("lease_database_mismatch");
+    expect(unexpectedLoss).toBe(0);
+
+    for (const admin of [adminA, adminB]) {
+      const leaked = await admin`
+        SELECT pid, classid, objid FROM pg_locks
+        WHERE locktype = 'advisory'
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      `;
+      expect(leaked).toEqual([]);
+    }
+  } finally {
+    await adminA.close();
+    await adminB.close();
+    await dbA.close();
+    await dbB.close();
+  }
+});
+
+test.skipIf(!testPostgresUrl)("dedicated direct lease preserves shared replicas, exclusivity, lock loss, rollback, and non-superuser compatibility", async () => {
+  const database = await testPostgresDatabase(testPostgresUrl!);
+  const admin = createPostgres(database.url);
+  const dbName = new URL(database.url).pathname.slice(1);
+  const roleName = `bosun_lease_role_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+  const rolePassword = crypto.randomUUID().replaceAll("-", "");
+  const leases = () => admin<{ pid: number; mode: string; virtualtransaction: string }[]>`
+    SELECT pid, mode, virtualtransaction FROM pg_locks
+    WHERE locktype = 'advisory' AND classid = 1819504042 AND objid = 2 AND objsubid = 2
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND granted
+  `;
+  const idleInTx = () => admin<{ pid: number; state: string }[]>`
+    SELECT pid, state FROM pg_stat_activity
+    WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'idle in transaction'
+  `;
+  let closeA: (() => Promise<void>) | undefined;
+  let closeB: (() => Promise<void>) | undefined;
+  let closeTxFallback: (() => Promise<void>) | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Verify with a least-privilege non-superuser role (matching production deployments).
+    await admin.unsafe(`CREATE ROLE "${roleName}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${rolePassword}'`);
+    await admin.unsafe(`ALTER DATABASE "${dbName}" OWNER TO "${roleName}"`);
+    await admin.unsafe(`ALTER SCHEMA public OWNER TO "${roleName}"`);
+    const roleUrl = new URL(database.url);
+    roleUrl.username = roleName;
+    roleUrl.password = rolePassword;
+
+    // 1. Multi-replica shared direct leases coexist with zero idle-in-transaction backends
+    // and exclude exclusive holders (direct, transaction fallback, export).
+    let unexpectedA = 0;
+    let unexpectedB = 0;
+    closeA = await acquirePostgresRelayLease(roleUrl.href, () => { unexpectedA++; }, undefined, {
+      poolMode: "transaction",
+      leaseUrl: roleUrl.href,
+      shared: true,
+      heartbeatIntervalMs: 100,
+      heartbeatTimeoutMs: 1_000,
+    });
+    closeB = await acquirePostgresRelayLease(roleUrl.href, () => { unexpectedB++; }, undefined, {
+      poolMode: "transaction",
+      leaseUrl: roleUrl.href,
+      shared: true,
+      heartbeatIntervalMs: 100,
+      heartbeatTimeoutMs: 1_000,
+    });
+    await Bun.sleep(250);
+    const sharedLocks = await leases();
+    expect(sharedLocks).toHaveLength(2);
+    expect(sharedLocks.every(row => row.mode === "ShareLock" && row.virtualtransaction.endsWith("/0"))).toBe(true);
+    expect(await idleInTx()).toEqual([]);
+
+    await expect(acquirePostgresRelayLease(roleUrl.href, () => {}, undefined, {
+      poolMode: "transaction",
+      leaseUrl: roleUrl.href,
+      shared: false,
+    })).rejects.toBeInstanceOf(PostgresLeaseHeldError);
+    await expect(acquirePostgresRelayLease(roleUrl.href, () => {}, undefined, {
+      poolMode: "transaction",
+      shared: false,
+    })).rejects.toBeInstanceOf(PostgresLeaseHeldError);
+    await expect(acquirePostgresRelayLease(roleUrl.href, () => {}, undefined, {
+      poolMode: "direct",
+      shared: false,
+    })).rejects.toBeInstanceOf(PostgresLeaseHeldError);
+    await expect(exportPostgresDeletionJournal(admin)).rejects.toThrow("Stop the PostgreSQL account service");
+
+    // Terminating one shared replica's direct backend reports lease loss only on that replica.
+    const lostA = Promise.withResolvers<void>();
+    await closeA();
+    closeA = undefined;
+    expect(unexpectedA).toBe(0);
+    closeA = await acquirePostgresRelayLease(roleUrl.href, lostA.resolve, undefined, {
+      poolMode: "transaction",
+      leaseUrl: roleUrl.href,
+      shared: true,
+      heartbeatIntervalMs: 100,
+      heartbeatTimeoutMs: 1_000,
+    });
+    const afterRejoin = await leases();
+    expect(afterRejoin).toHaveLength(2);
+    const victimPid = afterRejoin.find(row => row.pid !== sharedLocks[1]!.pid)!.pid;
+    await admin`SELECT pg_terminate_backend(${victimPid}, 3000)`;
+    await Promise.race([lostA.promise, new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("Direct-lease replica did not report backend loss")), 3_000);
+    })]);
+    clearTimeout(deadline);
+    deadline = undefined;
+    await closeA();
+    closeA = undefined;
+    expect(unexpectedB).toBe(0);
+    expect(await leases()).toHaveLength(1);
+    await closeB();
+    closeB = undefined;
+    expect(await leases()).toEqual([]);
+
+    // 2. Exclusive transaction-mode fallback (e.g. older v0.1.16) excludes direct-lease shared and exclusive contenders.
+    closeTxFallback = await acquirePostgresRelayLease(roleUrl.href, () => {}, undefined, {
+      poolMode: "transaction",
+      shared: false,
+    });
+    await expect(acquirePostgresRelayLease(roleUrl.href, () => {}, undefined, {
+      poolMode: "transaction",
+      leaseUrl: roleUrl.href,
+      shared: true,
+    })).rejects.toBeInstanceOf(PostgresLeaseHeldError);
+    await expect(acquirePostgresRelayLease(roleUrl.href, () => {}, undefined, {
+      poolMode: "transaction",
+      leaseUrl: roleUrl.href,
+      shared: false,
+    })).rejects.toBeInstanceOf(PostgresLeaseHeldError);
+    await closeTxFallback();
+    closeTxFallback = undefined;
+
+    // 3. Mid-startup backend termination rolls back startup writes atomically and reports loss.
+    await admin.unsafe(`CREATE TABLE _direct_lease_rollback (tag text PRIMARY KEY)`);
+    await admin.unsafe(`ALTER TABLE _direct_lease_rollback OWNER TO "${roleName}"`);
+    let reportedLoss = 0;
+    await expect(acquirePostgresRelayLease(roleUrl.href, () => { reportedLoss++; }, async tx => {
+      await tx`INSERT INTO _direct_lease_rollback VALUES ('lost-mid-startup')`;
+      const [row] = await admin<{ terminated: boolean }[]>`
+        SELECT pg_terminate_backend(pid, 3000) AS terminated FROM pg_locks
+        WHERE locktype = 'advisory' AND classid = 1819504042 AND objid = 2 AND objsubid = 2
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND granted
+      `;
+      expect(row?.terminated).toBe(true);
+    }, { poolMode: "transaction", leaseUrl: roleUrl.href })).rejects.toThrow();
+    expect(reportedLoss).toBe(1);
+    expect(await admin`SELECT tag FROM _direct_lease_rollback`).toEqual([]);
+  } finally {
+    clearTimeout(deadline);
+    await closeA?.();
+    await closeB?.();
+    await closeTxFallback?.();
+    await admin.close();
+    await database.close();
+    const superAdmin = createPostgres(testPostgresUrl!);
+    try {
+      await superAdmin.unsafe(`DROP ROLE IF EXISTS "${roleName}"`);
+    } finally {
+      await superAdmin.close();
+    }
+  }
+});
+
+test.skipIf(!testPostgresUrl || !testPostgresPoolerUrl)("dedicated direct lease runs business traffic through a real transaction pooler without idle-in-transaction or pooler lease misconfiguration", async () => {
+  const database = await testPostgresDatabase(testPostgresUrl!);
+  const admin = createPostgres(database.url);
+  const dbName = new URL(database.url).pathname.slice(1);
+  const pooled = new URL(testPostgresPoolerUrl!);
+  pooled.pathname = `/${dbName}`;
+  const pooledUrl = pooled.href;
+  const options = { hostname: "127.0.0.1", dbPath: ":memory:" };
+  const leases = () => admin<{ pid: number; virtualtransaction: string; mode: string }[]>`
+    SELECT pid, virtualtransaction, mode FROM pg_locks
+    WHERE locktype = 'advisory' AND classid = 1819504042 AND objid = 2 AND objsubid = 2
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND granted
+  `;
+  const lost = Promise.withResolvers<void>();
+  let account: Awaited<ReturnType<typeof startPostgresAccount>> | undefined;
+  let contender: typeof account;
+  let txFallbackContender: typeof account;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const dir = mkdtempSync(join(tmpdir(), "bosun-pg-direct-lease-"));
+  try {
+    // 1. Warm the transaction pooler with multiple idle backends, then prove pointing leaseUrl
+    // at PgBouncer transaction mode fails closed with lease_not_direct and leaks zero locks.
+    const warmPool = createPostgres(pooledUrl, { poolMode: "transaction", max: 4 });
+    try {
+      await Promise.all(Array.from({ length: 4 }, () => warmPool.begin(async tx => {
+        await tx`SELECT pg_sleep(0.03)`;
+      })));
+    } finally {
+      await warmPool.close();
+    }
+    let poolerErr: unknown;
+    try {
+      await acquirePostgresRelayLease(pooledUrl, () => {}, undefined, {
+        poolMode: "transaction",
+        leaseUrl: pooledUrl,
+      });
+    } catch (error) {
+      poolerErr = error;
+    }
+    expect(poolerErr).toBeInstanceOf(PostgresLeaseConfigError);
+    expect((poolerErr as PostgresLeaseConfigError).code).toBe("lease_not_direct");
+    expect(await admin`
+      SELECT pid FROM pg_locks
+      WHERE locktype = 'advisory'
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+    `).toEqual([]);
+
+    // 2. Enforce a strict idle_in_transaction_session_timeout on this database to verify
+    // the direct lease never holds an open transaction after startup.
+    await admin.unsafe(`ALTER DATABASE "${dbName}" SET idle_in_transaction_session_timeout = '200ms'`);
+
+    account = await startPostgresAccount(options, pooledUrl, lost.resolve, undefined, {
+      poolMode: "transaction",
+      poolMax: 4,
+      leaseUrl: database.url,
+      leaseHeartbeatIntervalMs: 100,
+      leaseHeartbeatTimeoutMs: 1_000,
+    });
+    await account.ready;
+    expect((await fetch(`http://127.0.0.1:${account.port}/health`)).status).toBe(200);
+
+    // Business queries flow through PgBouncer transaction pool while direct lease stays idle.
+    await account.store.setLastSeen("acct-direct-lease", "dev-1", 1001);
+    await account.store.setLastSeen("acct-direct-lease", "dev-1", 1002);
+    await Bun.sleep(450);
+
+    const holders = await leases();
+    expect(holders).toHaveLength(1);
+    expect(holders[0]!.virtualtransaction.endsWith("/0")).toBe(true);
+    expect(holders[0]!.mode).toBe("ExclusiveLock");
+
+    const [leaseActivity] = await admin<{ state: string; backend_xid: string | null; backend_xmin: string | null }[]>`
+      SELECT state, backend_xid::text, backend_xmin::text FROM pg_stat_activity WHERE pid = ${holders[0]!.pid}
+    `;
+    expect(leaseActivity).toEqual({ state: "idle", backend_xid: null, backend_xmin: null });
+
+    const idleInTx = await admin<{ pid: number }[]>`
+      SELECT pid FROM pg_stat_activity
+      WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'idle in transaction'
+    `;
+    expect(idleInTx).toEqual([]);
+
+    // If PgBouncer admin console is configured, prove PAUSE completes promptly and RESUME
+    // restores pooled queries without losing the direct lease.
+    if (testPgBouncerAdminUrl) {
+      await runPgBouncerAdminCommand(testPgBouncerAdminUrl, `PAUSE ${dbName}`, 2_000);
+      try {
+        await Bun.sleep(300);
+        expect(await leases()).toEqual(holders);
+      } finally {
+        await runPgBouncerAdminCommand(testPgBouncerAdminUrl, `RESUME ${dbName}`, 2_000);
+      }
+      await account.store.setLastSeen("acct-direct-lease", "dev-1", 1003);
+    }
+
+    // Mutual exclusion across both direct-lease and legacy transaction-fallback contenders.
+    contender = await startPostgresAccount(options, pooledUrl, () => {}, undefined, {
+      poolMode: "transaction",
+      leaseUrl: database.url,
+    });
+    await expect(contender.ready).rejects.toThrow("already running");
+    txFallbackContender = await startPostgresAccount(options, pooledUrl, () => {}, undefined, {
+      poolMode: "transaction",
+    });
+    await expect(txFallbackContender.ready).rejects.toThrow("already running");
+    await expect(exportPostgresDeletionJournal(admin)).rejects.toThrow("Stop the PostgreSQL account service");
+
+    // Terminating the direct lease backend reports loss promptly.
+    const [terminated] = await admin<{ terminated: boolean }[]>`
+      SELECT pg_terminate_backend(${holders[0]!.pid}, 3000) AS terminated
+    `;
+    expect(terminated?.terminated).toBe(true);
+    await Promise.race([lost.promise, new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("Direct-lease account did not report lease loss")), 3_000);
+    })]);
+    await account.stop();
+    account = undefined;
+    expect(await leases()).toEqual([]);
+
+    // 3. End-to-end main.ts CLI verification: misconfigured pooler leaseUrl fails closed without leaking URLs,
+    // and valid direct leaseUrl logs pgLeaseMode="direct" without the transaction fallback warning.
+    const tokenFile = join(dir, "dev-token");
+    const dbUrlFile = join(dir, "db-url");
+    const badLeaseFile = join(dir, "bad-lease-url");
+    const goodLeaseFile = join(dir, "good-lease-url");
+    await Bun.write(tokenFile, "synthetic-token");
+    await Bun.write(dbUrlFile, pooledUrl);
+    await Bun.write(badLeaseFile, pooledUrl);
+    await Bun.write(goodLeaseFile, database.url);
+
+    const badMain = Bun.spawnSync([process.execPath, "src/main.ts"], {
+      cwd: import.meta.dir + "/..",
+      env: {
+        BOSUN_SHARED_TOKEN_RELAY: "1",
+        BOSUN_API_DEV_TOKEN_FILE: tokenFile,
+        BOSUN_API_DATABASE_URL_FILE: dbUrlFile,
+        BOSUN_API_PG_POOL_MODE: "transaction",
+        BOSUN_API_PG_LEASE_URL_FILE: badLeaseFile,
+        PORT: "0",
+      },
+    });
+    expect(badMain.exitCode).toBe(2);
+    const badStderr = badMain.stderr.toString();
+    expect(badStderr).toContain("postgres_startup_failed");
+    expect(badStderr).toContain("lease_not_direct");
+    expect(badStderr).not.toContain(pooledUrl);
+
+    const goodMain = Bun.spawn([process.execPath, "src/main.ts"], {
+      cwd: import.meta.dir + "/..",
+      env: {
+        BOSUN_SHARED_TOKEN_RELAY: "1",
+        BOSUN_API_DEV_TOKEN_FILE: tokenFile,
+        BOSUN_API_DATABASE_URL_FILE: dbUrlFile,
+        BOSUN_API_PG_POOL_MODE: "transaction",
+        BOSUN_API_PG_LEASE_URL_FILE: goodLeaseFile,
+        PORT: "0",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let goodStdout = "";
+    let goodStderr = "";
+    const readOut = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of goodMain.stdout) goodStdout += decoder.decode(chunk, { stream: true });
+    })();
+    const readErr = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of goodMain.stderr) goodStderr += decoder.decode(chunk, { stream: true });
+    })();
+    try {
+      const waitStart = performance.now();
+      while (!goodStdout.includes('"ev":"listening"')) {
+        if (goodMain.exitCode !== null) throw new Error(`main.ts exited early (${goodMain.exitCode}): ${goodStderr}`);
+        if (performance.now() - waitStart > 10_000) throw new Error(`main.ts did not listen: ${goodStdout} ${goodStderr}`);
+        await Bun.sleep(25);
+      }
+      expect(goodStdout).toContain('"pgLeaseMode":"direct"');
+      expect(goodStderr).not.toContain("postgres_lease_transaction_fallback");
+    } finally {
+      goodMain.kill("SIGTERM");
+      expect(await goodMain.exited).toBe(0);
+      await Promise.all([readOut, readErr]);
+    }
+
+    // Legacy transaction fallback (no BOSUN_API_PG_LEASE_URL_FILE) remains compatible and logs a warning.
+    await admin.unsafe(`ALTER DATABASE "${dbName}" RESET idle_in_transaction_session_timeout`);
+    const fallbackMain = Bun.spawn([process.execPath, "src/main.ts"], {
+      cwd: import.meta.dir + "/..",
+      env: {
+        BOSUN_SHARED_TOKEN_RELAY: "1",
+        BOSUN_API_DEV_TOKEN_FILE: tokenFile,
+        BOSUN_API_DATABASE_URL_FILE: dbUrlFile,
+        BOSUN_API_PG_POOL_MODE: "transaction",
+        PORT: "0",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let fallbackStdout = "";
+    let fallbackStderr = "";
+    const readFallbackOut = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of fallbackMain.stdout) fallbackStdout += decoder.decode(chunk, { stream: true });
+    })();
+    const readFallbackErr = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of fallbackMain.stderr) fallbackStderr += decoder.decode(chunk, { stream: true });
+    })();
+    try {
+      const waitStart = performance.now();
+      while (!fallbackStdout.includes('"ev":"listening"')) {
+        if (fallbackMain.exitCode !== null) throw new Error(`fallback main.ts exited early (${fallbackMain.exitCode}): ${fallbackStderr}`);
+        if (performance.now() - waitStart > 10_000) throw new Error(`fallback main.ts did not listen: ${fallbackStdout} ${fallbackStderr}`);
+        await Bun.sleep(25);
+      }
+      expect(fallbackStdout).toContain('"pgLeaseMode":"transaction"');
+      expect(fallbackStderr).toContain("postgres_lease_transaction_fallback");
+    } finally {
+      fallbackMain.kill("SIGTERM");
+      expect(await fallbackMain.exited).toBe(0);
+      await Promise.all([readFallbackOut, readFallbackErr]);
+    }
+
+    // 4. Native restore startup works with poolMode=transaction + direct leaseUrl and leaves zero idle-in-transaction.
+    const witnessPath = join(dir, "restore-witness");
+    initializeRecoveryCheckpointLedger(witnessPath);
+    const journalPath = join(dir, "empty-journal.json");
+    const journalJson = JSON.stringify({ version: 2, journal: [], objects: [], charges: [] });
+    await Bun.write(journalPath, journalJson);
+    const journalSha = new Bun.CryptoHasher("sha256").update(journalJson).digest("hex");
+    account = await startPostgresAccount(
+      { ...options, recoveryCheckpointPath: witnessPath },
+      pooledUrl,
+      () => {},
+      { path: journalPath, sha256: journalSha },
+      { poolMode: "transaction", poolMax: 4, leaseUrl: database.url },
+    );
+    await account.ready;
+    expect(await admin`
+      SELECT pid FROM pg_stat_activity
+      WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'idle in transaction'
+    `).toEqual([]);
+    expect(await leases()).toHaveLength(1);
+    await account.stop();
+    account = undefined;
+    expect(await leases()).toEqual([]);
+  } finally {
+    clearTimeout(deadline);
+    await txFallbackContender?.stop();
+    await contender?.stop();
+    await account?.stop();
+    await admin.close();
+    await database.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
