@@ -33,7 +33,7 @@ pub(crate) fn turn_told(shared: &EngineShared, runtime: RuntimeId, by: AgyProof,
     let signed_in = match failure {
         _ if runtime != RuntimeId::Agy => return,
         None => true,
-        Some(AdapterError::Failed(_, failure)) if failure.message == crate::runtimes::agy::SIGN_IN => false,
+        Some(AdapterError::Failed(_, failure)) if failure.message == crate::runtimes::agy::DIALECT.sign_in_needed() => false,
         Some(_) => return,
     };
     shared.agy_told(signed_in, by);

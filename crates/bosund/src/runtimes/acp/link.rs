@@ -1,10 +1,11 @@
-//! One `agy acp` process: its requests, its reports, and the answers Bosun gives it.
+//! One ACP process: its requests, its reports, and the answers Bosun gives it.
 
-use super::drawn::Drawn;
+use super::dialect::Dialect;
 use super::integrity::{is_known_edit, Breach, GrantIntegrity};
-use super::questions::{self, Questions};
 use super::silence::Silence;
 use super::*;
+use crate::runtimes::agy::drawn::Drawn;
+use crate::runtimes::agy::questions::{self, Questions};
 use crate::approvals::{NATIVE_DECLINE_FEEDBACK, PermissionRule, RuleEffect};
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
@@ -18,15 +19,11 @@ const OPEN_LIMIT: Duration = Duration::from_secs(30);
 const MODE_LIMIT: Duration = Duration::from_secs(5);
 /// Time for the CLI to exit by itself once its input is closed.
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
-/// The CLI's mode in which it asks.
-const NATIVE_MODE: &str = "default";
-/// The CLI's mode in which its own review decides, and asks only about what that leaves open.
-const REVIEWED_MODE: &str = "auto";
 
-pub(super) type Reply = Result<Value, AdapterError>;
+pub(in crate::runtimes) type Reply = Result<Value, AdapterError>;
 
 #[derive(Default)]
-pub(super) struct AgyHooks {
+pub(in crate::runtimes) struct AcpHooks {
     pub interaction_ctx: Option<RuntimeInteractionCtx>,
     pub extras: RuntimeSessionExtras,
     pub mode_override: Option<PermissionMode>,
@@ -37,10 +34,12 @@ pub(super) struct AgyHooks {
 
 /// What the CLI last said about its own settings.
 #[derive(Default, Clone)]
-pub(super) struct Native {
+pub(in crate::runtimes) struct Native {
     pub mode: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The ID of the option that carries the thought level.
+    level: Option<String>,
 }
 
 impl Native {
@@ -52,6 +51,8 @@ impl Native {
         if let Some(model) = option_value(options, "model") {
             self.model = Some(model.to_owned());
         }
+        let level = option(options, "thought_level");
+        self.level = level.and_then(|option| option["id"].as_str()).map(str::to_owned);
         self.effort = option_value(options, "thought_level").map(str::to_owned);
     }
 }
@@ -77,7 +78,7 @@ fn is_set(options: &Value, id: &str, value: &str) -> bool {
 
 /// Why Bosun ended the turn itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Halt {
+pub(in crate::runtimes) enum Halt {
     Rules,
     Drift,
     Breach,
@@ -90,23 +91,23 @@ impl Halt {
         match self {
             Halt::Rules => (
                 "rules_changed",
-                "agy_rules_changed",
-                "Antigravity stopped because a Bosun approval rule now applies; actions already taken cannot be undone",
+                "rules_changed",
+                "{name} stopped because a Bosun approval rule now applies; actions already taken cannot be undone",
             ),
             Halt::Drift => (
                 "mode_changed",
-                "agy_mode_changed",
-                "Antigravity left its approval mode; Bosun stopped the turn and granted nothing further",
+                "mode_changed",
+                "{name} left its approval mode; Bosun stopped the turn and granted nothing further",
             ),
             Halt::Quarantine => (
                 "quarantined",
-                "agy_quarantined",
-                "This Antigravity version was stopped on this writer because it reported an action that did not match Bosun's answer to its request.",
+                "quarantined",
+                "This {name} version was stopped on this writer because it reported an action that did not match Bosun's answer to its request.",
             ),
             Halt::Breach => (
                 "quarantined",
-                "agy_unmediated_action",
-                "Antigravity reported an approved action changed, an action that asked complete without Bosun's approval, or a refused action still running when its turn's result arrived. It may already have taken effect, with others before it; this version is stopped on this writer.",
+                "unmediated_action",
+                "{name} reported an approved action changed, an action that asked complete without Bosun's approval, or a refused action still running when its turn's result arrived. It may already have taken effect, with others before it; this version is stopped on this writer.",
             ),
         }
     }
@@ -118,11 +119,12 @@ enum Card {
     Question(String, Value),
 }
 
-pub(super) struct Link {
+pub(in crate::runtimes) struct Link {
+    d: &'static Dialect,
     thread_id: String,
     cwd: PathBuf,
     runtime_gen: String,
-    hooks: Arc<StdMutex<AgyHooks>>,
+    hooks: Arc<StdMutex<AcpHooks>>,
     /// Wakes the running turn after a stop.
     signal: Arc<Notify>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -170,6 +172,9 @@ pub(super) struct Link {
     tool_changed: Notify,
     integrity: StdMutex<GrantIntegrity>,
     pub native: StdMutex<Native>,
+    windows: StdMutex<HashMap<String, u64>>,
+    /// The CLI repeats the conversation that it continues.
+    repeating: AtomicBool,
     mode_changed: Notify,
     /// The mode Bosun put the session into. Any other one the CLI reports is a change nobody asked for.
     pinned: StdMutex<&'static str>,
@@ -187,11 +192,11 @@ fn guard<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Link {
-    pub(super) fn is_alive(&self) -> bool {
+    pub(in crate::runtimes) fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
 
-    pub(super) fn receipts(&self) -> u64 {
+    pub(in crate::runtimes) fn receipts(&self) -> u64 {
         self.receipts.load(Ordering::SeqCst)
     }
 
@@ -199,7 +204,7 @@ impl Link {
         self.receipts.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub(super) fn halted(&self) -> Option<Halt> {
+    pub(in crate::runtimes) fn halted(&self) -> Option<Halt> {
         *guard(&self.halt)
     }
 
@@ -213,23 +218,24 @@ impl Link {
         self.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params })).await;
     }
 
-    pub(super) async fn cancel_turn(&self) {
+    pub(in crate::runtimes) async fn cancel_turn(&self) {
         let session = guard(&self.session).clone();
         if let Some(session) = session {
             self.notify("session/cancel", json!({ "sessionId": session })).await;
         }
     }
 
-    pub(super) async fn send(&self, method: &str, params: Value) -> Result<oneshot::Receiver<Reply>, AdapterError> {
+    pub(in crate::runtimes) async fn send(&self, method: &str, params: Value) -> Result<oneshot::Receiver<Reply>, AdapterError> {
         if !self.is_alive() {
-            return Err(outcome::gone());
+            return Err(outcome::gone(self.d));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if method == "session/prompt" {
             self.prompt_id.store(id, Ordering::SeqCst);
-        } else if matches!(method, "session/new" | "session/resume") {
+        } else if matches!(method, "session/new" | "session/resume" | "session/load") {
             *guard(&self.resuming) = params["sessionId"].as_str().map(str::to_owned);
             self.open_id.store(id, Ordering::SeqCst);
+            self.repeating.store(method == "session/load", Ordering::SeqCst);
         }
         let (tx, rx) = oneshot::channel();
         guard(&self.pending).insert(id, tx);
@@ -237,38 +243,53 @@ impl Link {
         // The reader empties `pending` when the process ends, so check again after the insert.
         if !self.write(&request).await || !self.is_alive() {
             guard(&self.pending).remove(&id);
-            return Err(outcome::gone());
+            return Err(outcome::gone(self.d));
         }
         Ok(rx)
     }
 
-    pub(super) async fn request(&self, method: &str, params: Value) -> Reply {
-        let answer = async { self.send(method, params).await?.await.unwrap_or_else(|_| Err(outcome::gone())) };
+    pub(in crate::runtimes) async fn request(&self, method: &str, params: Value) -> Reply {
+        let answer = async { self.send(method, params).await?.await.unwrap_or_else(|_| Err(outcome::gone(self.d))) };
         match tokio::time::timeout(OPEN_LIMIT, answer).await {
             Ok(reply) => reply,
             Err(_) => Err(outcome::failed(
+                self.d,
                 crate::thread_ops::FailureClass::TransportError,
                 true,
-                format!("Antigravity did not answer {method} in time"),
+                format!("{} did not answer {method} in time", self.d.name()),
             )),
         }
     }
 
     /// Sets one option and checks what the CLI then reports.
-    pub(super) async fn configure(&self, id: &str, value: &str, what: &str) -> Result<(), AdapterError> {
+    pub(in crate::runtimes) async fn configure(&self, id: &str, value: &str, what: &str) -> Result<(), AdapterError> {
         let session = guard(&self.session).clone();
         let params = json!({ "sessionId": session, "configId": id, "value": value });
         self.configuring.store(true, Ordering::SeqCst);
         let reply = self.request("session/set_config_option", params).await;
         self.configuring.store(false, Ordering::SeqCst);
-        let reply = reply.map_err(|e| outcome::configuration(Some(e), what))?;
+        let reply = reply.map_err(|e| outcome::configuration(self.d, Some(e), what))?;
         let options = &reply["configOptions"];
         guard(&self.native).observe(options);
         self.note_levels(options);
         if let Some(mode) = option_value(options, "mode") {
             self.mode_reported(mode).await;
         }
-        if is_set(options, id, value) { Ok(()) } else { Err(outcome::configuration(None, what)) }
+        if is_set(options, id, value) { Ok(()) } else { Err(outcome::configuration(self.d, None, what)) }
+    }
+
+    pub(in crate::runtimes) fn level_option(&self) -> String {
+        guard(&self.native).level.clone().unwrap_or_else(|| "thought_level".to_owned())
+    }
+
+    /// The context window of a model, from the list that came with the session.
+    pub(in crate::runtimes) fn window_of(&self, model: Option<&str>) -> Option<u64> {
+        guard(&self.windows).get(model?).copied()
+    }
+
+    /// The environment that the process was started with.
+    pub(in crate::runtimes) fn env(&self) -> HashMap<String, String> {
+        (self.d.env)(&guard(&self.hooks).extras.extra_env)
     }
 
     fn note_levels(&self, options: &Value) {
@@ -283,15 +304,16 @@ impl Link {
     /// Puts the CLI into the mode that fits the thread's: its own review in automatic mode, where the session
     /// offers one, and otherwise the mode in which it asks. A session can come back in another one, or in one
     /// the CLI does not name.
-    pub(super) async fn pin_mode(&self) -> Result<(), AdapterError> {
-        if self.wants_review() {
-            if self.set_mode(REVIEWED_MODE).await? {
+    pub(in crate::runtimes) async fn pin_mode(&self) -> Result<(), AdapterError> {
+        let Some(modes) = &self.d.modes else { return Ok(()) };
+        if let Some(reviews) = modes.reviews.filter(|_| self.wants_review()) {
+            if self.set_mode(reviews).await? {
                 return Ok(());
             }
-            warn!("agy offered its own review and did not turn it on");
+            warn!(runtime = self.d.id.as_str(), "the CLI offered its own review and did not turn it on");
             self.offers_review.store(false, Ordering::SeqCst);
         }
-        if self.set_mode(NATIVE_MODE).await? { Ok(()) } else { Err(outcome::permission(outcome::MODE)) }
+        if self.set_mode(modes.asks).await? { Ok(()) } else { Err(outcome::permission(self.d, outcome::MODE)) }
     }
 
     fn wants_review(&self) -> bool {
@@ -300,8 +322,10 @@ impl Link {
     }
 
     /// Whether the thread's mode has changed since the CLI's was set.
-    pub(super) fn needs_other_mode(&self) -> bool {
-        *guard(&self.pinned) != if self.wants_review() { REVIEWED_MODE } else { NATIVE_MODE }
+    pub(in crate::runtimes) fn needs_other_mode(&self) -> bool {
+        self.d.modes.as_ref().is_some_and(|modes| {
+            *guard(&self.pinned) != modes.reviews.filter(|_| self.wants_review()).unwrap_or(modes.asks)
+        })
     }
 
     /// Whether the CLI confirmed the mode.
@@ -327,35 +351,35 @@ impl Link {
         let confirmed = set.is_ok() && confirmed.await.is_ok();
         self.configuring.store(false, Ordering::SeqCst);
         match set {
-            Err(error @ AdapterError::Rpc { code: Some(-32000), .. }) => Err(outcome::classify(error, false)),
+            Err(error @ AdapterError::Rpc { code: Some(-32000), .. }) => Err(outcome::classify(self.d, error, false)),
             _ => Ok(confirmed),
         }
     }
 
     /// Whether the CLI is in the mode Bosun put it into.
-    pub(super) fn in_native_mode(&self) -> bool {
-        guard(&self.native).mode.as_deref() == Some(*guard(&self.pinned))
+    pub(in crate::runtimes) fn in_native_mode(&self) -> bool {
+        self.d.modes.is_none() || guard(&self.native).mode.as_deref() == Some(*guard(&self.pinned))
     }
 
-    pub(super) fn data_dir(&self) -> Option<PathBuf> {
+    pub(in crate::runtimes) fn data_dir(&self) -> Option<PathBuf> {
         let hooks = guard(&self.hooks);
         hooks.interaction_ctx.as_ref()?.permissions.path().parent().map(Path::to_path_buf)
     }
 
     /// The CLI doesn't ask for every action, so it can't run where a rule asks or denies.
-    pub(super) fn rules_apply(&self) -> bool {
+    pub(in crate::runtimes) fn rules_apply(&self) -> bool {
         !self.restrictive_rules().is_empty()
     }
 
-    pub(super) fn restrictive_rules(&self) -> Vec<PermissionRule> {
+    pub(in crate::runtimes) fn restrictive_rules(&self) -> Vec<PermissionRule> {
         let hooks = guard(&self.hooks);
         hooks.interaction_ctx.as_ref().map_or_else(Vec::new, |ctx| ctx.permissions.restrictive_rules(&self.policy_scope(ctx)))
     }
 
     /// Why the CLI may not go on, although it did nothing wrong here.
-    pub(super) fn fence(&self) -> Option<Halt> {
+    pub(in crate::runtimes) fn fence(&self) -> Option<Halt> {
         let version = guard(&self.version).clone();
-        if self.data_dir().zip(version).is_some_and(|(dir, version)| quarantine::stopped(&dir, &version)) {
+        if self.data_dir().zip(version).is_some_and(|(dir, version)| quarantine::stopped(self.d, &dir, &version)) {
             return Some(Halt::Quarantine);
         }
         self.rules_apply().then_some(Halt::Rules)
@@ -368,7 +392,7 @@ impl Link {
 
     /// The CLI's own review decides in this session.
     fn is_reviewed(&self) -> bool {
-        *guard(&self.pinned) == REVIEWED_MODE
+        self.d.modes.as_ref().is_some_and(|modes| modes.reviews == Some(*guard(&self.pinned)))
     }
 
     /// Whether Bosun answers a request for the person, by the rules of automatic mode. Without `auto_edit` every
@@ -389,13 +413,13 @@ impl Link {
 
     // ── one turn ────────────────────────────────────────────────────────────
 
-    pub(super) fn turn_begins(&self, events: mpsc::UnboundedSender<TurnEvent>) {
+    pub(in crate::runtimes) fn turn_begins(&self, events: mpsc::UnboundedSender<TurnEvent>) {
         *guard(&self.events) = Some(events);
         *guard(&self.speaking) = None;
         guard(&self.pictures).clear();
         let home = guard(&self.hooks).extras.extra_env.get("HOME").map_or_else(user_home, PathBuf::from);
         let session = guard(&self.session).clone().unwrap_or_default();
-        *guard(&self.drawn) = Drawn::begin(&home, &session);
+        *guard(&self.drawn) = if self.d.is_agy { Drawn::begin(&home, &session) } else { Drawn::default() };
         guard(&self.halt).take_if(|halt| *halt == Halt::Rules);
         guard(&self.integrity).window_started();
         self.told_unasked.store(false, Ordering::SeqCst);
@@ -404,12 +428,12 @@ impl Link {
     }
 
     /// Hashes of the files that the person sent with the message. They are no answer.
-    pub(super) fn given(&self, files: Vec<Vec<u8>>) {
+    pub(in crate::runtimes) fn given(&self, files: Vec<Vec<u8>>) {
         guard(&self.pictures).extend(files);
     }
 
     /// Answers everything still open, checks the turn's refusals and closes its event stream.
-    pub(super) async fn turn_ends(&self, reason: &str, resulted: bool) {
+    pub(in crate::runtimes) async fn turn_ends(&self, reason: &str, resulted: bool) {
         self.close_cards(reason);
         let answers = std::mem::take(&mut *guard(&self.answers));
         for answer in answers {
@@ -444,7 +468,7 @@ impl Link {
     }
 
     /// Stops granting and cancels every open card. Its runtime request is then answered.
-    pub(super) fn close_cards(&self, reason: &str) {
+    pub(in crate::runtimes) fn close_cards(&self, reason: &str) {
         self.accepting.store(false, Ordering::SeqCst);
         let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else { return };
         let cards = std::mem::take(&mut *guard(&self.cards));
@@ -456,6 +480,10 @@ impl Link {
         }
     }
 
+    fn tell_unavailable_question(&self) {
+        self.tell("question_unavailable", "A question from {name} could not be shown; Bosun did not answer it for you");
+    }
+
     fn open_card(&self, card: Card) {
         guard(&self.cards).push(card);
         // The turn may have ended while the card was being made.
@@ -464,7 +492,7 @@ impl Link {
         }
     }
 
-    pub(super) async fn stop(&self, halt: Halt) {
+    pub(in crate::runtimes) async fn stop(&self, halt: Halt) {
         {
             let mut halted = guard(&self.halt);
             if halted.is_some_and(|earlier| earlier == halt || halt != Halt::Breach) {
@@ -477,13 +505,13 @@ impl Link {
         self.cancel_turn().await;
         let (reason, code, text) = halt.notice();
         self.close_cards(reason);
-        self.warn(code, text);
+        self.tell(code, text);
     }
 
     async fn breached(&self, breach: &Breach) {
-        warn!(name = %breach.name, kind = %breach.kind, "agy reported an action that did not match its grant");
+        warn!(runtime = self.d.id.as_str(), name = %breach.name, kind = %breach.kind, "the CLI reported an action that did not match its grant");
         if let (Some(dir), Some(version)) = (self.data_dir(), guard(&self.version).clone()) {
-            quarantine::stop(&dir, &version, breach);
+            quarantine::stop(self.d, &dir, &version, breach);
         }
         self.stop(Halt::Breach).await;
     }
@@ -498,6 +526,11 @@ impl Link {
         guard(&self.hooks).children.clone()
     }
 
+    /// A notice of this CLI's own, in which `{name}` stands for its name.
+    fn tell(&self, notice: &str, text: &str) {
+        self.warn(&self.d.code(notice), &self.d.say(text));
+    }
+
     fn warn(&self, code: &str, text: &str) {
         if guard(&self.events).is_some() {
             self.emit(TurnEvent::Notice { level: "warning".into(), code: code.into(), text: text.into() });
@@ -507,24 +540,24 @@ impl Link {
     }
 
     /// The CLI can end a turn without a word after its action was declined.
-    pub(super) fn tell_ended_by_decline(&self) {
-        self.warn("agy_ended_declined", "The action was declined, so it did not run. Antigravity then ended the turn without a reply");
+    pub(in crate::runtimes) fn tell_ended_by_decline(&self) {
+        self.tell("ended_declined", "The action was declined, so it did not run. {name} then ended the turn without a reply");
     }
 
-    pub(super) fn take_unanswered_decline(&self) -> bool {
+    pub(in crate::runtimes) fn take_unanswered_decline(&self) -> bool {
         self.unanswered_decline.swap(false, Ordering::SeqCst)
     }
 
     /// Tells the person once per silence that the turn may be stuck, and returns when to look again.
-    pub(super) fn watch_silence(&self) -> tokio::time::Instant {
+    pub(in crate::runtimes) fn watch_silence(&self) -> tokio::time::Instant {
         let asking = guard(&self.answers).iter().any(|answer| !answer.is_finished());
         let working = guard(&self.tools).values().any(|call| ended(call).is_none());
         let waits = asking || !self.accepting.load(Ordering::SeqCst);
         let (silent, next) = guard(&self.silence).look(waits, working);
         if let Some(minutes) = silent {
-            self.warn(
-                "agy_silent",
-                &format!("Antigravity has reported nothing for {minutes} minutes. It may still be working; if the turn is stuck, you can stop it"),
+            self.tell(
+                "silent",
+                &format!("{{name}} has reported nothing for {minutes} minutes. It may still be working; if the turn is stuck, you can stop it"),
             );
         }
         next
@@ -532,9 +565,10 @@ impl Link {
 
     // ── what the CLI writes ─────────────────────────────────────────────────
 
-    async fn receive(self: &Arc<Self>, frame: Value) {
+    async fn receive(self: &Arc<Self>, mut frame: Value) {
+        self.translate(&mut frame);
         if frame["jsonrpc"] != "2.0" {
-            debug!("ignoring a message of agy acp that is not JSON-RPC 2.0");
+            debug!("ignoring a message of an ACP CLI that is not JSON-RPC 2.0");
             return;
         }
         let Some(method) = frame["method"].as_str() else {
@@ -549,6 +583,7 @@ impl Link {
         // An ID of null still asks for an answer.
         let id = frame.get("id").cloned();
         match (method, id) {
+            ("session/update", _) if own && self.repeats(&params["update"]) => {}
             ("session/update", _) if own && params["update"].is_object() => self.update(&params["update"]).await,
             ("session/request_permission", Some(id)) => self.permission(id, params).await,
             ("elicitation/create", Some(id)) if self.relaying => self.question(id, params).await,
@@ -556,16 +591,56 @@ impl Link {
             (method, Some(id)) if method.to_ascii_lowercase().contains("elicit") => {
                 let running = own && self.accepting.load(Ordering::SeqCst);
                 if running && method == "elicitation/create" {
-                    guard(&self.questions).noticed(params["toolCallId"].as_str(), questions::UNAVAILABLE);
-                    self.warn(questions::UNAVAILABLE.0, questions::UNAVAILABLE.1);
+                    if self.d.is_agy {
+                        guard(&self.questions).noticed(params["toolCallId"].as_str(), questions::UNAVAILABLE);
+                    }
+                    self.tell_unavailable_question();
                 } else if running {
-                    self.warn("native_secret_unsupported", "Antigravity requested unsupported input through ACP");
+                    self.warn("native_secret_unsupported", &self.d.say("{name} requested unsupported input through ACP"));
                 }
                 self.reject(&id, -32601, "Elicitation is unsupported").await;
             }
             (_, Some(id)) => self.reject(&id, -32601, "Unsupported ACP request").await,
             _ => {}
         }
+    }
+
+    /// Writes what the CLI says in its own way as the driver reads it.
+    fn translate(&self, frame: &mut Value) {
+        let Some(method) = frame["method"].as_str() else { return };
+        let (call, is_call) = match method {
+            "session/update" => {
+                let update = &mut frame["params"]["update"];
+                let is_call = matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"));
+                (update, is_call)
+            }
+            "session/request_permission" => (&mut frame["params"]["toolCall"], true),
+            _ => return,
+        };
+        if !call.is_object() {
+            return;
+        }
+        if !is_call {
+            (self.d.report)(call);
+            return;
+        }
+        let id = call["toolCallId"].as_str().unwrap_or("").to_owned();
+        let known = guard(&self.tools).get(&id).cloned().or_else(|| guard(&self.late).get(&id).cloned());
+        (self.d.tool)(call, known.as_ref(), &self.cwd);
+        if self.d.empty_means_new {
+            let absent = guard(&self.absent).get(&id).cloned().unwrap_or_default();
+            for block in call["content"].as_array_mut().into_iter().flatten() {
+                let new = block["path"].as_str().is_some_and(|path| absent.contains(Path::new(path)));
+                if new && block["oldText"] == "" {
+                    block["oldText"] = Value::Null;
+                }
+            }
+        }
+    }
+
+    fn repeats(&self, update: &Value) -> bool {
+        self.repeating.load(Ordering::SeqCst)
+            && !matches!(update["sessionUpdate"].as_str(), Some("current_mode_update" | "config_option_update"))
     }
 
     /// Whether a message names this process's session. While `session/resume` runs it is the one asked for;
@@ -588,6 +663,7 @@ impl Link {
         let error = &frame["error"];
         if error.is_null() {
             if id == self.open_id.load(Ordering::SeqCst) {
+                self.repeating.store(false, Ordering::SeqCst);
                 self.opened(&frame["result"]);
             }
             if id == self.prompt_id.load(Ordering::SeqCst) {
@@ -598,7 +674,7 @@ impl Link {
             return;
         }
         let _ = waiter.send(Err(AdapterError::Rpc {
-            runtime: RuntimeId::Agy,
+            runtime: self.d.id,
             code: error["code"].as_i64(),
             message: error["message"].as_str().unwrap_or("ACP error").to_owned(),
             data: error["data"].clone(),
@@ -610,12 +686,17 @@ impl Link {
         let session = guard(&self.resuming).take().or_else(|| result["sessionId"].as_str().map(str::to_owned));
         let options = &result["configOptions"];
         let mode = result.pointer("/modes/currentModeId").and_then(Value::as_str);
+        let models = result.pointer("/models/availableModels").and_then(Value::as_array).into_iter().flatten();
+        guard(&self.windows).extend(models.filter_map(|model| {
+            Some((model["modelId"].as_str()?.to_owned(), model["_meta"]["totalContextTokens"].as_u64()?))
+        }));
         let mut native = guard(&self.native);
         native.observe(options);
         self.note_levels(options);
+        let reviews = self.d.modes.as_ref().and_then(|modes| modes.reviews);
         let offered = result.pointer("/modes/availableModes").and_then(Value::as_array);
         self.offers_review.store(
-            offered.is_some_and(|modes| modes.iter().any(|mode| mode["id"] == REVIEWED_MODE)),
+            offered.is_some_and(|modes| modes.iter().any(|mode| mode["id"].as_str().is_some_and(|id| Some(id) == reviews))),
             Ordering::SeqCst,
         );
         if let Some(mode) = mode.or_else(|| option_value(options, "mode")) {
@@ -653,18 +734,18 @@ impl Link {
                 {
                     self.emit(TurnEvent::Notice {
                         level: "info".into(),
-                        code: "agy_config_changed".into(),
-                        text: "Antigravity changed its model or thought level; Bosun sets it again before the next message".into(),
+                        code: self.d.code("config_changed"),
+                        text: self.d.say("{name} changed its model or thought level; Bosun sets it again before the next message"),
                     });
                 }
             }
-            _ => parse_acp_session_updates(update).into_iter().for_each(|event| self.emit(event)),
+            _ => parse_acp_session_updates(self.d, update).into_iter().for_each(|event| self.emit(event)),
         }
     }
 
     /// A chunk with another message ID than the one before it starts a new message.
     fn chunk(&self, kind: &str, update: &Value) {
-        let mut parts = parse_acp_session_updates(update).into_iter();
+        let mut parts = parse_acp_session_updates(self.d, update).into_iter();
         let Some(event) = parts.next() else { return };
         if let TurnEvent::Item { .. } | TurnEvent::Notice { .. } = event {
             self.unanswered_decline.store(false, Ordering::SeqCst);
@@ -708,7 +789,7 @@ impl Link {
         let before = guard(&self.native).mode.replace(mode.to_owned());
         self.mode_changed.notify_waiters();
         // What a process still says while it is being closed stops nothing: the next open checks the mode again.
-        if mode != *guard(&self.pinned) && before.as_deref() != Some(mode) && guard(&self.session).is_some() && self.is_alive() {
+        if self.d.modes.is_some() && mode != *guard(&self.pinned) && before.as_deref() != Some(mode) && guard(&self.session).is_some() && self.is_alive() {
             self.stop(Halt::Drift).await;
         }
     }
@@ -730,10 +811,10 @@ impl Link {
                 let merged = self.merge(&call_id, update);
                 self.tool_changed.notify_waiters();
                 self.tell_unasked(&call_id, &merged);
-                if !guard(&self.questions).track(&call_id, &merged, true) {
+                if !self.d.is_agy || !guard(&self.questions).track(&call_id, &merged, true) {
                     self.show(&call_id, update, &merged);
                 }
-            } else {
+            } else if self.d.is_agy {
                 guard(&self.questions).track(&call_id, update, false);
             }
         }
@@ -764,7 +845,7 @@ impl Link {
             return true;
         }
         let root = ctx.project_root.as_deref().unwrap_or(&self.cwd);
-        let (policy, ..) = build_acp_policy_and_binding(merged, &self.cwd, root, ctx.project_id.as_deref());
+        let (policy, ..) = build_acp_policy_and_binding(self.d, merged, &self.cwd, root, ctx.project_id.as_deref());
         self.runs_by_mode(&ctx, &policy)
     }
 
@@ -776,9 +857,9 @@ impl Link {
             && !self.would_run(merged)
             && !self.told_unasked.swap(true, Ordering::SeqCst)
         {
-            self.warn(
-                "agy_action_not_asked",
-                "Antigravity changed files or ran a command without asking",
+            self.tell(
+                "action_not_asked",
+                "{name} changed files or ran a command without asking",
             );
         }
     }
@@ -798,7 +879,7 @@ impl Link {
             let (changes, input) = edit_row(&merged, &absent, ok, &self.cwd);
             match refused.flatten().or(changes) {
                 Some(changes) => ("file_change", json!({ "changes": changes })),
-                None => ("tool_call", json!({ "server": "agy", "name": UNKNOWN_EDIT, "input": input, "output": null })),
+                None => ("tool_call", json!({ "server": self.d.id.as_str(), "name": UNKNOWN_EDIT, "input": input, "output": null })),
             }
         });
         children.finish_tool(call_id, Finish { status, output: extract_acp_tool_output(&merged), row });
@@ -828,7 +909,7 @@ impl Link {
             }
             return;
         }
-        if first && Drawn::hands_on(&name, &merged["rawInput"]) {
+        if first && self.d.is_agy && Drawn::hands_on(&name, &merged["rawInput"]) {
             guard(&self.drawn).wait_for(&call_id);
         }
         if first {
@@ -839,7 +920,7 @@ impl Link {
             self.emit(TurnEvent::ToolCallStarted {
                 call_id: call_id.clone(),
                 name: name.clone(),
-                kind: map_acp_tool_kind(merged["kind"].as_str()).to_owned(),
+                kind: map_acp_tool_kind(self.d, merged["kind"].as_str()).to_owned(),
                 input,
             });
         } else if done.is_none() {
@@ -879,7 +960,7 @@ impl Link {
                 let changes = json!({ "changes": changes });
                 ("file_change", name, changes.clone(), changes, extract_acp_tool_diff(merged.get("content"), &self.cwd))
             }
-            None => ("agy", UNKNOWN_EDIT, input, Value::Null, None),
+            None => (self.d.id.as_str(), UNKNOWN_EDIT, input, Value::Null, None),
         };
         self.emit(TurnEvent::ToolCallStarted {
             call_id: call_id.clone(), name: name.to_owned(), kind: kind.to_owned(), input,
@@ -909,9 +990,9 @@ impl Link {
         let tool = tool_call["toolCallId"].as_str().filter(|t| !t.is_empty() && !foreign).map(str::to_owned);
         let (Some(tool), Some((allow_once, reject_once))) = (tool, one_time_options(params)) else {
             if !foreign {
-                self.warn(
-                    "agy_permission_unavailable",
-                    "Antigravity did not provide a reviewable one-time permission request; it was answered cancelled",
+                self.tell(
+                    "permission_unavailable",
+                    "{name} did not provide a reviewable one-time permission request; it was answered cancelled",
                 );
             }
             self.write(&acp_cancelled_permission_reply(&id)).await;
@@ -920,9 +1001,9 @@ impl Link {
         let known = guard(&self.tools).get(&tool).cloned();
         let merged = merge_acp_tool_call(known.as_ref(), tool_call);
         if !guard(&self.integrity).request(&tool, &id, &merged) {
-            self.warn(
-                "agy_permission_unavailable",
-                "Antigravity asked again for an action that already has an open request or approval; it was answered cancelled",
+            self.tell(
+                "permission_unavailable",
+                "{name} asked again for an action that already has an open request or approval; it was answered cancelled",
             );
             self.write(&acp_cancelled_permission_reply(&id)).await;
             return;
@@ -934,16 +1015,16 @@ impl Link {
                 children.close_tools(Some(&tool));
             }
         }
-        let question = merged["name"] == questions::TOOL;
+        let question = self.d.is_agy && merged["name"] == questions::TOOL;
         let hidden = question || acp_permission_has_meta(params);
         if hidden || !self.accepting.load(Ordering::SeqCst) {
             if question && guard(&self.events).is_some() {
                 guard(&self.questions).noticed(Some(&tool), questions::UNAVAILABLE);
-                self.warn(questions::UNAVAILABLE.0, questions::UNAVAILABLE.1);
+                self.tell_unavailable_question();
             } else if hidden {
-                self.warn(
-                    "agy_permission_unavailable",
-                    "Antigravity sent metadata with a permission request that Bosun does not show; it was answered cancelled",
+                self.tell(
+                    "permission_unavailable",
+                    "{name} sent metadata with a permission request that Bosun does not show; it was answered cancelled",
                 );
             }
             self.answer(&tool, &id, &merged, None).await;
@@ -955,7 +1036,7 @@ impl Link {
             return;
         }
         if (known.is_none() && tool_call["rawInput"].is_null()) || bound_action(&merged).to_string().len() > CARD_ACTION_BYTES {
-            self.warn("agy_permission_unavailable", "Antigravity did not provide a reviewable one-time permission request");
+            self.tell("permission_unavailable", "{name} did not provide a reviewable one-time permission request");
             self.answer(&tool, &id, &merged, None).await;
             return;
         }
@@ -1005,13 +1086,13 @@ impl Link {
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
             let (mut policy, kind, label, mut action, summary, mut detail, exact_key) =
-                build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
+                build_acp_policy_and_binding(self.d, &bound, &self.cwd, &root, ctx.project_id.as_deref());
             if matches!(policy.kind, Some(ActionKind::Edit | ActionKind::Create)) {
                 // An edit of an unknown shape may touch more than the path it names.
-                let known = is_known_edit(&merged);
+                let known = is_known_edit(self.d.edits, &merged);
                 policy.path_targets_unknown |= !known;
                 policy.temporary &= known;
-                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, Some(user_home().join(".gemini"))).await;
+                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, Some(user_home().join(self.d.settings))).await;
                 let now = guard(&self.tools).get(&tool).cloned();
                 if now.is_some_and(|now| bound_action(&now) != bound) {
                     continue;
@@ -1039,11 +1120,11 @@ impl Link {
                 action,
                 choices: choices.clone(),
                 scopes: vec![ApprovalScope::Once],
-                native: json!({ "provider": "agy", "thread": self.thread_id, "item": tool, "requestId": id }),
+                native: json!({ "provider": self.d.id.as_str(), "thread": self.thread_id, "item": tool, "requestId": id }),
                 runtime_gen: self.runtime_gen.clone(),
                 project: ctx.project_id.clone(),
                 workspace: Some(cwd.clone()),
-                runtime: Some("agy".to_owned()),
+                runtime: Some(self.d.id.as_str().to_owned()),
                 reason: None,
                 title: merged["title"].as_str().map(str::to_owned),
                 cwd: Some(cwd),
@@ -1223,7 +1304,7 @@ fn bound_action(merged: &Value) -> Value {
 
 /// The one option that allows and the one that refuses, both only this time. Options that leave open
 /// which one Bosun would select can't be answered.
-pub(super) fn one_time_options(params: &Value) -> Option<(String, String)> {
+pub(in crate::runtimes) fn one_time_options(params: &Value) -> Option<(String, String)> {
     let options = params["options"].as_array()?;
     let ids: HashSet<&str> = options.iter().filter_map(|o| o["optionId"].as_str()).filter(|id| !id.is_empty()).collect();
     let one = |kind: &str| {
@@ -1267,7 +1348,7 @@ const BEFORE_LIMIT: u64 = 1024 * 1024;
 
 /// The call with the text that each write replaces. The CLI leaves it out when it asks. Text that is only added
 /// replaces nothing, and a file with credentials is not repeated.
-pub(super) fn with_text_before(call: &Value, cwd: &Path) -> Value {
+pub(in crate::runtimes) fn with_text_before(call: &Value, cwd: &Path) -> Value {
     let mut call = call.clone();
     if call["rawInput"]["Append"] == true {
         return call;
@@ -1292,7 +1373,7 @@ pub(super) fn with_text_before(call: &Value, cwd: &Path) -> Value {
 }
 
 /// What a card shows of an edit that waits for an answer. A file that is there without the text before is overwritten.
-pub(super) fn approval_changes(call: &Value, cwd: &Path) -> Option<Value> {
+pub(in crate::runtimes) fn approval_changes(call: &Value, cwd: &Path) -> Option<Value> {
     let call = with_text_before(call, cwd);
     let blocks = call["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "diff");
     let changes: Value = blocks.filter_map(|block| {
@@ -1354,27 +1435,61 @@ fn edit_row(call: &Value, absent: &HashSet<PathBuf>, ok: bool, cwd: &Path) -> (O
     (None, json!({ "tool": call["name"].as_str().unwrap_or("tool"), "changes": changes }))
 }
 
-pub(super) struct AcpProcess {
+pub(in crate::runtimes) struct AcpProcess {
     group: Mutex<AgentGroupGuard>,
     child: Mutex<Child>,
     pub link: Arc<Link>,
+    /// What the CLI reads at its start.
+    _files: Vec<(&'static str, LaunchFile)>,
+}
+
+/// A file that only this process's CLI reads, and that goes with it.
+pub(in crate::runtimes) struct LaunchFile(PathBuf);
+
+impl LaunchFile {
+    fn write(text: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(new_interaction_id("bosun-launch"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::io::Write::write_all(&mut options.open(&path)?, text.as_bytes())?;
+        Ok(Self(path))
+    }
+
+    pub(in crate::runtimes) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for LaunchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Dialect {
+    pub(in crate::runtimes) fn launch_files(&self) -> std::io::Result<Vec<(&'static str, LaunchFile)>> {
+        self.files.iter().map(|(option, text)| Ok((*option, LaunchFile::write(text)?))).collect()
+    }
 }
 
 impl AcpProcess {
-    pub(super) fn spawn(
+    pub(in crate::runtimes) fn spawn(
+        d: &'static Dialect,
         binary: &Path,
         cwd: &Path,
         thread_id: String,
-        hooks: Arc<StdMutex<AgyHooks>>,
+        hooks: Arc<StdMutex<AcpHooks>>,
         signal: Arc<Notify>,
         group: &AgentGroup,
         relaying: bool,
     ) -> Result<Self, AdapterError> {
-        let env = agy_launch_env_with_extra(&guard(&hooks).extras.extra_env);
-        // Only ever `acp`: `--dangerously-skip-permissions`, `--sandbox` and the like take the
-        // decision away from Bosun.
+        let env = (d.env)(&guard(&hooks).extras.extra_env);
         let mut cmd = Command::new(binary);
-        cmd.arg("acp")
+        let files = d.launch_files().map_err(|e| AdapterError::Io(d.id, e))?;
+        cmd.args(d.args)
+            .args(files.iter().flat_map(|(option, file)| [option.as_ref(), file.path().as_os_str()]))
             .current_dir(cwd)
             .env_clear()
             .envs(&env)
@@ -1383,12 +1498,13 @@ impl AcpProcess {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         AgentGroup::prepare(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| AdapterError::Io(RuntimeId::Agy, e))?;
+        let mut child = cmd.spawn().map_err(|e| AdapterError::Io(d.id, e))?;
         let group = Mutex::new(group.track(&child, &env));
-        let missing = || AdapterError::Unavailable(RuntimeId::Agy, "missing stdio".into());
+        let missing = || AdapterError::Unavailable(d.id, "missing stdio".into());
         let stdin = child.stdin.take().ok_or_else(missing)?;
         let stdout = child.stdout.take().ok_or_else(missing)?;
         let link = Arc::new(Link {
+            d,
             thread_id,
             cwd: cwd.to_path_buf(),
             runtime_gen: new_interaction_id("gen"),
@@ -1422,10 +1538,12 @@ impl AcpProcess {
             told_unasked: AtomicBool::new(false),
             silence: Default::default(),
             tool_changed: Notify::new(),
-            integrity: Default::default(),
+            integrity: StdMutex::new(GrantIntegrity::of(d.edits)),
             native: Default::default(),
+            windows: Default::default(),
+            repeating: AtomicBool::new(false),
             mode_changed: Notify::new(),
-            pinned: StdMutex::new(NATIVE_MODE),
+            pinned: StdMutex::new(d.modes.as_ref().map_or("", |modes| modes.asks)),
             offers_review: AtomicBool::new(false),
             session: Default::default(),
             version: Default::default(),
@@ -1440,7 +1558,7 @@ impl AcpProcess {
             while read_json_line(&mut stdout, &mut line).await.unwrap_or(false) {
                 match serde_json::from_slice(&line) {
                     Ok(frame) => reader.receive(frame).await,
-                    Err(_) => debug!("ignoring a line of agy acp that is not JSON"),
+                    Err(_) => debug!("ignoring a line of an ACP CLI that is not JSON"),
                 }
             }
             reader.alive.store(false, Ordering::SeqCst);
@@ -1450,10 +1568,10 @@ impl AcpProcess {
                 children.close_tools(None);
             }
         });
-        Ok(Self { group, child: Mutex::new(child), link })
+        Ok(Self { group, child: Mutex::new(child), link, _files: files })
     }
 
-    pub(super) async fn shutdown(&self) {
+    pub(in crate::runtimes) async fn shutdown(&self) {
         self.link.alive.store(false, Ordering::SeqCst);
         let mut child = self.child.lock().await;
         // A CLI that doesn't read may hold the lock on its input.

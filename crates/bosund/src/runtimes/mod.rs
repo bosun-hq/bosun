@@ -3,6 +3,7 @@
 
 mod agent_group;
 pub(crate) mod approval_display;
+pub mod acp;
 pub mod agy;
 pub(crate) mod billing;
 mod protected_paths;

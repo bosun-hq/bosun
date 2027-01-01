@@ -26,7 +26,7 @@ type Stamp = (SystemTime, u64);
 
 /// The images that a turn handed on, and what was there before it.
 #[derive(Default)]
-pub(super) struct Drawn {
+pub(in crate::runtimes) struct Drawn {
     root: PathBuf,
     session: String,
     before: HashMap<String, Stamp>,

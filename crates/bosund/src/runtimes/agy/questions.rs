@@ -9,12 +9,12 @@ use std::collections::HashSet;
 /// Bosun's conformance kit for it (protocol §10.5, Questions).
 pub(crate) const RELAYED_VERSIONS: &[&str] = &[];
 
-pub(super) const TOOL: &str = "ask_question";
-pub(super) const UNAVAILABLE: (&str, &str) = (
+pub(in crate::runtimes) const TOOL: &str = "ask_question";
+pub(in crate::runtimes) const UNAVAILABLE: (&str, &str) = (
     "agy_question_unavailable",
     "A question from Antigravity could not be shown; Bosun did not answer it for you",
 );
-pub(super) const SECRET: (&str, &str) = (
+pub(in crate::runtimes) const SECRET: (&str, &str) = (
     "agy_secret_unsupported",
     "A question from Antigravity reads as asking for a credential, so Bosun did not show or answer it",
 );
@@ -27,12 +27,12 @@ const MESSAGE_BYTES: usize = 4000;
 const TEXT_BYTES: usize = 1000;
 const OPTION_BYTES: usize = 512;
 const QUESTIONS_BYTES: usize = 64 * 1024;
-pub(super) const OPEN_CARDS: usize = 4;
+pub(in crate::runtimes) const OPEN_CARDS: usize = 4;
 
 type Notice = (&'static str, &'static str);
 
 #[derive(Debug, Clone)]
-pub(super) struct Question {
+pub(in crate::runtimes) struct Question {
     pub id: String,
     other_id: String,
     pub prompt: String,
@@ -42,12 +42,12 @@ pub(super) struct Question {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Form {
+pub(in crate::runtimes) struct Form {
     pub questions: Vec<Question>,
 }
 
 impl Form {
-    pub(super) fn to_question_defs(&self) -> Vec<QuestionDef> {
+    pub(in crate::runtimes) fn to_question_defs(&self) -> Vec<QuestionDef> {
         self.questions.iter().map(|q| QuestionDef {
             id: q.id.clone(),
             header: None,
@@ -61,7 +61,7 @@ impl Form {
     }
 
     /// The `content` of an `accept`: labels become the values of the form again.
-    pub(super) fn content(&self, answer: &BTreeMap<String, QuestionAnswerEntry>) -> Map<String, Value> {
+    pub(in crate::runtimes) fn content(&self, answer: &BTreeMap<String, QuestionAnswerEntry>) -> Map<String, Value> {
         let mut content = Map::new();
         for q in &self.questions {
             let Some(entry) = answer.get(&q.id) else { continue };
@@ -143,7 +143,7 @@ fn question(index: usize, choice: &Value, other: &Value) -> Option<Question> {
 }
 
 /// Reads a form. Anything outside the documented shape is refused as a whole.
-pub(super) fn parse_form(params: &Value) -> Option<Form> {
+pub(in crate::runtimes) fn parse_form(params: &Value) -> Option<Form> {
     only(params, &["sessionId", "toolCallId", "mode", "message", "requestedSchema"])?;
     let message = params["message"].as_str().filter(|text| is_shown(text, MESSAGE_BYTES, true))?;
     let schema = &params["requestedSchema"];
@@ -207,7 +207,7 @@ fn has_secret_key(value: &Value, depth: usize) -> bool {
     }
 }
 
-pub(super) fn is_secret_form(params: &Value) -> bool {
+pub(in crate::runtimes) fn is_secret_form(params: &Value) -> bool {
     is_native_secret_prompt(params)
         || params["message"].as_str().is_some_and(is_secret_text_heuristic)
         || asks_secret(params, 0)
@@ -245,7 +245,7 @@ struct Asked {
 
 /// The calls of the question tool. They get no row while their turn runs.
 #[derive(Default)]
-pub(super) struct Questions {
+pub(in crate::runtimes) struct Questions {
     asked: HashMap<String, Asked>,
     /// Calls of earlier turns, and those first reported outside one.
     seen: HashSet<String>,
@@ -253,7 +253,7 @@ pub(super) struct Questions {
 
 impl Questions {
     /// Whether this is a call of the question tool. Once one, always one.
-    pub(super) fn track(&mut self, tool: &str, call: &Value, in_turn: bool) -> bool {
+    pub(in crate::runtimes) fn track(&mut self, tool: &str, call: &Value, in_turn: bool) -> bool {
         if self.asked.contains_key(tool) || self.seen.contains(tool) {
             return true;
         }
@@ -268,14 +268,14 @@ impl Questions {
         true
     }
 
-    pub(super) fn noticed(&mut self, tool: Option<&str>, notice: Notice) {
+    pub(in crate::runtimes) fn noticed(&mut self, tool: Option<&str>, notice: Notice) {
         if let Some(asked) = tool.and_then(|tool| self.asked.get_mut(tool)) {
             asked.noticed.insert(notice.0);
         }
     }
 
     /// Decides what a form for `tool` becomes: a card, or the notice to write about it.
-    pub(super) fn form(
+    pub(in crate::runtimes) fn form(
         &mut self, tool: &str, call: Option<&Value>, params: &Value, accepting: bool, room: bool,
     ) -> Result<Form, Option<Notice>> {
         let mut asked = self.asked.get_mut(tool);
@@ -311,7 +311,7 @@ impl Questions {
     }
 
     /// What the turn shows of its question calls once it is over, without what they asked.
-    pub(super) fn present(&mut self, thread: &str, calls: &HashMap<String, Value>) -> Vec<TurnEvent> {
+    pub(in crate::runtimes) fn present(&mut self, thread: &str, calls: &HashMap<String, Value>) -> Vec<TurnEvent> {
         let mut shown = Vec::new();
         for (tool, asked) in std::mem::take(&mut self.asked) {
             let call = calls.get(&tool).unwrap_or(&Value::Null);
