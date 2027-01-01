@@ -13,7 +13,7 @@ const tables = [
   "key_commits", "account_settings", "account_settings_heads", "relay_blobs", "meta_checkpoints", "meta_checkpoint_pins",
   "meta_blob_reservations", "meta_blob_credits", "meta_blob_holds", "meta_usage",
   "thread_deletion_journal", "thread_purge_objects", "thread_purge_charges",
-  "push_registrations", "push_token_owners", "push_wake_dedupe",
+  "push_registrations", "push_token_owners", "push_wake_dedupe", "cloud_machines",
 ] as const;
 const required = [
   "relay_accounts", "relay_presence", "pair_burns", "records", "heads", "mailbox", "meta",

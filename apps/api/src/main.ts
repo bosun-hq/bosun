@@ -8,6 +8,7 @@ import { parseWebOriginsEnv } from "./cors.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
 import { parsePostgresPoolMax, parsePostgresPoolMode } from "./postgres.ts";
 import { loadPushServiceFromEnv } from "./push/service.ts";
+import { CLOUD_CONFIG_KEY, parseCloudTokens, type CloudConfigSource } from "./cloud-config.ts";
 import { startRelay, type RelayOptions } from "./server.ts";
 import { StoreIncompatibleError } from "./store.ts";
 import { BLOB_UPLOAD_PATH, s3BlobObjects } from "./blobs.ts";
@@ -138,6 +139,17 @@ const hereNowKey = await readSecretFile("BOSUN_API_HERENOW_KEY_FILE") ?? (Bun.en
 if (hereNowKey && !/^[A-Za-z0-9_-]{16,256}$/.test(hereNowKey)) throw new Error("BOSUN_API_HERENOW_KEY is not an API key of here.now");
 if (hereNowKey && !bucket) throw new Error("Websites on here.now require attachment storage (S3_BUCKET)");
 
+// Only an API that holds a token of Berth offers machines there. Who can have them is in its settings.
+const berthTokens = await readSecretFile("BOSUN_API_BERTH_TOKENS_FILE") ?? (Bun.env.BOSUN_API_BERTH_TOKENS?.trim() || undefined);
+const cloudTokens = berthTokens ? parseCloudTokens(berthTokens) : undefined;
+const cloudConfigFile = Bun.env.BOSUN_API_CLOUD_CONFIG_FILE?.trim();
+const { BERTH_CONFIG_URL: berthConfigUrl, BERTH_CONFIG_TOKEN: berthConfigToken } = Bun.env;
+const cloudConfig: CloudConfigSource | undefined = cloudConfigFile ? { file: cloudConfigFile }
+  : berthConfigUrl && berthConfigToken ? { url: berthConfigUrl, token: berthConfigToken } : undefined;
+if (cloudTokens && !cloudConfig) {
+  throw new Error(`Cloud machines need the settings "${CLOUD_CONFIG_KEY}" from Berth Config or BOSUN_API_CLOUD_CONFIG_FILE`);
+}
+
 const parsedApiOrigin = origin ? URL.parse(origin) : null;
 const allowLoopbackWebOrigins = dev || (parsedApiOrigin !== null && isRelayLoopback(parsedApiOrigin.hostname));
 const webOrigins = parseWebOriginsEnv(Bun.env.BOSUN_WEB_ORIGINS, { allowLoopbackHttp: allowLoopbackWebOrigins });
@@ -186,6 +198,9 @@ try {
     } : {}),
     ...(push && { push }),
     ...(hereNowKey && { websites: { apiKey: hereNowKey, log: (entry: Record<string, unknown>) => console.log(JSON.stringify(entry)) } }),
+    ...(cloudTokens && cloudConfig && {
+      cloudMachines: { tokens: cloudTokens, config: cloudConfig, log: (entry: Record<string, unknown>) => console.log(JSON.stringify(entry)) },
+    }),
     metaPrune,
     shutdownDelayMs: Number(shutdownDelay) * 1000,
     ...(maxConnections !== undefined && { maxConnections: Number(maxConnections) }),

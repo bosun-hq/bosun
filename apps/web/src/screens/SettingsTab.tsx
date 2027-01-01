@@ -30,6 +30,7 @@ import { ImportPage } from "../settings/ImportPage.tsx";
 import { StateDot } from "../settings/parts.tsx";
 import { PhoneVoiceGroup } from "../settings/VoiceSettings.tsx";
 import { canListen } from "../voice/microphone.ts";
+import { useSandboxes } from "../settings/CloudMachines.tsx";
 import { PrivacyPage } from "../settings/PrivacyPage.tsx";
 import { PhoneStorage } from "../settings/StoragePage.tsx";
 import { PhoneUsageAccess, usageAgents } from "../settings/UsageSourcesPage.tsx";
@@ -271,6 +272,9 @@ export function SettingsTab({
 
   const roster = useMachineRoster(source);
   const machines = roster.all;
+  const sandboxes = useSandboxes(source, subpage.kind === "root");
+  const inSandbox = (machine: Machine) => sandboxes?.devices.has(machine.id) ?? false;
+  const inSandboxes = roster.active.filter(inSandbox);
   const threads = source.threads();
   const devices = source.devices();
   const push = usePushNotifications(source, relayUrl, pushEnvOverride);
@@ -448,6 +452,17 @@ export function SettingsTab({
   const profile = source.account?.() ?? {};
   const demo = source.mode === "demo";
   const name = profile.name || profile.email?.split("@")[0]?.trim() || (demo ? "Demo" : "Bosun 账号");
+  const machineRow = (machine: Machine) => (
+    <button key={machine.id} type="button" className="settings-row settings-row--icon" data-testid={`settings-machine:${machine.id}`}
+      data-offline={!machine.online || undefined} onClick={() => onNavigate({ kind: "machine", machineId: machine.id })}>
+      <span className="settings-glyph"><Icon name={phoneGlyph(machine)} size={18} /></span>
+      <span className="settings-runtime">
+        <b>{machine.name}{machine.isLocal && <small data-testid={`settings-machine-local:${machine.id}`}>本机</small>}</b>
+        <span>{!machine.presenceUnknown && <StateDot on={machine.online} />}<span className="truncate">{machineLine(machine)}</span></span>
+      </span>
+      <Icon name="chevron-right" size={14} color="var(--helper)" />
+    </button>
+  );
   return (
     <SettingsPage testId="settings-tab" title="设置">
       <div className="settings-group">
@@ -465,17 +480,7 @@ export function SettingsTab({
       <Group label="机器" action={onOpenConnectMachine && machines.length > 0 && (
         <button type="button" data-testid="settings-connect-machine-btn" onClick={onOpenConnectMachine}>添加</button>
       )}>
-        {roster.active.map(machine => (
-          <button key={machine.id} type="button" className="settings-row settings-row--icon" data-testid={`settings-machine:${machine.id}`}
-            data-offline={!machine.online || undefined} onClick={() => onNavigate({ kind: "machine", machineId: machine.id })}>
-            <span className="settings-glyph"><Icon name={phoneGlyph(machine)} size={18} /></span>
-            <span className="settings-runtime">
-              <b>{machine.name}{machine.isLocal && <small data-testid={`settings-machine-local:${machine.id}`}>本机</small>}</b>
-              <span>{!machine.presenceUnknown && <StateDot on={machine.online} />}<span className="truncate">{machineLine(machine)}</span></span>
-            </span>
-            <Icon name="chevron-right" size={14} color="var(--helper)" />
-          </button>
-        ))}
+        {roster.active.filter(machine => !inSandbox(machine)).map(machineRow)}
         {machines.length === 0 && (
           <div className="settings-empty" data-testid="settings-machines-empty-guide">
             <b>还没有已连接的机器</b>
@@ -486,6 +491,8 @@ export function SettingsTab({
           </div>
         )}
       </Group>
+
+      {inSandboxes.length > 0 && <Group label="Sandbox">{inSandboxes.map(machineRow)}</Group>}
 
       {roster.inactive.length > 0 && (
         <Group label="已停用 / 已合并的旧设备" testId="inactive-machines-group">
