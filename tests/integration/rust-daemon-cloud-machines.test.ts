@@ -22,6 +22,10 @@ describe.skipIf(!hasRustDaemon)("cloud machines", () => {
     const env = (sandbox: string) => ({ PATH: process.env.PATH ?? "", HOME: join(dir, sandbox), BOSUN_HOME: join(dir, sandbox, "bosun"), XDG_RUNTIME_DIR: join(dir, sandbox) });
     berth.state.exec = async run => {
       runs.push(run);
+      // Berth starts the daemon together with the sandbox, so it runs before it has an account.
+      const daemon = Bun.spawn([RUST_BOSUND, "daemon"], { env: env(run.sandbox.id), stdin: "ignore", stdout: "ignore", stderr: process.env.DBG ? "inherit" : "ignore" });
+      cleanup.push(() => daemon.kill("SIGKILL"));
+      await Bun.sleep(1_500);
       const proc = Bun.spawn([RUST_BOSUND, ...run.argv.slice(1)], { env: env(run.sandbox.id), stdin: new Blob([run.stdin]), stdout: "pipe", stderr: "pipe" });
       cleanup.push(() => proc.kill("SIGKILL"));
       const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -63,8 +67,6 @@ describe.skipIf(!hasRustDaemon)("cloud machines", () => {
     expect(screens[0] + argv.join(" ")).not.toContain(ticket);
     expect(other.session.devices().filter(device => device.role === "machine")).toEqual([]);
 
-    const daemon = Bun.spawn([RUST_BOSUND, "daemon"], { env: env(sandbox.id), stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-    cleanup.push(() => daemon.kill("SIGKILL"));
     await waitUntil(() => mine.session.machines().some(machine => machine.online && machine.name === "云端 Claude Code"), 20_000, "machine online");
     const { machines: [cloud] } = (await mine.session.cloudMachines.list())!;
     expect(cloud).toEqual({ agent: "claude", name: "云端 Claude Code", state: "running", device: machines()[0]!.device });
