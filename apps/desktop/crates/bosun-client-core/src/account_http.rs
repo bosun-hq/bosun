@@ -243,6 +243,7 @@ pub struct AccountHttpClient {
 }
 
 /// Proves which device sent one `POST`, like `createDeviceHttpAuthHeader` in `packages/crypto/src/better-upload-client.ts`.
+#[allow(clippy::too_many_arguments)]
 fn device_authorization(
     origin: &str,
     path: &str,
@@ -250,9 +251,9 @@ fn device_authorization(
     device: &str,
     sign_seed: &[u8; 32],
     body: &[u8],
+    ts: i64,
+    nonce: &str,
 ) -> Result<String, AccountHttpError> {
-    let ts = chrono::Utc::now().timestamp_millis();
-    let nonce = bosun_crypto::b64u(&bosun_crypto::random_bytes::<24>());
     let digest = bosun_crypto::sha256(
         &bosun_crypto::canonical_bytes(&json!({
             "v": 0, "t": "http_device_auth", "origin": origin, "method": "POST", "path": path,
@@ -587,7 +588,9 @@ impl AccountHttpClient {
         body: &Value,
     ) -> Result<(u16, Value), AccountHttpError> {
         let body = body.to_string().into_bytes();
-        let authorization = device_authorization(&self.origin, path, account, device, sign_seed, &body)?;
+        let nonce = bosun_crypto::b64u(&bosun_crypto::random_bytes::<24>());
+        let ts = chrono::Utc::now().timestamp_millis();
+        let authorization = device_authorization(&self.origin, path, account, device, sign_seed, &body, ts, &nonce)?;
         let resp = self
             .http
             .post(self.endpoint(path)?)
@@ -798,4 +801,23 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
     let resp = ensure_success(resp).await?;
     let text = resp.text().await?;
     serde_json::from_str(&text).map_err(|e| AccountHttpError::InvalidJson(e.to_string()))
+}
+
+#[cfg(test)]
+mod signed_request_tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_request_is_what_the_typescript_clients_send() {
+        let expected = "Bosun-Device eyJ2IjowLCJhY2NvdW50IjoiYWNjdF9hIiwiZGV2aWNlIjoiZGV2X2EiLCJ0cyI6MTcwMDAwMDAwMDAwMCwibm9uY2UiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsInNpZyI6InRLTWxuaEc4QXJ1WGNqVnZkUHQ2UmpiaTd4X2F3SmZfYlF0ZUZibmgyS0Z4VUV3T2wteVR5V1l1ckVTcnA1LWpSd3dMMGcxRnJDUEZsZXZsS1hJd0NRIn0";
+        let nonce = "A".repeat(32);
+        let made = device_authorization(
+            "https://api.test", "/v0/cloud-machines", "acct_a", "dev_a", &[7; 32], br#"{"op":"list"}"#, 1_700_000_000_000, &nonce,
+        )
+        .unwrap();
+        let open = |header: &str| {
+            serde_json::from_slice::<Value>(&bosun_crypto::from_b64u(header.strip_prefix("Bosun-Device ").unwrap()).unwrap()).unwrap()
+        };
+        assert_eq!(open(&made), open(expected));
+    }
 }
