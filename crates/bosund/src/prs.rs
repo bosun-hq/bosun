@@ -1813,18 +1813,18 @@ mod tests {
             store.save_key(RuntimeId::Codex, Some((SecretBytes::new(key.into()), Some(gateway)))).unwrap();
             store.key_in_use(RuntimeId::Codex).unwrap()
         };
-        let first = save("key-1", "https://one.example.com");
-        let second = save("key-2", "https://two.example.com");
+        let first = save("sk-one", "https://one.example.com");
+        let second = save("sk-two", "https://two.example.com");
         // A process of the first address still has its arguments.
         assert!(!first.file.as_ref().unwrap().exists());
         let file = second.file.clone().unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"key-2");
+        assert_eq!(fs::read(&file).unwrap(), b"sk-two");
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 
         let reopened = MachinePreferencesStore::open(dir.path()).unwrap().key_in_use(RuntimeId::Codex).unwrap();
         let args = reopened.codex_args();
         assert_eq!(args, second.codex_args());
-        assert!(!args.concat().contains("key-2"));
+        assert!(!args.concat().contains("sk-two"));
         assert!(args.contains(&"model=\"m\\\"1\"".to_owned()), "{args:?}");
         assert!(args.last().unwrap().contains("base_url=\"https://two.example.com\""));
 
