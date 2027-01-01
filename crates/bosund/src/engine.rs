@@ -808,6 +808,7 @@ pub async fn start_daemon(
         "queue startup recovery complete"
     );
 
+    crate::artifact_replies::mark_waiting(&shared);
     settle_tasks_after_restart(&shared);
     crate::local_changes::watch_local_changes(
         Arc::clone(&projects),
@@ -8754,6 +8755,7 @@ async fn run_in_process_engine(
         }
         backfill_missing_workspace_record(&shared, &tid);
         crate::mode_defaults::record(&shared, &tid);
+        crate::artifact_replies::settle(&shared, &tid);
         let reconciled = shared.reconcile_orphaned_thread_items(&tid, "daemon_restarted", true);
         if reconciled > 0 {
             info!(
@@ -10335,6 +10337,7 @@ fn apply_opened_grant(
                 );
             }
             crate::mode_defaults::record(shared, &opened.scope);
+            crate::artifact_replies::settle(shared, &opened.scope);
             shared.seed_after_restart(&opened.scope);
             resume_thread_tasks(shared, &opened.scope);
         }
@@ -10351,6 +10354,7 @@ fn apply_opened_grant(
 fn settle_opened_thread(shared: &EngineShared, thread: &str) {
     backfill_missing_workspace_record(shared, thread);
     crate::mode_defaults::record(shared, thread);
+    crate::artifact_replies::settle(shared, thread);
     let reconciled = shared.reconcile_orphaned_thread_items(thread, "daemon_restarted", true);
     if reconciled > 0 {
         info!(%thread, reconciled, "reconciled orphaned waiting/running records after daemon restart");

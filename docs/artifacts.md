@@ -182,7 +182,7 @@ Bosun Artifacts 让运行在任意机器（macOS / Linux）上的 Agent（Claude
 
 Bosun 给每个会话的说明要求 Agent：做好给用户看的 HTML 页面、报告或静态站点后直接 `publish_artifact`，改动后用同一个 `id` 更新，不要另开本地服务器或只给 localhost 地址。
 
-账号存储里没有产物文件时，客户端用 `fs.readAttachment` 向生成它的机器读取（`docs/protocol.md` §5.6.5），机器随后补传。加入账号之前的线程，其产物随账号副本一起上传；旧版本漏传的，在机器下次连接时补传。
+账号存储里没有产物文件时，客户端用 `fs.readAttachment` 向生成它的机器读取（`docs/protocol.md` §5.6.5），机器随后补传。不超过 1 MiB 的产物，存储 1 秒内没有给出内容时也会同时问这台机器一次，先通过校验的那份生效。桌面端在生成它的电脑上直接读取后台服务留下的密文，不发请求。网页端从存储下载需要存储桶允许网页来源跨域读取（见 `apps/api/README.md`）。加入账号之前的线程，其产物随账号副本一起上传；旧版本漏传的，在机器下次连接时补传。
 
 > CLI `bosun artifact` 通过本机 `bosund` 私有 IPC（结合环境变量 `BOSUN_THREAD_ID` 与会话 token）执行；stdout 默认只打印 `artifactId` 一行方便脚本捕获，`--json` 输出完整元数据。所有子进程调用严守硬性规则 #5（argv 数组）。
 
@@ -266,3 +266,6 @@ NSH <WebView src="http://127.0.0.1:<port>/s/<token>/shell" incognito>
    - 发布进行中关闭对话框或面板不会丢失进度，再次打开可看到进行中或结果；失败按 `code` 给出下一步（同 digest 重试、重新预览、打开发布设置、到 here.now 检查），只显示端口的固定文案。
    - here.now API 密钥在「设置 › 发布网站」录入，存进本机安全凭据存储；连接账号时也加密存进账号设置，供自动发布使用。保存时只校验格式，发布时由 here.now 服务端验证；删除密钥不影响已发布的页面。
    - React 界面用同一套流程（`packages/client-core/src/models/website-publish.ts`）。整理文件、上传和密钥都在桌面端的 Rust 核心里（`bosun-client-core/src/website_publish.rs`），页面拿不到密钥，也拿不到上传链接。
+   - React 界面和 Rust 核心不要求自己的密钥。账户按这个顺序选：账号设置里的密钥、只存在这台电脑上的旧密钥、Bosun 的账户（`website_service.rs`，用设备签名请求 `/v0/websites`）。还没读到账号设置时不猜，自己的密钥被拒绝时也不换账户。关闭自动发布不影响手动发布。上面 `apps/client` 的旧界面仍只用本机密钥。
+   - 预览写明用的是谁的账户，只向服务端查询 `/v0/capabilities`。服务端没有启用网站、设备未登录或未被认可、网络不通、密钥被拒绝，各有自己的提示。发到 Bosun 账户的网站可以在同一个对话框里撤下；产物有了新版本、或改用自己的密钥之后，以前的网站仍列在那里，可以逐个撤下。删除产物不会撤下它。
+   - 连接账号后保存的密钥只存进账号设置，并清掉这台电脑上的旧密钥。

@@ -12,6 +12,7 @@ mod account_store;
 mod agent_session;
 pub mod approvals;
 pub mod artifacts;
+mod artifact_replies;
 mod automation_dispatch;
 pub mod browser_share;
 mod claude_transcript;

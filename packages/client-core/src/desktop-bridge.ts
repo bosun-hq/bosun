@@ -1463,7 +1463,8 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     }
     if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
-    } else if (data?.look !== undefined) {
+    } else if (data?.look !== undefined && action.kind !== "loadArtifactPreview") {
+      // The content of an artifact is in its answer, so it does not wait for what else changed in the app.
       await this.shows(data.look);
     }
     return data?.outcome ?? {};
@@ -3120,7 +3121,9 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     }
     if (current.previewHtml !== undefined || current.previewText !== undefined) return;
     const key = artifactPreviewKey(threadId, artifactId);
-    const inFlight = this.artifactPreviewLoads.get(key);
+    // A new version is another file, so it does not join the load of the one before.
+    const loadKey = `${key}:${current.version}`;
+    const inFlight = this.artifactPreviewLoads.get(loadKey);
     if (inFlight) return inFlight;
 
     const loadTask = (async () => {
@@ -3145,6 +3148,8 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       ) {
         return;
       }
+      // A late answer for an older version does not push out what is there.
+      if ((this.artifactPreviewCache.get(key)?.version ?? 0) > version) return;
       if (compiled) rememberSite(this.artifactSites, key, { version, archive, entry: compiled.entry });
       this.artifactPreviewCache.delete(key);
       this.artifactPreviewCache.set(key, html !== undefined ? { version, html } : { version, text: text! });
@@ -3156,11 +3161,11 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
       this.emit({ type: "thread", threadId });
     })();
 
-    this.artifactPreviewLoads.set(key, loadTask);
+    this.artifactPreviewLoads.set(loadKey, loadTask);
     try {
       await loadTask;
     } finally {
-      if (this.artifactPreviewLoads.get(key) === loadTask) this.artifactPreviewLoads.delete(key);
+      if (this.artifactPreviewLoads.get(loadKey) === loadTask) this.artifactPreviewLoads.delete(loadKey);
     }
   }
 

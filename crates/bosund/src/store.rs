@@ -1711,6 +1711,22 @@ impl QueueStore {
         Ok((rev, items))
     }
 
+    /// The newest row of the message `item`, whatever became of it, also from before messages had a `dedup_key`.
+    pub(crate) fn last_row_of(&self, thread_id: &str, item: &str) -> Result<Option<QueueItem>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at
+                 FROM message_queue WHERE thread_id = ?1 AND json_extract(payload_json, '$.item') = ?2
+                 ORDER BY queue_seq DESC LIMIT 1",
+                params![thread_id, item],
+                Self::map_row,
+            )
+            .optional()?)
+    }
+
     /// Finds the message `item`, also after it ran or was cancelled.
     pub(crate) fn find_message(&self, thread_id: &str, item: &str) -> Result<Option<QueueItem>, StoreError> {
         Ok(self

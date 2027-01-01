@@ -1515,6 +1515,10 @@ const META_FUTURE_MS: u64 = 5 * 60 * 1_000;
 const RESTORE_TIMELINE_MAX_ROWS: usize = 10_000;
 /// How long the account relay may take to answer a `blob_put` reservation.
 const BLOB_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the storage has for itself before the machine of a small artifact is asked too. Same values as the web
+/// client (`artifact-source.ts`).
+const STORAGE_HEAD_START: Duration = Duration::from_millis(1_000);
+const LATE_MACHINE_BYTES: usize = 1024 * 1024;
 /// `blob_commit` can copy the object server-side before it answers.
 const BLOB_COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Same bound as the TypeScript `BlobTransfer`: more than this many open exchanges is a bug.
@@ -2067,6 +2071,15 @@ impl FileReply {
         let mut result = self.result.take()?;
         result["file"]["data"] = json!(b64u(&content));
         Some(Ok(result))
+    }
+}
+
+/// Runs when it goes out of scope, so also when the future that holds it is dropped.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -8499,10 +8512,11 @@ impl ClientEngine {
             guard.pending_blob_exchanges.insert(id.clone(), tx);
             (relay_handle, guard.relay_thread_delete)
         };
-        let forget = |id: &str| {
+        // Also when the caller no longer waits.
+        let _forget = OnDrop(|| {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending_blob_exchanges.remove(id);
-        };
+            guard.pending_blob_exchanges.remove(&id);
+        });
 
         let mut frame = json!({ "v": 0, "t": op, "id": id });
         if let (Some(frame_map), Some(body_map)) = (frame.as_object_mut(), body.as_object()) {
@@ -8515,17 +8529,13 @@ impl ClientEngine {
             }
         }
         if relay_handle.send(RelayOutbound::Raw(frame)).await.is_err() {
-            forget(&id);
             return Err(BlobExchangeError::Closed);
         }
 
         let reply = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => return Err(BlobExchangeError::Closed),
-            Err(_) => {
-                forget(&id);
-                return Err(BlobExchangeError::Timeout);
-            }
+            Err(_) => return Err(BlobExchangeError::Timeout),
         };
         let kind = reply.get("t").and_then(Value::as_str).unwrap_or_default();
         if kind == "rejected" {
@@ -8637,21 +8647,91 @@ impl ClientEngine {
             size,
             storage_id: meta.storage_id.clone(),
         };
-        let plaintext = match self.download_blob(thread_id, &reference).await {
-            Ok(plaintext) => plaintext,
-            // The machine that made it may still have it.
-            Err(error @ EngineError::ArtifactLoad { .. }) => {
-                self.read_kept_artifact(thread_id, &meta.artifact, size).await.ok_or(error)?
+        let verified = |plaintext: Vec<u8>| {
+            if plaintext.len() == size && b64u(&sha256(&plaintext)) == meta.sha256 {
+                Ok(plaintext)
+            } else {
+                Err(artifact_error("integrity", "the content does not match the signed record"))
             }
-            Err(error) => return Err(error),
         };
-        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
-            return Err(artifact_error(
-                "integrity",
-                "the content does not match the signed record",
-            ));
+        let started = std::time::Instant::now();
+        // Durations and states only: neither names nor the link belong in the log.
+        let note = |source: &str, machine: &str| {
+            tracing::info!(source, machine, bytes = size, ms = started.elapsed().as_millis() as u64, "artifact read");
+        };
+        if let Some(plaintext) = self.read_own_copy(&reference).await.and_then(|bytes| verified(bytes).ok()) {
+            note("this_computer", "not_asked");
+            return Ok(plaintext);
         }
-        Ok(plaintext)
+
+        // The machine that made it may still have it. `None` when it gave nothing.
+        let from_machine = async {
+            Some(verified(self.read_kept_artifact(thread_id, &meta.artifact, size).await?))
+        };
+        let from_storage = async { verified(self.download_blob(thread_id, &reference).await?) };
+        tokio::pin!(from_machine, from_storage);
+        let in_time = if size <= LATE_MACHINE_BYTES {
+            tokio::time::timeout(STORAGE_HEAD_START, &mut from_storage).await.ok()
+        } else {
+            Some((&mut from_storage).await)
+        };
+        // The first verified answer wins. Dropping the other one ends its request.
+        let mut kept = None;
+        let slow = in_time.is_none();
+        let answer = match in_time {
+            Some(answer) => answer,
+            None => tokio::select! {
+                answer = &mut from_storage => answer,
+                copy = &mut from_machine => match copy {
+                    Some(Ok(plaintext)) => {
+                        note("machine", "storage_slow");
+                        return Ok(plaintext);
+                    }
+                    other => {
+                        kept = Some(other);
+                        from_storage.await
+                    }
+                },
+            },
+        };
+        match answer {
+            Ok(plaintext) => {
+                note("storage", if slow { "storage_slow" } else { "not_asked" });
+                Ok(plaintext)
+            }
+            Err(error @ EngineError::ArtifactLoad { .. }) => {
+                let copy = match kept {
+                    Some(copy) => copy,
+                    None => from_machine.await,
+                };
+                note(if matches!(copy, Some(Ok(_))) { "machine" } else { "none" }, "storage_failed");
+                // A damaged copy is worth more to know than a missing object.
+                copy.unwrap_or(Err(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The sealed file that the daemon of this computer kept after it uploaded it. Reading it asks nobody, so nothing
+    /// is uploaded again. It is opened and checked like a download.
+    async fn read_own_copy(&self, reference: &BlobReference) -> Option<Vec<u8>> {
+        let home = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.local_device_revoked || !is_blob_id(&reference.blob) {
+                return None;
+            }
+            guard.local_daemon_home.clone().or_else(editor::daemon_state_home)?
+        };
+        let path = home.join("blobs").join(format!("{}.enc", reference.blob));
+        let length = blob_ciphertext_bytes(reference.size).ok()?;
+        let reference = reference.clone();
+        tokio::task::spawn_blocking(move || {
+            let sealed = editor::read_owner_bytes(&path, length as u64)?;
+            open_blob(&reference, &sealed, false).ok()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn read_kept_artifact(&self, thread_id: &str, artifact: &str, size: usize) -> Option<Vec<u8>> {
@@ -9505,6 +9585,13 @@ impl ClientEngine {
             );
             (guard.identity.clone(), box_pk, relay_handle, checkpoint)
         };
+        // A command outside the outbox ends with whoever waits for it.
+        let _forget = (!persist_outbox).then(|| {
+            OnDrop(|| {
+                let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pending_cmd_acks.remove(&cmd_id);
+            })
+        });
         let cleanup_failed = |cmd_id: &str| {
             {
                 let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -9553,7 +9640,7 @@ impl ClientEngine {
         }
 
         match tokio::time::timeout(ack_timeout, rx).await {
-            Ok(Ok(Ok(result_body))) => Ok((cmd_id, result_body)),
+            Ok(Ok(Ok(result_body))) => Ok((cmd_id.clone(), result_body)),
             Ok(Ok(Err(failure))) => {
                 cleanup_failed(&cmd_id);
                 Err(match failure {

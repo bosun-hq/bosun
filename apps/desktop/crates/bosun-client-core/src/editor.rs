@@ -1288,6 +1288,17 @@ fn run_directory() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn read_owner_file(path: &Path, max_bytes: u64) -> Option<String> {
+    String::from_utf8(read_owner(path, |length| length <= max_bytes)?).ok()
+}
+
+/// Reads a file of exactly `length` bytes that belongs to this user and that nobody else may write.
+#[cfg(unix)]
+pub(crate) fn read_owner_bytes(path: &Path, length: u64) -> Option<Vec<u8>> {
+    read_owner(path, |actual| actual == length)
+}
+
+#[cfg(unix)]
+fn read_owner(path: &Path, fits: impl Fn(u64) -> bool) -> Option<Vec<u8>> {
     let uid = unsafe { libc::getuid() };
     let file = OpenOptions::new()
         .read(true)
@@ -1299,17 +1310,22 @@ fn read_owner_file(path: &Path, max_bytes: u64) -> Option<String> {
         || meta.uid() != uid
         || meta.nlink() != 1
         || meta.mode() & 0o022 != 0
-        || meta.len() > max_bytes
+        || !fits(meta.len())
     {
         return None;
     }
-    let mut text = String::new();
-    file.take(max_bytes + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= max_bytes).then_some(text)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
+    fits(bytes.len() as u64).then_some(bytes)
 }
 
 #[cfg(not(unix))]
 fn read_owner_file(_path: &Path, _max_bytes: u64) -> Option<String> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_owner_bytes(_path: &Path, _length: u64) -> Option<Vec<u8>> {
     None
 }
 

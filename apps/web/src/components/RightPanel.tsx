@@ -23,6 +23,7 @@ import { ArtifactKindGlyph, ArtifactPreviewPane } from "./ArtifactPreviewPane.ts
 import { Icon } from "./Icon.tsx";
 import { GitHubTab, PANEL_VIEWS, type PanelContext, type PanelView } from "./panel-views.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import type { ArtifactLoads } from "../state/artifact-loads.ts";
 import { useStoredState } from "./useStoredState.ts";
 import "../styles/right-panel.css";
 
@@ -243,8 +244,7 @@ export type RightPanelProps = Omit<PanelContext, "openTabs"> & {
   /** Changes when a tab was asked for again, to bring it into view. */
   revealKey?: number;
   resolveArtifact?: (tab: { threadId: ThreadId; artifactId: string }) => ArtifactItem | undefined;
-  artifactLoadState?: (threadId: ThreadId, artifactId: string) => { loading: boolean; error: string | null };
-  onRetryArtifactLoad?: (threadId: ThreadId, artifactId: string) => void;
+  artifactLoads?: ArtifactLoads;
   onOpenPublishSettings?: () => void;
   renderChildPane?: (child: { threadId: ThreadId }) => React.ReactNode;
   /** Opens a subtask's thread in the main column. */
@@ -253,7 +253,7 @@ export type RightPanelProps = Omit<PanelContext, "openTabs"> & {
 
 /** The panel beside a thread (`apps/client/src/ui/SplitPane.tsx`): closable tabs, or 打开面板 while no tab shows. */
 export function RightPanel({
-  layout, onChange, drawer = false, theme = "light", revealKey, resolveArtifact, artifactLoadState, onRetryArtifactLoad, onOpenPublishSettings, renderChildPane, onPromote, ...rest
+  layout, onChange, drawer = false, theme = "light", revealKey, resolveArtifact, artifactLoads, onOpenPublishSettings, renderChildPane, onPromote, ...rest
 }: RightPanelProps) {
   const panel = useRef<HTMLElement>(null);
   const [width, setWidth] = useStoredState("bosun.web.right-panel-width.v1", DEFAULT_PANEL_WIDTH, isWidth);
@@ -287,7 +287,6 @@ export function RightPanel({
       const item = resolveArtifact
         ? resolveArtifact(tab)
         : rest.snapshot.items.find((i): i is ArtifactItem => threadId === rest.snapshot.summary.id && i.kind === "artifact" && i.id === artifactId);
-      const state = artifactLoadState?.(threadId, artifactId);
       const external = rest.onOpenArtifactExternal;
       return (
         <div className="bosun-split-pane__artifact-host" data-testid="artifact-right-pane" data-artifact-thread={threadId}>
@@ -295,11 +294,9 @@ export function RightPanel({
             item={item}
             fallbackTitle={tab.title}
             theme={theme}
-            loading={state?.loading ?? false}
-            loadError={state?.error ?? null}
             source={rest.source}
             threadId={threadId}
-            {...(onRetryArtifactLoad ? { onRetryLoad: () => onRetryArtifactLoad(threadId, artifactId) } : {})}
+            {...(artifactLoads ? { loads: artifactLoads } : {})}
             onOpenPublishSettings={onOpenPublishSettings}
             onClose={() => close(tabKey(tab))}
             {...(external && item?.state === "active" ? { onOpenExternal: () => external(threadId, artifactId) } : {})}

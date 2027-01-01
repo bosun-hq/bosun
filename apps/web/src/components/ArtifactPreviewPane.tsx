@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import { FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert } from "lucide-react";
 import { formatBytes, publishOffered, type ArtifactItem, type BosunDataSource, type ThreadId } from "@bosun/client-core";
 import type { ReplyStatus } from "../artifact/bridge.ts";
@@ -6,6 +6,7 @@ import { exportArtifact } from "../artifact/export.ts";
 import { openArtifactInSafeNewTab } from "../artifact/new-tab.ts";
 import { mobileShell } from "../mobile/shell.ts";
 import { forgetAnnotations } from "../state/annotations.ts";
+import type { ArtifactLoads } from "../state/artifact-loads.ts";
 import { forgetKept } from "../state/artifact-storage.ts";
 import { AnnotatedFrame } from "./AnnotatedFrame.tsx";
 import { ArtifactFrame } from "./ArtifactFrame.tsx";
@@ -101,8 +102,9 @@ export function ArtifactPreviewPane({
   fallbackTitle,
   theme = "light",
   mobile = false,
-  loading = false,
-  loadError = null,
+  loading: isLoading = false,
+  loadError: failure = null,
+  loads,
   source,
   threadId,
   onRetryLoad,
@@ -116,6 +118,8 @@ export function ArtifactPreviewPane({
   mobile?: boolean;
   loading?: boolean;
   loadError?: string | null;
+  /** With `threadId`: loads the content while the preview is on the screen, in place of the three props around it. */
+  loads?: ArtifactLoads | undefined;
   /** With `threadId`: the page can send messages, and the artifact can be saved and deleted. */
   source?: BosunDataSource | undefined;
   threadId?: ThreadId | undefined;
@@ -148,16 +152,15 @@ export function ArtifactPreviewPane({
   const canOpenTab = !onOpenExternal && !mobileShell() && (html !== undefined || text !== undefined);
   const openLabel = canOpenNativeExternal ? "在系统浏览器打开" : "在新标签打开";
 
-  // A new version arrives without its content.
-  const asked = useRef<string>(undefined);
-  const version = item && `${item.id}:${item.version}`;
+  const load = item && threadId ? loads?.state(threadId, item) : undefined;
+  const loading = load?.loading ?? isLoading;
+  const loadError = load?.error ?? failure;
+  const retry = item && threadId && loads ? () => loads.load(threadId, item.id) : onRetryLoad;
   const bare = isActive && html === undefined && text === undefined;
+  // A new version arrives without its content, and a lost connection comes back.
   useLayoutEffect(() => {
-    if (!bare || loading || asked.current === version) return;
-    const failed = loadError && asked.current === undefined;
-    asked.current = version;
-    if (!failed) onRetryLoad?.();
-  }, [bare, loading, version]);
+    if (bare && !loading && threadId) loads?.show(threadId, item.id);
+  }, [bare, loading, loadError, loads?.show, threadId, item?.id, item?.version, load?.recovery]);
 
   const forget = () => {
     setReply(undefined);
@@ -191,7 +194,7 @@ export function ArtifactPreviewPane({
   };
   const reload = () => {
     forget();
-    if (html === undefined && text === undefined) onRetryLoad?.();
+    if (html === undefined && text === undefined) retry?.();
     setReloads(n => n + 1);
   };
 
@@ -335,15 +338,15 @@ export function ArtifactPreviewPane({
             <div className="bosun-artifact-pane__empty-icon">
               <ShieldAlert size={20} strokeWidth={1.8} />
             </div>
-            <div className="bosun-artifact-pane__empty-title">无法加载产物预览</div>
-            <div className="bosun-artifact-pane__empty-desc">{loadError}</div>
+            <div className="bosun-artifact-pane__empty-title">{load?.waiting ? "正在等待连接恢复" : "无法加载产物预览"}</div>
+            <div className="bosun-artifact-pane__empty-desc">{load?.waiting ? "未连接中继，连接恢复后会自动加载。" : loadError}</div>
             <div style={{ display: "inline-flex", gap: 8, marginTop: 4 }}>
-              {onRetryLoad && (
+              {retry && (
                 <button
                   type="button"
                   className="btn btn--secondary btn--sm"
                   data-testid="artifact-preview-retry"
-                  onClick={onRetryLoad}
+                  onClick={retry}
                 >
                   重试
                 </button>
