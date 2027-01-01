@@ -72,6 +72,7 @@ export * from "./draft-store.ts";
 export * from "./models/quotes.ts";
 export * from "./web-account.ts";
 export * from "./login-methods.ts";
+export * from "./cloud-machines.ts";
 export * from "./web-session-auth.ts";
 export * from "./thread-mover.ts";
 export * from "./live-session.ts";

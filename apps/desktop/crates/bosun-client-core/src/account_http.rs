@@ -242,6 +242,32 @@ pub struct AccountHttpClient {
     http: Client,
 }
 
+/// Proves which device sent one `POST`, like `createDeviceHttpAuthHeader` in `packages/crypto/src/better-upload-client.ts`.
+fn device_authorization(
+    origin: &str,
+    path: &str,
+    account: &str,
+    device: &str,
+    sign_seed: &[u8; 32],
+    body: &[u8],
+) -> Result<String, AccountHttpError> {
+    let ts = chrono::Utc::now().timestamp_millis();
+    let nonce = bosun_crypto::b64u(&bosun_crypto::random_bytes::<24>());
+    let digest = bosun_crypto::sha256(
+        &bosun_crypto::canonical_bytes(&json!({
+            "v": 0, "t": "http_device_auth", "origin": origin, "method": "POST", "path": path,
+            "account": account, "device": device, "ts": ts, "nonce": nonce,
+            "bodySha256": bosun_crypto::b64u(&bosun_crypto::sha256(body)),
+        }))
+        .map_err(|e| AccountHttpError::InvalidJson(e.to_string()))?,
+    );
+    let proof = json!({
+        "v": 0, "account": account, "device": device, "ts": ts, "nonce": nonce,
+        "sig": bosun_crypto::b64u(&bosun_crypto::ed25519_sign(sign_seed, &digest)),
+    });
+    Ok(format!("Bosun-Device {}", bosun_crypto::b64u(proof.to_string().as_bytes())))
+}
+
 impl AccountHttpClient {
     pub fn new(base_url: &str) -> Result<Self, AccountHttpError> {
         let parsed =
@@ -549,6 +575,33 @@ impl AccountHttpClient {
             .await?;
         ensure_success(resp).await?;
         Ok(())
+    }
+
+    /// Posts one JSON body that this device signed (`Authorization: Bosun-Device …`), and answers the status with what came back.
+    pub async fn post_signed(
+        &self,
+        path: &str,
+        account: &str,
+        device: &str,
+        sign_seed: &[u8; 32],
+        body: &Value,
+    ) -> Result<(u16, Value), AccountHttpError> {
+        let body = body.to_string().into_bytes();
+        let authorization = device_authorization(&self.origin, path, account, device, sign_seed, &body)?;
+        let resp = self
+            .http
+            .post(self.endpoint(path)?)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .header(header::AUTHORIZATION, authorization)
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        // A server without the route answers with something else than JSON.
+        Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
     }
 
     /// `/v0/account/login-methods{operation}`: `GET` without an operation, `POST` with one.

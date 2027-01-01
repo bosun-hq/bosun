@@ -105,6 +105,7 @@ mod local_machine;
 mod local_sign_out;
 mod handover;
 mod local_use;
+mod cloud_machines;
 mod login_methods;
 mod machine_invite;
 mod publish_website;
@@ -737,6 +738,11 @@ pub enum ClientAction {
     },
     /// Asks the account service once whether the pending browser sign-in has finished.
     PollOAuthSignIn,
+    /// One request about the machines that the server rents for this account; see `engine/cloud_machines.rs`.
+    CloudMachines {
+        operation: String,
+        agent: Option<String>,
+    },
     /// One request about the account's sign-in methods; see `engine/login_methods.rs`.
     LoginMethods {
         operation: String,
@@ -1210,6 +1216,9 @@ impl std::fmt::Debug for ClientAction {
                 .field("provider", provider)
                 .finish(),
             Self::PollOAuthSignIn => f.write_str("PollOAuthSignIn"),
+            Self::CloudMachines { operation, agent } => {
+                f.debug_struct("CloudMachines").field("operation", operation).field("agent", agent).finish()
+            }
             Self::LoginMethods { operation, .. } => {
                 f.debug_struct("LoginMethods").field("operation", operation).finish_non_exhaustive()
             }
@@ -1434,6 +1443,11 @@ pub enum ActionOutcome {
     },
     /// The user has not finished authorizing in the browser yet; poll again.
     OAuthPending,
+    /// The server's answer about cloud machines.
+    CloudMachines {
+        status: u16,
+        body: Value,
+    },
     /// The account service's answer about sign-in methods.
     LoginMethods {
         status: u16,
@@ -6622,6 +6636,7 @@ impl ClientEngine {
 
             ClientAction::PollOAuthSignIn => self.poll_oauth_sign_in().await,
 
+            ClientAction::CloudMachines { operation, agent } => self.cloud_machines(&operation, agent.as_deref()).await,
             ClientAction::LoginMethods { operation, body } => self.login_methods(&operation, body).await,
 
             ClientAction::ReopenOAuthSignIn => {

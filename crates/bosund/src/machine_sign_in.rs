@@ -49,6 +49,14 @@ pub(crate) async fn verify_email(relay: &ParsedRelayUrl, device: &str, email: &s
     SignedIn::parse(&post(relay, "/v0/machine-sign-in/email/verify", &body, None).await?)
 }
 
+/// Uses up the one-time ticket that the account service gave to a machine it made.
+pub(crate) async fn redeem_ticket(relay: &ParsedRelayUrl, device: &str, ticket: &str) -> Result<SignedIn> {
+    if !is_token(ticket) {
+        return Err(PairError::invalid("invalid sign-in ticket"));
+    }
+    SignedIn::parse(&post(relay, "/v0/machine-sign-in/ticket", &json!({ "device": device, "ticket": ticket }), None).await?)
+}
+
 /// Shows a code to enter in a browser, then waits until it was.
 pub(crate) async fn in_browser(relay: &ParsedRelayUrl, device: &str, out: impl Fn(&str)) -> Result<SignedIn> {
     let start = post(relay, "/v0/machine-sign-in/start", &json!({ "device": device }), None).await?;

@@ -1,4 +1,4 @@
-import { canonicalBytes, sealBox, sha256, type BlobReference } from "@bosun/crypto";
+import { canonicalBytes, createDeviceHttpAuthHeader, sealBox, sha256, type BlobReference } from "@bosun/crypto";
 import {
   BlobIntegrityError,
   BlobNetworkError,
@@ -242,6 +242,7 @@ import type {
   WorkspaceFileDiff,
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
+import { CLOUD_MACHINES_PATH, cloudMachinesPort, type CloudMachinesPort } from "./cloud-machines.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
 import { MachineChanges, reachableMachine, readMachineReport } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
@@ -1738,6 +1739,23 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
   usageCalendar(filter: Omit<UsageFilter, "range">): UsageCalendarDay[] {
     return usageCalendar(this.machines(), filter, Date.now());
   }
+
+  readonly cloudMachines: CloudMachinesPort = cloudMachinesPort(async request => {
+    if (!this.device) throw new Error("这台设备还没有登录。");
+    const body = new TextEncoder().encode(JSON.stringify(request));
+    const response = await (this.fetchImpl ?? fetch)(this.httpOrigin + CLOUD_MACHINES_PATH, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: await createDeviceHttpAuthHeader({
+          account: this.accountId, device: this.device.device, sign: this.device.sign.seed,
+          method: "POST", path: CLOUD_MACHINES_PATH, origin: this.httpOrigin, body,
+        }),
+      },
+      body,
+    });
+    return { status: response.status, body: await response.json().catch(() => null) };
+  });
 
   private profile: AccountProfile | undefined;
   readonly loginMethods: LoginMethodsPort = loginMethodsPort({

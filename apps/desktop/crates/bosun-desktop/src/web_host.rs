@@ -710,6 +710,7 @@ async fn serve_html_entry(
         "keepAwake": cfg!(target_os = "macos"),
         "uninstall": has_local_service(),
         "websitePublishing": true,
+        "cloudMachines": true,
         "folderChooser": ctx.folder_chooser.load(Ordering::Acquire),
         "version": env!("CARGO_PKG_VERSION"),
         "build": bundle_build(),
@@ -1339,6 +1340,10 @@ enum DesktopBridgeAction {
     LoginMethods {
         operation: String,
         body: Option<Value>,
+    },
+    CloudMachines {
+        operation: String,
+        agent: Option<String>,
     },
     #[serde(rename = "reopenOAuthSignIn")]
     ReopenOAuthSignIn,
@@ -2186,6 +2191,7 @@ async fn handle_bridge_action(
             provider,
         },
         DesktopBridgeAction::PollOAuthSignIn => ClientAction::PollOAuthSignIn,
+        DesktopBridgeAction::CloudMachines { operation, agent } => ClientAction::CloudMachines { operation, agent },
         DesktopBridgeAction::LoginMethods { operation, body } => ClientAction::LoginMethods { operation, body },
         DesktopBridgeAction::ReopenOAuthSignIn => ClientAction::ReopenOAuthSignIn,
         DesktopBridgeAction::CancelOAuthSignIn => ClientAction::CancelOAuthSignIn,
@@ -2548,6 +2554,7 @@ async fn handle_bridge_action(
                     "expiresAtMs": expires_at_ms,
                 }),
                 ActionOutcome::OAuthPending => json!({ "kind": "oauthPending" }),
+                ActionOutcome::CloudMachines { status, body } => json!({ "kind": "cloudMachines", "status": status, "body": body }),
                 ActionOutcome::LoginMethods { status, body, retry_after } => json!({
                     "kind": "loginMethods", "status": status, "body": body, "retryAfter": retry_after,
                 }),

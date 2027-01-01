@@ -5,6 +5,7 @@ import type { RetryOffer } from "./models/task-offers.ts";
 import type { ArtifactReply, ArtifactReplyReceipt } from "./models/artifact-actions.ts";
 import type { SubtaskMoves } from "./models/reassign.ts";
 import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
+import type { CloudMachinesPort } from "./cloud-machines.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
@@ -1373,6 +1374,8 @@ export interface BosunDataSource {
   account?(): AccountProfile;
   /** Lists and changes the ways to sign in. Absent where nobody signed in. */
   readonly loginMethods?: LoginMethodsPort | undefined;
+  /** Machines that the server rents for this account. Absent without an account. */
+  readonly cloudMachines?: CloudMachinesPort | undefined;
   /** The account's own S3 storage. Absent where this client can't change it. */
   readonly storage?: UserS3StoragePort | undefined;
   /** Publishes artifacts as public websites. Only in the desktop app. */

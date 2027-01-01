@@ -79,6 +79,8 @@ interface Services {
     abort(req: Request, ip: string): Promise<Response>;
   };
   webPushPublicKey?: string;
+  /** The machine and account of a one-time ticket that this server gave to a machine it made (`cloud-machines.ts`). */
+  redeemCloudTicket?(ticket: unknown, device: string): Promise<{ id: string; account: string } | undefined>;
   /** Shares sign-in state and limits with the other replicas. `withAccount` must then hold the shared account turn. */
   cluster?: Cluster;
   now(): number;
@@ -1481,6 +1483,24 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return json(issued);
   }
 
+  /** A machine that this server made signs in with the ticket it was given. */
+  async function handleMachineTicket(req: Request, clientIp: string): Promise<Response> {
+    if (options.rateLimit !== false && !await charge(loginRequests, clientIp)) return throttled(2);
+    const body = await smallJson(req, "application/json", 512);
+    if (typeof body !== "object") return reject("invalid", 400);
+    let raw: unknown;
+    try { raw = JSON.parse(body.text); } catch { return reject("invalid", 400); }
+    if (!raw || typeof raw !== "object" || Object.keys(raw).length !== 2) return reject("invalid", 400);
+    const { ticket, device } = raw as Record<string, unknown>;
+    if (!isDeviceId(device)) return reject("invalid", 400);
+    const machine = await services.redeemCloudTicket?.(ticket, device);
+    const account = machine && await relayAccount(store, machine.account);
+    if (!account || account.disabled) return reject("expired", 410);
+    // Machines of one host share an address, so each counts by itself.
+    const issued = await machineAuth.issueDirect(account.accountId, account.userId, device, "cloud:" + machine.id);
+    return issued.error ? reject(issued.error, issued.status) : json(issued);
+  }
+
   const machinePairLanding = () => oauthPage({
     title: "在 Bosun 中打开此链接",
     detail: "请使用手机上的 Bosun 应用扫描终端里的二维码完成机器添加，或在终端按回车改用账号登录。",
@@ -1602,6 +1622,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (req.method === "POST" && (path === "/v0/machine-sign-in/email/start" || path === "/v0/machine-sign-in/email/verify")) {
       return handleMachineEmailSignIn(req, path, clientIp);
     }
+    if (req.method === "POST" && path === "/v0/machine-sign-in/ticket") return handleMachineTicket(req, clientIp);
     if (req.method === "POST" && (path === "/v0/machine-sign-in/start" || path === "/v0/machine-sign-in/poll")) {
       const body = await smallJson(req);
       try {

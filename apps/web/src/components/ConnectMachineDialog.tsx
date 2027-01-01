@@ -34,6 +34,7 @@ import {
 import { ProtocolError } from "@bosun/protocol";
 import { BottomSheet, SegmentedControl, StatusDot } from "./Primitives.tsx";
 import { ActionButton } from "./kit.tsx";
+import { CloudMachines } from "../settings/CloudMachines.tsx";
 
 type OnboardingStage =
   | { kind: "idle" }
@@ -864,6 +865,8 @@ export function ConnectMachineDialog({
           </div>
         </div>
       )}
+
+      {showSetupControls && <CloudMachines source={source} />}
 
       {/* Footer actions (when not in dedicated SAS/Confirm/Paired action bars) */}
       {stage.kind !== "sas" && stage.kind !== "confirm" && stage.kind !== "paired" && (

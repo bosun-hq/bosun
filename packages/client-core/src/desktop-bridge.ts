@@ -184,6 +184,7 @@ import type { EditorHost, EditorPort } from "./editors.ts";
 import { DesktopDirect, type DesktopDirectEvent } from "./desktop-direct.ts";
 import type { TerminalTransport } from "./terminal.ts";
 import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
+import { cloudMachinesPort, type CloudMachinesPort } from "./cloud-machines.ts";
 import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
 export interface DesktopBridgeConfig {
@@ -202,6 +203,8 @@ export interface DesktopBridgeConfig {
   /** The host can keep files in the account's own S3 bucket. */
   readonly storage?: boolean;
   readonly websitePublishing?: boolean;
+  /** The host can ask the server for cloud machines. */
+  readonly cloudMachines?: boolean;
   /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
   readonly directMessages?: boolean;
   /** The host can keep this computer awake. */
@@ -2638,6 +2641,15 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     close: () => void this.dispatchAction({ kind: "loginMethods", operation: "close" }).catch(() => {}),
     seen: list => this.remember(profileOf(list)),
   });
+
+  private readonly cloudPort = cloudMachinesPort(async ({ op, agent }) => {
+    const { status, body } = await this.dispatchAction({ kind: "cloudMachines", operation: op, agent: agent ?? null });
+    return { status: Number(status), body };
+  });
+
+  get cloudMachines(): CloudMachinesPort | undefined {
+    return this.config.cloudMachines && this.accountId && !this.isDemo() ? this.cloudPort : undefined;
+  }
 
   get loginMethods(): LoginMethodsPort | undefined {
     return this.accountId && !this.isDemo() ? this.loginPort : undefined;

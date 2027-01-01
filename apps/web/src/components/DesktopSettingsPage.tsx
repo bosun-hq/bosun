@@ -21,6 +21,7 @@ import { PublishPage } from "../settings/PublishPage.tsx";
 import { StoragePage } from "../settings/StoragePage.tsx";
 import { StateDot } from "../settings/parts.tsx";
 import { MachinePage } from "../settings/MachinePage.tsx";
+import { CloudMachines } from "../settings/CloudMachines.tsx";
 import { ChatPage } from "../settings/ChatPage.tsx";
 import { GeneralPage } from "../settings/GeneralPage.tsx";
 import { NotificationsPage } from "../settings/NotificationsPage.tsx";
@@ -658,6 +659,7 @@ export function DesktopSettingsPage({
                     </div>
                   </SettingSection>
                 ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} onOpenProjects={() => setSection("projects")} />}
+                <CloudMachines source={source} />
               </div>
             )}
 
