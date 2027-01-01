@@ -238,7 +238,7 @@ function spawnReason(reason: string, nameOf: MachineNameOf): string | undefined 
     case "previously_declined_retry":
       return "之前拒绝过这个任务";
     case "profile_consent_required":
-      return "Antigravity 可能不经询问就运行命令或修改文件";
+      return "它可能不经询问就运行命令或修改文件";
     case "explicit_confirmation_required":
       return "需要你确认";
     default:

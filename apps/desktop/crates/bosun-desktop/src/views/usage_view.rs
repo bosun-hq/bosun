@@ -1225,6 +1225,8 @@ fn day_val(d: &bosun_client_core::UsageDayPoint, rt: RuntimeId, is_cost: bool) -
         (RuntimeId::Claude, false) => d.claude_tokens as f64,
         (RuntimeId::Codex, false) => d.codex_tokens as f64,
         (RuntimeId::Agy, false) => d.agy_tokens as f64,
+        // The days have no columns for the others. The web page shows their usage.
+        (RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin, _) => 0.0,
     }
 }
 

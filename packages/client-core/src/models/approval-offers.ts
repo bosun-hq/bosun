@@ -1,3 +1,4 @@
+import { isProfileRuntime } from "@bosun/protocol";
 import type { ApprovalDecision, ApprovalItem, ApprovalReceipt, ApprovalScopeName } from "../types.ts";
 
 const SCOPES: readonly ApprovalScopeName[] = ["session", "project", "machine"];
@@ -17,8 +18,8 @@ export function approvalOffers(data: Record<string, unknown>): Pick<ApprovalItem
     ...(session ? {} : { onceOnly: true }),
     scopes,
     ...(choices?.includes("cancel") ? { canStopTurn: true as const } : {}),
-    // Codex and Antigravity take only a choice. Where the machine can, it sends the words as the next message.
-    ...(native?.provider !== "codex" && native?.provider !== "agy" ? {} : { declineNote: action?.declineFeedback === "next_turn" ? "next_turn" as const : "none" as const }),
+    // Codex and the agents with a profile take only a choice. Where the machine can, it sends the words as the next message.
+    ...(native?.provider !== "codex" && !isProfileRuntime(native?.provider) ? {} : { declineNote: action?.declineFeedback === "next_turn" ? "next_turn" as const : "none" as const }),
   };
 }
 

@@ -933,7 +933,7 @@ fn build_tool_catalog() -> Value {
     let spawn_task_props = json!({
         "target": { "type": "string", "description": "Target machine device ID (from list_targets or orchestration prompt)." },
         "project": { "type": "string", "description": "Registered project ID on target machine." },
-        "runtime": { "type": "string", "enum": ["codex", "claude", "agy"], "description": "Runtime ID to execute this child task." },
+        "runtime": { "type": "string", "enum": RuntimeId::ALL, "description": "Runtime ID to execute this child task." },
         "text": { "type": "string", "description": "Clear instruction for the child agent." },
         "model": { "type": "string", "description": "Optional model override. Without it, a task on this machine and runtime uses the current model and effort of this thread." },
         "mode": { "type": "string", "enum": ["read_only", "approval_required", "auto", "auto_edit", "full_access"], "description": "Optional permission mode." },
@@ -1090,7 +1090,7 @@ fn build_tool_catalog() -> Value {
                     "task": id(),
                     "target": { "type": "string", "description": "Another machine. Needs project." },
                     "project": { "type": "string" },
-                    "runtime": { "type": "string", "enum": ["codex", "claude", "agy"] },
+                    "runtime": { "type": "string", "enum": RuntimeId::ALL },
                     "model": { "type": "string" },
                     "text": { "type": "string", "description": "Replaces the original text." },
                     "mode": { "type": "string", "enum": ["read_only", "approval_required", "auto", "auto_edit", "full_access"] },

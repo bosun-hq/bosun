@@ -3,12 +3,10 @@
 // the text. What a machine does not report is left out or named as unknown, never guessed.
 import type { Machine, MachineId, RuntimeId, RuntimeLabel, RuntimeSummary } from "../types.ts";
 import { runtimeBlock } from "./runtime-setup.ts";
-import { runtimeById, visibleMachineRuntimes } from "./runtime-visibility.ts";
+import { runsUnderProfile, runtimeById, runtimeMeta, visibleMachineRuntimes } from "./runtime-visibility.ts";
 
 /** The agents that can take a subtask. */
-export const SUBTASK_RUNTIMES: readonly RuntimeId[] = ["claude", "codex", "agy"];
-/** Decides itself what it asks for, so each subtask of it needs the user's approval. */
-const NEEDS_APPROVAL: RuntimeId = "agy";
+export const SUBTASK_RUNTIMES: readonly RuntimeId[] = ["claude", "codex", "agy", "grok", "dsh", "devin"];
 
 export interface DispatchRow {
   id: string;
@@ -79,11 +77,11 @@ function runtimeReason(row: RuntimeSummary, target: Machine, source: Machine | u
   if (row.login === "unknown") return REASONS.loginUnknown;
   if (row.healthy === false) return REASONS.unhealthy;
   if (!allows(allowed, row.id)) return REASONS.runtimeNotAllowed;
-  if (row.id !== NEEDS_APPROVAL) return undefined;
+  if (!runsUnderProfile(row.id)) return undefined;
   const block = runtimeBlock(row, target.name);
   if (block) return block;
-  if (!source?.runsSubtaskProfiles) return "当前机器的 Bosun 版本不支持派发 Antigravity 子任务";
-  return target.runsSubtaskProfiles ? undefined : "目标机器的 Bosun 版本不支持 Antigravity 子任务";
+  if (!source?.runsSubtaskProfiles) return `当前机器的 Bosun 版本不支持派发 ${runtimeMeta(row.id).label} 子任务`;
+  return target.runsSubtaskProfiles ? undefined : `目标机器的 Bosun 版本不支持 ${runtimeMeta(row.id).label} 子任务`;
 }
 
 /** What to call one of `rows` in a message: its name, with its ID when another one has the same name. */
@@ -111,7 +109,7 @@ export function dispatchTargets(sourceId: MachineId, machines: readonly Machine[
         id, name,
         // "Default" as a model of its own is what leaving the model out means.
         models: (row.models ?? []).filter(model => !/^default\b/i.test(model.label.trim())).map(model => ({ id: model.id, name: model.label, default: Boolean(model.default) })),
-        ...(reason ? { disabledReason: reason } : id === NEEDS_APPROVAL ? { note: `派给 ${name} 的任务每次都需要你在本线程批准执行配置` } : {}),
+        ...(reason ? { disabledReason: reason } : runsUnderProfile(id) ? { note: `派给 ${name} 的任务每次都需要你在本线程批准执行配置` } : {}),
       }];
     });
     const projects = withTold(machine.projects.map((project): DispatchRow => ({
@@ -160,7 +158,7 @@ export function dispatchDraft(current: string, { machine, runtime, model, projec
     `Agent：${runtime.name}`,
     ...(model ? [`模型：${model.name}`] : []),
     `项目：${project.told ?? project.name}`,
-    ...(runtime.id === NEEDS_APPROVAL ? [`${runtime.name} 子任务需要我在本线程批准执行配置。`] : []),
+    ...(runsUnderProfile(runtime.id) ? [`${runtime.name} 子任务需要我在本线程批准执行配置。`] : []),
   ].join("\n");
   return kept ? `${kept}\n\n${instruction}` : `${instruction}\n任务：`;
 }

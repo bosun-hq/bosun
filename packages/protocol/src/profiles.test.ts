@@ -14,11 +14,11 @@ import type { RecordBody } from "./types.ts";
 import { parseRecordBody } from "./validate.ts";
 
 describe("profile ids", () => {
-  test("each profile belongs to one runtime; native runtimes are implemented, DSH and Antigravity are child-capable", () => {
+  test("each profile belongs to one runtime; native runtimes are implemented, the visible ones are child-capable", () => {
     expect(PROFILE_IDS).toEqual([
       "dsh_native_default", "agy_native_default",
       "cursor_native_default", "opencode_native_default", "grok_native_default",
-      "kiro_native_default", "pi_native_default", "muse_native_default", "fx_native_default",
+      "kiro_native_default", "pi_native_default", "muse_native_default", "fx_native_default", "devin_native_default",
     ]);
     expect(profileRuntime("dsh_native_default")).toBe("dsh");
     expect(profileRuntime("agy_native_default")).toBe("agy");
@@ -29,6 +29,7 @@ describe("profile ids", () => {
     expect(profileRuntime("pi_native_default")).toBe("pi");
     expect(profileRuntime("muse_native_default")).toBe("muse");
     expect(profileRuntime("fx_native_default")).toBe("fx");
+    expect(profileRuntime("devin_native_default")).toBe("devin");
     expect(profileRuntime("claude_default")).toBeUndefined();
     expect(runtimeProfile("dsh")).toBe("dsh_native_default");
     expect(runtimeProfile("claude")).toBeUndefined();
@@ -40,7 +41,7 @@ describe("profile ids", () => {
     expect(implementedProfileRuntime("pi")).toBe(true);
     expect(IMPLEMENTED_PROFILES).toEqual([...PROFILE_IDS]);
     expect(runtimeProfile("agy")).toBe("agy_native_default");
-    expect(CHILD_PROFILES).toEqual(["dsh_native_default", "agy_native_default"]);
+    expect(CHILD_PROFILES).toEqual(["dsh_native_default", "agy_native_default", "grok_native_default", "devin_native_default"]);
   });
 });
 

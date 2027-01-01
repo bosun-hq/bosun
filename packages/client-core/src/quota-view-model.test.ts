@@ -192,7 +192,7 @@ describe("extractRuntimeQuotaGroups and buildPopoverQuotaView", () => {
         baseRuntime("agy", {
           quotaGroups: agyGroups(),
         }),
-        baseRuntime("dsh", {
+        baseRuntime("cursor", {
           limits: [{ window: "five_hour", remaining: 0.05, resetAt: NOW + HOUR, observedAt: NOW, limited: false }],
         }),
       ],
@@ -201,7 +201,7 @@ describe("extractRuntimeQuotaGroups and buildPopoverQuotaView", () => {
     const view = buildPopoverQuotaView([host], "connected", NOW);
     expect(view.sharedMachineName).toBe("MacBook Pro");
     expect(view.multiMachine).toBe(false);
-    // Codex (12% <= 15%) sorts ahead of Claude (68%); disabled Antigravity and hidden DSH excluded.
+    // Codex (12% <= 15%) sorts ahead of Claude (68%); disabled Antigravity and hidden Cursor excluded.
     expect(view.sections.map(s => s.runtime)).toEqual(["Codex", "Claude Code"]);
     // Every group sorts five_hour before weekly.
     expect(view.sections[1]!.groups[0]!.windows.map(w => w.window)).toEqual(["five_hour", "weekly"]);

@@ -135,7 +135,7 @@ function scopeReason(reason: string): string {
     case "cross_workspace_project": return `跨项目工作区：${rest}`;
     case "untrusted_remote_target": return `未受信远程机器：${rest}`;
     case "explicit_ask_policy": return `显式审批策略：${rest}`;
-    case "profile_consent_required": return "Antigravity 可能不经询问就运行命令或修改文件";
+    case "profile_consent_required": return "它可能不经询问就运行命令或修改文件";
     case "strict_caller_mode":
     case "caller_mode_requires_approval": return "父会话的权限是需确认";
     case "previously_declined_retry": return "曾被拒绝的重试需重新确认";

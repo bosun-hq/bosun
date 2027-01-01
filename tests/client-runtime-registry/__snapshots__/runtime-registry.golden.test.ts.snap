@@ -5152,7 +5152,7 @@ exports[`approvalProfiles 1`] = `
     "batchWithout": {"state":"bound","profile":"dsh_native_default","batch":true,"entries":[{"target":"dev_a","runtime":"dsh","project":"prj_a","title":"","covered":true}]}
   },
   "grok": {
-    "named": {"state":"unknown"},
+    "named": {"state":"bound","profile":"grok_native_default","batch":false,"entries":[{"target":"dev_a","runtime":"grok","project":"prj_a","title":"line","covered":true}]},
     "dsh": {"state":"malformed"},
     "batchWithout": {"state":"bound","profile":"dsh_native_default","batch":true,"entries":[{"target":"dev_a","runtime":"dsh","project":"prj_a","title":"","covered":true}]}
   },
@@ -13606,84 +13606,84 @@ exports[`usageSeries 1`] = `
       "label": "Claude Code",
       "value": 10,
       "share": 0.18518518518518517,
-      "parts": {"Claude Code":10,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":10,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "Codex",
       "label": "Codex",
       "value": 9,
       "share": 0.16666666666666666,
-      "parts": {"Claude Code":0,"Codex":9,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":9,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "Antigravity",
       "label": "Antigravity",
       "value": 7,
       "share": 0.12962962962962962,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":7,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":7,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "DSH",
       "label": "DSH",
       "value": 8,
       "share": 0.14814814814814814,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":8,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":8,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "Cursor",
       "label": "Cursor",
       "value": 6,
       "share": 0.1111111111111111,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":6,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":6,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "OpenCode",
       "label": "OpenCode",
       "value": 5,
       "share": 0.09259259259259259,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":5,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":5,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "Grok",
       "label": "Grok",
       "value": 4,
       "share": 0.07407407407407407,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":4,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":4,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "Kiro",
       "label": "Kiro",
       "value": 3,
       "share": 0.05555555555555555,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":3,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":3,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "Pi",
       "label": "Pi",
       "value": 2,
       "share": 0.037037037037037035,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":2,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":2,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "Muse Code",
       "label": "Muse Code",
       "value": 1,
       "share": 0.018518518518518517,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":1,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":1,"fx":0,"Devin":0}
     },
     {
       "key": "fx",
       "label": "fx",
       "value": 0,
       "share": 0,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0}
     },
     {
       "key": "zz",
       "label": "zz",
       "value": -1,
       "share": -0.018518518518518517,
-      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"zz":null}
+      "parts": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"Devin":0,"zz":null}
     }
   ],
   "perDay": [
@@ -13691,7 +13691,7 @@ exports[`usageSeries 1`] = `
       "day": "2026-12-09",
       "label": "12/9",
       "title": "12 月 9 日",
-      "values": {"Claude Code":10,"Codex":9,"DSH":8,"Antigravity":7,"Cursor":6,"OpenCode":5,"Grok":4,"Kiro":3,"Pi":2,"Muse Code":1,"fx":0,"zz":null},
+      "values": {"Claude Code":10,"Codex":9,"DSH":8,"Antigravity":7,"Cursor":6,"OpenCode":5,"Grok":4,"Kiro":3,"Pi":2,"Muse Code":1,"fx":0,"Devin":0,"zz":null},
       "total": 54,
       "priced": {"Claude Code":1,"Codex":1,"DSH":1,"Antigravity":1,"Cursor":1,"OpenCode":1,"Grok":1,"Kiro":1,"Pi":1,"Muse Code":1,"fx":1,"zz":1},
       "unpriced": {"Claude Code":0,"Codex":0,"DSH":0,"Antigravity":0,"Cursor":0,"OpenCode":0,"Grok":0,"Kiro":0,"Pi":0,"Muse Code":0,"fx":0,"zz":0}

@@ -17,16 +17,29 @@ pub enum RuntimeId {
     Claude,
     Codex,
     Agy,
+    Grok,
+    Dsh,
+    Devin,
 }
 
 impl RuntimeId {
-    pub const ALL: [RuntimeId; 3] = [RuntimeId::Claude, RuntimeId::Codex, RuntimeId::Agy];
+    pub const ALL: [RuntimeId; 6] = [
+        RuntimeId::Claude,
+        RuntimeId::Codex,
+        RuntimeId::Agy,
+        RuntimeId::Grok,
+        RuntimeId::Dsh,
+        RuntimeId::Devin,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             RuntimeId::Claude => "claude",
             RuntimeId::Codex => "codex",
             RuntimeId::Agy => "agy",
+            RuntimeId::Grok => "grok",
+            RuntimeId::Dsh => "dsh",
+            RuntimeId::Devin => "devin",
         }
     }
 
@@ -35,6 +48,9 @@ impl RuntimeId {
             RuntimeId::Claude => "Claude Code",
             RuntimeId::Codex => "Codex",
             RuntimeId::Agy => "Antigravity",
+            RuntimeId::Grok => "Grok",
+            RuntimeId::Dsh => "DSH",
+            RuntimeId::Devin => "Devin",
         }
     }
 
@@ -43,10 +59,19 @@ impl RuntimeId {
             RuntimeId::Claude => "claude",
             RuntimeId::Codex => "codex",
             RuntimeId::Agy => "agy",
+            RuntimeId::Grok => "grok",
+            RuntimeId::Dsh => "dsh",
+            RuntimeId::Devin => "devin",
         }
     }
 
-    /// All 3 V1 runtimes are first-class subtask targets in Rust `bosund`.
+    /// Whether `runtimes/acp.rs` drives it. Such a CLI runs in its own way of asking, and only Bosun's own record
+    /// tells what its turns used.
+    pub const fn speaks_acp(self) -> bool {
+        !matches!(self, RuntimeId::Claude | RuntimeId::Codex)
+    }
+
+    /// All runtimes are first-class subtask targets in Rust `bosund`.
     pub const fn supports_subtasks(self) -> bool {
         true
     }
@@ -66,8 +91,11 @@ impl FromStr for RuntimeId {
             "claude" => Ok(RuntimeId::Claude),
             "codex" => Ok(RuntimeId::Codex),
             "agy" => Ok(RuntimeId::Agy),
+            "grok" => Ok(RuntimeId::Grok),
+            "dsh" => Ok(RuntimeId::Dsh),
+            "devin" => Ok(RuntimeId::Devin),
             other => Err(format!(
-                "unsupported runtime '{other}' (V1 supports only: claude, codex, agy)"
+                "unsupported runtime '{other}' (supported: claude, codex, agy, grok, dsh, devin)"
             )),
         }
     }
@@ -708,12 +736,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runtime_id_strictly_v1_three_only() {
-        assert_eq!(RuntimeId::ALL.len(), 3);
+    fn only_the_runtimes_of_this_writer_have_an_id() {
+        for runtime in RuntimeId::ALL {
+            assert_eq!(runtime.as_str().parse::<RuntimeId>().unwrap(), runtime);
+            assert_eq!(serde_json::to_value(runtime).unwrap(), runtime.as_str());
+        }
         assert_eq!("claude".parse::<RuntimeId>().unwrap(), RuntimeId::Claude);
         assert_eq!("codex".parse::<RuntimeId>().unwrap(), RuntimeId::Codex);
         assert_eq!("agy".parse::<RuntimeId>().unwrap(), RuntimeId::Agy);
-        for hidden in ["dsh", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx"] {
+        for hidden in ["cursor", "opencode", "kiro", "pi", "muse", "fx"] {
             assert!(
                 hidden.parse::<RuntimeId>().is_err(),
                 "hidden runtime {hidden} must be rejected in V1"

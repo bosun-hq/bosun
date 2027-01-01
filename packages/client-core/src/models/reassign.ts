@@ -22,7 +22,7 @@ import type { BosunDataSource, Machine, MachineId, ProjectInfo, RuntimeId, Subta
 import type { MachineNameOf } from "./daemon-text.ts";
 import { policyRefusal, SUBTASK_RUNTIMES } from "./dispatch-targets.ts";
 import { runtimeBlock } from "./runtime-setup.ts";
-import { modeCeiling, PERMISSION_MODE_META, runtimeById, tightestWindow, visibleMachineRuntimes } from "./runtime-visibility.ts";
+import { modeCeiling, PERMISSION_MODE_META, runsUnderProfile, runtimeById, tightestWindow, visibleMachineRuntimes } from "./runtime-visibility.ts";
 
 /** Moving a subtask that is paused or whose machine is gone to another place (`docs/protocol.md` §8.8). */
 
@@ -126,14 +126,15 @@ export function reassignRows(offer: ReassignOffer, machines: readonly Machine[],
       key: `${machine.id}:${runtime.id}`, machineId: machine.id, machine: machine.name, runtime: runtimeById(runtime.id)?.label ?? runtime.id,
       project: project?.name ?? "", online: machine.online && !machine.presenceUnknown,
     };
+    const profiled = runsUnderProfile(runtime.id);
     if (machine.id === base.target && runtime.id === base.runtime) return { ...row, disabled: "当前运行时" };
-    if (!machine.runsSubtasks || (runtime.id === "agy" && !machine.runsSubtaskProfiles)) return { ...row, disabled: "该机器不支持改派" };
+    if (!machine.runsSubtasks || (profiled && !machine.runsSubtaskProfiles)) return { ...row, disabled: "该机器不支持改派" };
     if (!visibleMachineRuntimes(machine).some(({ id }) => id === runtime.id)) {
       return { ...row, disabled: runtimeBlock(runtime, machine.name) ?? "该机器现在不能使用这个运行时" };
     }
-    if (runtime.id === "agy" && from && !from.runsSubtaskProfiles) return { ...row, disabled: `${from.name} 的 Bosun 版本不支持派发 Antigravity 子任务` };
-    if (runtime.id === "agy" && offer.mode === "read_only") return { ...row, disabled: "Antigravity 不能只读运行，这个子任务只允许读" };
-    if (runtime.id === "agy" && modeCeiling(machine, "agy") === "read_only") return { ...row, disabled: "Antigravity 不能只读运行，这台机器只允许它读" };
+    if (profiled && from && !from.runsSubtaskProfiles) return { ...row, disabled: `${from.name} 的 Bosun 版本不支持派发 ${row.runtime} 子任务` };
+    if (profiled && offer.mode === "read_only") return { ...row, disabled: `${row.runtime} 不能只读运行，这个子任务只允许读` };
+    if (profiled && modeCeiling(machine, runtime.id) === "read_only") return { ...row, disabled: `${row.runtime} 不能只读运行，这台机器只允许它读` };
     // It would only stop there again.
     if (runtime.limits && tightestWindow(runtime)?.limited) return { ...row, disabled: "它的用量也已用完，重置后再改派" };
     if (!project) return { ...row, disabled: "该机器上没有这个项目" };

@@ -2,7 +2,7 @@ import type { ForkedFrom } from "@bosun/protocol";
 import { FORK_SEED_ATTEMPT, matchesForkNotice, parseForkedFrom } from "@bosun/protocol";
 import type { Machine, PermissionMode, ThreadSummary, TimelineItem } from "../types.ts";
 import { commandFailure } from "./command-failure.ts";
-import { modeCeiling, permissionModesUpTo, strictestMode } from "./runtime-visibility.ts";
+import { modeCeiling, permissionModesUpTo, runsUnderProfile, strictestMode } from "./runtime-visibility.ts";
 
 /**
  * A new thread that goes on from a message of another one (docs/protocol.md, Thread fork): which messages offer it, what the
@@ -109,8 +109,8 @@ export function forkMachine(thread: ThreadSummary, machines: readonly Machine[])
 /** Never wider than the source's mode or what its machine allows. */
 export function forkModes(thread: ThreadSummary, machine: Machine): PermissionMode[] {
   const { runtimeId, permissionMode } = thread.location;
-  // Antigravity decides by its own rules what it asks for.
-  const widest = runtimeId === "agy" ? "approval_required" : strictestMode(permissionMode, modeCeiling(machine, runtimeId));
+  // It decides by its own rules what it asks for.
+  const widest = runsUnderProfile(runtimeId) ? "approval_required" : strictestMode(permissionMode, modeCeiling(machine, runtimeId));
   return permissionModesUpTo(widest, runtimeId);
 }
 

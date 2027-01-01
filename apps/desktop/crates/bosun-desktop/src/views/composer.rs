@@ -714,7 +714,7 @@ impl BosunApp {
             _ => (mode, desc),
         });
         let modes = modes.into_iter().filter(move |(mode, _)| {
-            runtime != Some(RuntimeId::Agy) || *mode != PermissionMode::ReadOnly
+            runtime.is_none_or(|runtime| runtime.native_profile().is_none()) || *mode != PermissionMode::ReadOnly
         });
         let hover_weak = theme.fill_weak;
         let current_mode = if in_thread {

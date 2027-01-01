@@ -3,6 +3,7 @@
 
 mod agent_group;
 pub(crate) mod approval_display;
+pub mod acp;
 pub mod agy;
 pub(crate) mod billing;
 mod protected_paths;
@@ -10,8 +11,11 @@ pub(crate) mod risky_command;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
+pub(crate) mod devin;
 pub mod discovery;
+pub(crate) mod dsh;
 mod effort_caps;
+pub(crate) mod grok;
 pub(crate) mod gateway;
 pub(crate) mod sign_in;
 pub(crate) mod sign_in_command;
@@ -430,6 +434,9 @@ impl RuntimeRegistry {
             RuntimeId::Claude => Arc::new(claude::ClaudeAdapter::new()),
             RuntimeId::Codex => Arc::new(codex::CodexAdapter::new()),
             RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new(agy_questions)),
+            RuntimeId::Grok => Arc::new(grok::adapter()),
+            RuntimeId::Dsh => Arc::new(dsh::adapter()),
+            RuntimeId::Devin => Arc::new(devin::adapter()),
         }
     }
 }
@@ -514,7 +521,10 @@ fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<
         "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "CODEX_ACCESS_TOKEN",
         "CODEX_API_KEY",
+        "DEEPSEEK_API_KEY",
         "OPENAI_API_KEY",
+        "WINDSURF_API_KEY",
+        "XAI_API_KEY",
     ];
     vars.into_iter()
         .filter(|(k, _)| {
