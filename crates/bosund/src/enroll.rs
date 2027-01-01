@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::config::{load_or_create_config, load_or_create_identity, BosunConfig, BosunPaths};
+use crate::config::{BosunConfig, BosunPaths, load_or_create_config, load_or_create_identity, save_config};
 use crate::crypto::{random_bytes, DeviceIdentity};
 use crate::identity_ext::join_request;
 use crate::local_pairing::commit_join;
 use crate::local_relay::{LocalRelayBroker, LocalRelayOptions};
-use crate::machine_sign_in::{in_browser, start_email, verify_email, SignedIn};
+use crate::machine_sign_in::{in_browser, redeem_ticket, start_email, verify_email, SignedIn};
 use crate::pairing::{parse_locator, parse_relay, JoinPrompts, Joined, Joiner, PairCode, PairError, PairMode, Room};
 use crate::relay::{send_local_ipc, LocalIpcRequest};
 use crate::service::{try_private_file_lock, DEFAULT_STAGING_RELAY_URL};
@@ -36,6 +36,8 @@ pub enum Invitation {
 pub struct LoginOptions {
     pub headless: bool,
     pub code_from_stdin: bool,
+    /// Sign in with a one-time ticket from standard input, without a question.
+    pub ticket: bool,
     pub name: Option<String>,
 }
 
@@ -185,7 +187,7 @@ async fn join_with(machine: &Enrollment, invitation: Invitation) -> Result<()> {
             (room, PairMode::Code(code))
         }
     };
-    let prompts = Prompts { terminal: &mut terminal, login: None };
+    let prompts = Prompts { terminal: &mut terminal, login: None, agreed: false };
     let account = machine.pair(&machine.config.machine_name, room, mode, prompts).await?;
     out(&format!("Paired with {account}\n"));
     machine.daemon_hint();
@@ -206,7 +208,14 @@ async fn login_with(machine: &Enrollment, options: LoginOptions) -> Result<()> {
     let relay = &machine.relay;
     let name = options.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(&machine.config.machine_name);
     let mut terminal = Terminal::default();
-    let (room, mode) = if options.code_from_stdin {
+    let (room, mode) = if options.ticket {
+        let ticket = terminal.read_secret("Ticket: ").await?;
+        // The host name of such a machine means nothing to the person, so the daemon keeps this one.
+        let config = BosunConfig { machine_name: name.to_owned(), ..machine.config.clone() };
+        save_config(&machine.paths, &config).map_err(failed)?;
+        let signed_in = redeem_ticket(relay, &machine.device.device, &ticket).await?;
+        open_announced(machine, signed_in, 1).await?
+    } else if options.code_from_stdin {
         let entered = join_entered(relay, &terminal.read_secret("Pairing code or invitation: ").await?).await?;
         out("已连接配对房间，请在客户端确认添加这台机器…\n");
         entered
@@ -225,7 +234,7 @@ async fn login_with(machine: &Enrollment, options: LoginOptions) -> Result<()> {
             }
         }
     };
-    let prompts = Prompts { terminal: &mut terminal, login: Some(name) };
+    let prompts = Prompts { terminal: &mut terminal, login: Some(name), agreed: options.ticket };
     let account = machine.pair(name, room, mode, prompts).await?;
     out(&format!("已连接到账号 {account}。\n"));
     machine.daemon_hint();
@@ -448,6 +457,8 @@ struct Prompts<'a> {
     terminal: &'a mut Terminal,
     /// The machine's name when `bosund login` asks.
     login: Option<&'a str>,
+    /// Whoever passed the ticket has chosen the account already.
+    agreed: bool,
 }
 
 impl Prompts<'_> {
@@ -473,10 +484,16 @@ impl JoinPrompts for Prompts<'_> {
     }
 
     fn show(&mut self, digits: &str) {
+        if self.agreed {
+            return;
+        }
         out(&format!("\n校验码：{}\n请在已登录的 Bosun 中选择这组数字…\n", spaced(digits)));
     }
 
     async fn confirm_account(&mut self, account: &str, relay: &str, hint: Option<&str>) -> bool {
+        if self.agreed {
+            return true;
+        }
         match self.login {
             Some(name) => self.agree(&format!("确认将 {name} 接入账号 {}？[Y/n] ", hint.unwrap_or(account)), true).await,
             None => self.agree(&format!("Join account {account} through {relay}? [y/N] "), false).await,

@@ -242,6 +242,33 @@ pub struct AccountHttpClient {
     http: Client,
 }
 
+/// Proves which device sent one `POST`, like `createDeviceHttpAuthHeader` in `packages/crypto/src/better-upload-client.ts`.
+#[allow(clippy::too_many_arguments)]
+fn device_authorization(
+    origin: &str,
+    path: &str,
+    account: &str,
+    device: &str,
+    sign_seed: &[u8; 32],
+    body: &[u8],
+    ts: i64,
+    nonce: &str,
+) -> Result<String, AccountHttpError> {
+    let digest = bosun_crypto::sha256(
+        &bosun_crypto::canonical_bytes(&json!({
+            "v": 0, "t": "http_device_auth", "origin": origin, "method": "POST", "path": path,
+            "account": account, "device": device, "ts": ts, "nonce": nonce,
+            "bodySha256": bosun_crypto::b64u(&bosun_crypto::sha256(body)),
+        }))
+        .map_err(|e| AccountHttpError::InvalidJson(e.to_string()))?,
+    );
+    let proof = json!({
+        "v": 0, "account": account, "device": device, "ts": ts, "nonce": nonce,
+        "sig": bosun_crypto::b64u(&bosun_crypto::ed25519_sign(sign_seed, &digest)),
+    });
+    Ok(format!("Bosun-Device {}", bosun_crypto::b64u(proof.to_string().as_bytes())))
+}
+
 impl AccountHttpClient {
     pub fn new(base_url: &str) -> Result<Self, AccountHttpError> {
         let parsed =
@@ -551,6 +578,35 @@ impl AccountHttpClient {
         Ok(())
     }
 
+    /// Posts one JSON body that this device signed (`Authorization: Bosun-Device …`), and answers the status with what came back.
+    pub async fn post_signed(
+        &self,
+        path: &str,
+        account: &str,
+        device: &str,
+        sign_seed: &[u8; 32],
+        body: &Value,
+    ) -> Result<(u16, Value), AccountHttpError> {
+        let body = body.to_string().into_bytes();
+        let nonce = bosun_crypto::b64u(&bosun_crypto::random_bytes::<24>());
+        let ts = chrono::Utc::now().timestamp_millis();
+        let authorization = device_authorization(&self.origin, path, account, device, sign_seed, &body, ts, &nonce)?;
+        let resp = self
+            .http
+            .post(self.endpoint(path)?)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .header(header::AUTHORIZATION, authorization)
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        // A server without the route answers with something else than JSON.
+        Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+    }
+
     /// `/v0/account/login-methods{operation}`: `GET` without an operation, `POST` with one.
     pub async fn login_methods(
         &self,
@@ -745,4 +801,23 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
     let resp = ensure_success(resp).await?;
     let text = resp.text().await?;
     serde_json::from_str(&text).map_err(|e| AccountHttpError::InvalidJson(e.to_string()))
+}
+
+#[cfg(test)]
+mod signed_request_tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_request_is_what_the_typescript_clients_send() {
+        let expected = "Bosun-Device eyJ2IjowLCJhY2NvdW50IjoiYWNjdF9hIiwiZGV2aWNlIjoiZGV2X2EiLCJ0cyI6MTcwMDAwMDAwMDAwMCwibm9uY2UiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsInNpZyI6InRLTWxuaEc4QXJ1WGNqVnZkUHQ2UmpiaTd4X2F3SmZfYlF0ZUZibmgyS0Z4VUV3T2wteVR5V1l1ckVTcnA1LWpSd3dMMGcxRnJDUEZsZXZsS1hJd0NRIn0";
+        let nonce = "A".repeat(32);
+        let made = device_authorization(
+            "https://api.test", "/v0/cloud-machines", "acct_a", "dev_a", &[7; 32], br#"{"op":"list"}"#, 1_700_000_000_000, &nonce,
+        )
+        .unwrap();
+        let open = |header: &str| {
+            serde_json::from_slice::<Value>(&bosun_crypto::from_b64u(header.strip_prefix("Bosun-Device ").unwrap()).unwrap()).unwrap()
+        };
+        assert_eq!(open(&made), open(expected));
+    }
 }

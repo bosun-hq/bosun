@@ -151,6 +151,9 @@
 .set-machine h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; color: var(--title); overflow-wrap: anywhere; }
 .set-machine p { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; line-height: 20px; color: var(--description); }
 .set-machine__note { margin: 8px 0 0; font-size: 13px; line-height: 20px; color: var(--description); }
+.set-sandbox { display: flex; flex-direction: column; gap: 28px; }
+.set-sandbox__intro { display: flex; flex-direction: column; gap: 10px; font-size: 14px; line-height: 22px; color: var(--body); }
+.set-sandbox__intro p { margin: 0; }
 .set-divided { border-top: 1px solid var(--hairline); }
 .bosun-setting-row__detail code { font-family: var(--font-mono); font-size: 12px; }
 

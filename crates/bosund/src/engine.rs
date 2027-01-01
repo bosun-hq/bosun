@@ -40,7 +40,7 @@ use crate::browser_share::BrowserShareStore;
 use crate::plan_lifecycle::AutomationStore;
 use crate::wake::{WakeAction, WakeJob, WakeRunDisposition, WakeSchedulerStore, WakeState};
 use crate::config::{
-    default_ssh_host, load_or_create_config, load_or_create_identity, save_config, user_home,
+    default_ssh_host, load_or_create_config, load_or_create_identity, read_config, save_config, user_home,
     BosunConfig, BosunPaths,
 };
 use crate::command_ledger::CommandLedger;
@@ -875,6 +875,10 @@ pub async fn start_daemon(
         upgrade_ctx.on_upgraded = Some(Arc::new(move |info: UpgradedAccountInfo| {
             {
                 let mut cfg_guard = upgrade_shared.config.lock().unwrap();
+                // `bosun login` can have given the machine a name while this daemon was running.
+                if let Ok(Some(saved)) = read_config(&upgrade_shared.paths) {
+                    cfg_guard.machine_name = saved.machine_name;
+                }
                 cfg_guard.account_id = Some(info.account.clone());
                 cfg_guard.relay = Some(info.relay.clone());
                 let _ = save_config(&upgrade_shared.paths, &cfg_guard);
