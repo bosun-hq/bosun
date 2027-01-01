@@ -2,7 +2,7 @@
 //! OpenAI itself, as after `codex login`. Claude Code takes a key only from its environment, so Bosun keeps that
 //! one, and the key of a gateway for either of them (`MachinePreferencesStore::save_key`). What the CLI itself is
 //! signed in with stays as it is.
-//! No error here carries a word of a CLI, which could quote the key.
+//! No error here carries a word of a CLI, which could quote the key. Those of a gateway come without it.
 
 use std::future::Future;
 use std::path::Path;
@@ -25,7 +25,7 @@ use crate::protocol::RuntimeId;
 use crate::runtimes::catalog::{read_rpc_response, write_json_line};
 use crate::runtimes::codex::{codex_launch_env, CODEX_NO_TELEMETRY_ARGS};
 use crate::runtimes::discovery::find_runtime_binary;
-use crate::runtimes::gateway::{self, Gateway};
+use crate::runtimes::gateway::{self, Gateway, Refusal};
 use crate::secrets::{open_value, run_login, SecretBytes};
 
 pub(crate) const RUNTIME_SIGN_IN: &str = "runtime_sign_in";
@@ -152,7 +152,7 @@ async fn environment_key(runtime: RuntimeId) -> Option<SecretBytes> {
 }
 
 /// Applies a verified `runtime_sign_in`. Returns what the answer carries.
-pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Map<String, Value>, &'static str> {
+pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Map<String, Value>, Refusal> {
     let (runtime, method) = parse(body, &shared.identity, Utc::now().timestamp_millis())?;
     if let Method::Models(ListRequest { key, url, path }) = &method {
         let models = Gateway::list_models(runtime, url, path.as_deref(), key).await?;

@@ -27,6 +27,8 @@ export interface RuntimeSetup {
     replaces?: true;
     /** What an address of the person's own looks like. */
     address: string;
+    /** What the server has to speak. */
+    needs: string;
     /** What using one changes. */
     custom: readonly string[];
     /** The way back to the subscription from a key. */
@@ -68,8 +70,9 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
         "订阅账号的登录会保留，可以随时改回。改回时会删除保存的密钥。",
         "在用量页按账号查看时，密钥的用量可能算在订阅账号下。对账时请看 Claude Console 的账单。",
       ],
+      needs: "需要支持 Anthropic Messages 接口",
       custom: [
-        "这个地址要支持 Anthropic Messages 接口。Bosun 启动的 Claude Code 会忽略它自己设置文件里的地址和密钥。",
+        "Bosun 启动的 Claude Code 会忽略它自己设置文件里的地址和密钥。",
         "自动模式不使用 Claude Code 自带的审查，由 Bosun 的审批规则决定。",
         "订阅账号的登录会保留，可以随时改回。改回时会删除保存的地址和密钥。",
       ],
@@ -96,8 +99,8 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
         "改回订阅时，需要重新登录 ChatGPT 账号。",
       ],
       replaces: true,
+      needs: "需要支持 OpenAI Responses 接口，只支持 Chat Completions 的不能用",
       custom: [
-        "这个地址要支持 OpenAI Responses 接口，只支持 Chat Completions 的不能用。",
         "自动模式不使用 Codex 自带的审查，由 Bosun 的审批规则决定。",
         "只有 Bosun 启动的 Codex 使用这个地址，它自己的登录会保留。改回时会删除保存的地址和密钥。",
       ],

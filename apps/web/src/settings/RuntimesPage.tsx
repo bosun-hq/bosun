@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from "react";
 import {
-  extractRuntimeQuotaGroups, isRuntimeSignedIn, formatResetFull, isVisibleRuntime, RUNTIME_CREDENTIAL_STATEMENT, runtimeBlock, runtimeMeta,
+  CommandRejection, extractRuntimeQuotaGroups, isRuntimeSignedIn, formatResetFull, isVisibleRuntime, RUNTIME_CREDENTIAL_STATEMENT, runtimeBlock, runtimeMeta,
   runtimeSetup, runtimeUpdateRow, updateAgo, updateChecksState, VISIBLE_RUNTIMES, visibleMachineRuntimes,
   type BosunDataSource, type Machine, type RuntimeId, type RuntimeSignIn, type RuntimeSignInCode, type RuntimeSummary,
 } from "@bosun/client-core";
-import { Bullets, Button, CopyButton, ErrorLine, Field, Modal, Toggle } from "../components/kit.tsx";
+import { Bullets, Button, CopyButton, ErrorLine, Field, Modal, Spinner, Toggle } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { useStoredState } from "../components/useStoredState.ts";
@@ -316,9 +316,35 @@ function ModelChoice({ id, listed, chosen, disabled, onChange }: {
 
 const ADDRESSES = [{ id: "official", label: "官方地址" }, { id: "custom", label: "自定义地址" }] as const;
 
+type Result = {
+  /** Under which buttons it stands. */
+  at: "ways" | "list" | "save";
+  tone: "busy" | "ok" | "error";
+  title: string;
+  detail?: string;
+  /** What the server itself answered. */
+  quote?: string;
+};
+
+/** How the last action goes or went, in the color of its outcome. */
+const ResultNote = ({ id, result: { tone, title, detail, quote } }: { id: string; result: Result }) => (
+  <div className="set-result" data-tone={tone} data-testid={`runtime-result:${id}`} role={tone === "error" ? "alert" : "status"}>
+    {tone === "busy" ? <Spinner size={16} /> : <Icon name={tone === "ok" ? "circle-check" : "error-circle"} size={16} />}
+    <div><b>{title}</b>{detail && <span>{detail}</span>}{quote && <span>对方返回：<code>{quote}</code></span>}</div>
+  </div>
+);
+
+/** What a person may want to know before, but not each time. */
+const Facts = ({ title, lines }: { title: string; lines: string[] }) => (
+  <details className="set-facts">
+    <summary><Icon name="chevron-right" size={14} />{title}</summary>
+    <Bullets lines={lines} />
+  </details>
+);
+
 /** Signs an agent in with an API key, for the vendor or for a server of the person's own, or back in with its subscription. */
 function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; machine: Machine; runtime: RuntimeSummary }) {
-  const { variable, key: facts, replaces, custom: customFacts, address: example, back } = runtimeSetup(rt.id).settingsSignIn!;
+  const { variable, key: facts, replaces, custom: customFacts, needs, address: example, back } = runtimeSetup(rt.id).settingsSignIn!;
   const [address, setAddress] = useState<typeof ADDRESSES[number]["id"]>(rt.apiKeyHost ? "custom" : "official");
   const [key, setKey] = useState("");
   const [url, setUrl] = useState("");
@@ -326,8 +352,7 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
   const [path, setPath] = useState("");
   const [listed, setListed] = useState<string[]>();
   const [busy, setBusy] = useState<RuntimeSignIn["method"] | "test" | "list">();
-  const [error, setError] = useState<string>();
-  const [works, setWorks] = useState(false);
+  const [result, setResult] = useState<Result>();
   const [waiting, setWaiting] = useState<RuntimeSignInCode>();
   const [asked, setAsked] = useState<RuntimeSignIn>();
   const { label } = runtimeMeta(rt.id);
@@ -346,31 +371,49 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
   /** `elsewhere` is for what decides which list is read. */
   const change = (set: (value: string) => void, elsewhere = false) => (value: string) => {
     set(value);
-    setWorks(false);
+    setResult(undefined);
     if (elsewhere) setListed(undefined);
+  };
+  const attempt = async (at: Result["at"], title: string, failed: string, action: () => Promise<Omit<Result, "at" | "tone"> | undefined>) => {
+    setResult({ at, tone: "busy", title });
+    try {
+      const done = await action();
+      setResult(done && { at, tone: "ok", ...done });
+    } catch (failure) {
+      setResult({ at, tone: "error", title: failed, detail: failure instanceof Error && failure.message ? failure.message : "请重试。",
+        ...(failure instanceof CommandRejection && failure.detail && { quote: failure.detail }) });
+    } finally { setBusy(undefined); }
   };
   const list = async () => {
     if (disabled || !typed || !url.trim()) return;
     setBusy("list");
-    setError(undefined);
     setListed(undefined);
-    try { setListed(await source.gatewayModels!(machine.id, rt.id, { key: typed, url: url.trim(), ...(path.trim() && { path: path.trim() }) })); }
-    catch (failure) { setError(failure instanceof Error && failure.message ? failure.message : "没能获取模型列表，请重试，或者直接填写模型名。"); }
-    finally { setBusy(undefined); }
+    await attempt("list", "正在获取模型列表…", "没能获取模型列表", async () => {
+      const found = await source.gatewayModels!(machine.id, rt.id, { key: typed, url: url.trim(), ...(path.trim() && { path: path.trim() }) });
+      setListed(found);
+      return { title: `找到 ${found.length} 个模型`, detail: "在下面勾选要用的模型，第一个选中的是默认模型。" };
+    });
   };
   const signIn = async (how: RuntimeSignIn) => {
     const test = how.method === "custom" && how.test === true;
     setBusy(test ? "test" : how.method);
-    setError(undefined);
-    setWorks(false);
     setWaiting(undefined);
-    try {
-      setWaiting(await source.signInRuntime!(machine.id, rt.id, how));
-      if (test) setWorks(true);
-      else setKey("");
-    } catch (failure) { setError(failure instanceof Error && failure.message ? failure.message : "没能登录，请重试。"); }
-    finally { setBusy(undefined); }
+    const back = how.method === "own" || how.method === "chatgpt";
+    const [doing, failed] = test ? [`正在用 ${names[0]} 测试连接…`, "连接失败"]
+      : how.method === "custom" ? ["正在测试并保存…", "没有保存，登录方式不变"]
+      : back ? ["正在切换登录方式…", "没能切换登录方式"] : ["正在验证密钥…", "没有保存，登录方式不变"];
+    await attempt(back ? "ways" : "save", doing, failed, async () => {
+      const code = await source.signInRuntime!(machine.id, rt.id, how);
+      setWaiting(code);
+      if (test) return { title: "连接正常", detail: `${names[0]} 已经回复，可以使用这个地址。` };
+      setKey("");
+      // The code is what to do next.
+      if (code) return undefined;
+      return how.method === "custom" ? { title: "已保存，正在使用这个地址", detail: "下一条消息开始生效。" }
+        : back ? { title: `已改回 ${label} 自己的登录` } : { title: "已保存，正在使用这把密钥", detail: "下一条消息开始生效。" };
+    });
   };
+  const note = (at: Result["at"]) => result?.at === at && <ResultNote id={rt.id} result={result} />;
   /** Asks first, if the key takes the place of a sign-in that the person's terminal uses too. */
   const useKey = (how: RuntimeSignIn) => {
     if (replaces && (withKey || rt.login !== "logged_out")) setAsked(how);
@@ -391,6 +434,7 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
             busy={busy === way.method} disabled={disabled} onClick={() => signIn({ method: way.method })} />
         ))}
       </div>}
+      {note("ways")}
       {waiting && !withPlan && (
         <div className="set-sign-in__code" data-testid={`runtime-sign-in-code:${rt.id}`} role="status">
           <p>打开 OpenAI 的登录页，输入这个代码。15 分钟内有效，完成后这里会自动更新。</p>
@@ -402,18 +446,20 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
         </div>
       )}
       <DesktopSegGroup label="密钥用在哪个地址" testId={`runtime-address:${rt.id}`} value={address} options={ADDRESSES}
-        onChange={id => { setAddress(id); setError(undefined); setWorks(false); }} />
+        onChange={id => { setAddress(id); setResult(undefined); }} />
       {custom && <Field id={`runtime-url:${rt.id}`} label="地址" type="url" value={url} onChange={change(setUrl, true)} onSubmit={save} mono disabled={disabled}
         placeholder={example} />}
+      {custom && <small>{needs}</small>}
       <Field id={`runtime-key:${rt.id}`} label={withKey && !custom && !rt.apiKeyHost ? "换成另一把 API 密钥" : "API 密钥"} value={key} onChange={change(setKey, true)} onSubmit={save}
         masked mono disabled={disabled} />
       {custom && lists && <>
-        <Field id={`runtime-models-path:${rt.id}`} label="模型列表的路径，不填就用 /v1/models" type="url" value={path} onChange={change(setPath, true)} onSubmit={list} mono
-          disabled={disabled} placeholder="/v1/models" />
-        <div>
-          <Button testId={`runtime-models-list:${rt.id}`} label="获取模型列表" busyLabel="获取中…" compact busy={busy === "list"}
+        <div className="set-models-from">
+          <Field id={`runtime-models-path:${rt.id}`} label="模型列表路径（可以不填）" type="url" value={path} onChange={change(setPath, true)} onSubmit={list} mono
+            disabled={disabled} placeholder="/v1/models" />
+          <Button testId={`runtime-models-list:${rt.id}`} label="获取模型列表" busyLabel="获取中…" busy={busy === "list"}
             disabled={disabled || !typed || !url.trim()} onClick={list} />
         </div>
+        {note("list")}
       </>}
       {custom && <>
         {listed && <ModelChoice id={rt.id} listed={listed} chosen={names} disabled={disabled} onChange={next => change(setModels)(next.join(", "))} />}
@@ -427,12 +473,10 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
           : <Button testId={`runtime-key-environment:${rt.id}`} label="使用环境变量里的密钥" compact busy={busy === "environment"}
               disabled={disabled} onClick={() => useKey({ method: "environment" })} />}
       </div>
-      {error && <ErrorLine testId={`runtime-sign-in-error:${rt.id}`}>{error}</ErrorLine>}
-      {works && <small role="status" data-testid={`runtime-test-passed:${rt.id}`}>连接正常，已经用 {names[0]} 收到回复。</small>}
-      {(custom ? customFacts : facts).map(fact => <small key={fact}>{fact}</small>)}
-      <small>{custom
-        ? "密钥只发往这个地址，换地址时要重新填写。测试和保存时，会用第一个模型发一条很短的消息。已有的对话会在下一条消息时开始新的会话。"
-        : `环境变量指那台机器上的 ${variable}，点按钮时读取一次。账户是否有余额，要到发出第一条消息时才知道。`}</small>
+      {note("save")}
+      {custom
+        ? <Facts key="custom" title="使用自定义地址会有什么变化" lines={[...customFacts, "密钥只发往这个地址，换地址时要重新填写。", "测试和保存时，会用第一个模型发一条很短的消息。", "已有的对话会在下一条消息时开始新的会话。"]} />
+        : <Facts key="official" title="使用 API 密钥会有什么变化" lines={[...facts, `环境变量指那台机器上的 ${variable}，点按钮时读取一次。`, "账户是否有余额，要到发出第一条消息时才知道。"]} />}
       {asked && (
         <Modal id="runtime-replace-dialog" title={`替换 ${label} 现在的登录？`} onClose={() => setAsked(undefined)}
           footer={request => <>

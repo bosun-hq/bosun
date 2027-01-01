@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
-  DemoDataSource, demoLoginMethods, LoginMethodsFailure, profileOf, type DeviceRemovalOutcome, type DeviceRosterItem, type LoginMethodsPort,
+  CommandRejection, DemoDataSource, demoLoginMethods, LoginMethodsFailure, profileOf, type DeviceRemovalOutcome, type DeviceRosterItem, type LoginMethodsPort,
 } from "@bosun/client-core";
 import { afterEach, expect, it, vi } from "vitest";
 import { AccountPage } from "./AccountPage.tsx";
@@ -299,7 +299,7 @@ it("signs an agent in with a key, clears the field, and offers the way back", as
 
   signInRuntime.mockRejectedValueOnce(new Error("没有找到"));
   await act(async () => click("runtime-key-environment:claude"));
-  expect(screen.getByTestId("runtime-sign-in-error:claude")).toHaveTextContent("没有找到");
+  expect(screen.getByTestId("runtime-result:claude")).toHaveTextContent("没有找到");
 
   type("runtime-key:claude", " sk-ant-test ");
   await act(async () => click("runtime-key-save:claude"));
@@ -327,9 +327,19 @@ it("tries an address of one's own before it is used, and goes back to the agent'
   const typed = { method: "custom", key: "sk-test", url: "https://gateway.example.com/v1", models: ["big", "small"] };
   await act(async () => click("runtime-test:codex"));
   expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", { ...typed, test: true });
-  expect(screen.getByTestId("runtime-test-passed:codex")).toHaveTextContent("big");
+  expect(screen.getByTestId("runtime-result:codex")).toHaveTextContent("连接正常big 已经回复");
+  expect(screen.getByTestId("runtime-result:codex")).toHaveAttribute("data-tone", "ok");
+
+  // Each state looks and is announced in its own way.
+  let refuse = (_: Error) => {};
+  signInRuntime.mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }));
+  await act(async () => click("runtime-test:codex"));
+  expect(screen.getByRole("status")).toHaveAttribute("data-tone", "busy");
+  await act(async () => refuse(new CommandRejection("gateway_refused_key", "这个地址不接受这把密钥。", { detail: "HTTP 401: bad key ***" })));
+  expect(screen.getByRole("alert")).toHaveTextContent("连接失败这个地址不接受这把密钥。对方返回：HTTP 401: bad key ***");
+  expect(screen.getByRole("alert")).toHaveAttribute("data-tone", "error");
   type("runtime-models:codex", "big small");
-  expect(screen.queryByTestId("runtime-test-passed:codex")).toBeNull();
+  expect(screen.queryByTestId("runtime-result:codex")).toBeNull();
   expect(screen.getByTestId("runtime-key:codex")).toHaveValue("sk-test");
 
   await act(async () => click("runtime-key-save:codex"));
@@ -357,7 +367,7 @@ it("offers the models that an address of one's own lists, and still takes typed 
   gatewayModels.mockRejectedValueOnce(new Error("没有返回模型列表"));
   await act(async () => click("runtime-models-list:claude"));
   expect(gatewayModels).toHaveBeenLastCalledWith(machine.id, "claude", address);
-  expect(screen.getByTestId("runtime-sign-in-error:claude")).toHaveTextContent("没有返回模型列表");
+  expect(screen.getByTestId("runtime-result:claude")).toHaveTextContent("没有返回模型列表");
   type("runtime-models:claude", "typed");
 
   const many = Array.from({ length: 20 }, (_, n) => `m${n}`);
@@ -413,7 +423,7 @@ it("asks before a key replaces the sign-in that Codex has on the machine", async
   await act(async () => click("runtime-key-save:codex"));
   await act(async () => click("runtime-replace-confirm"));
   expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", { method: "api_key", key: "sk-test" });
-  expect(screen.getByTestId("runtime-sign-in-error:codex")).toHaveTextContent("不接受这把密钥");
+  expect(screen.getByTestId("runtime-result:codex")).toHaveTextContent("不接受这把密钥");
   expect(screen.getByTestId("runtime-key:codex")).toHaveValue("sk-test");
 
   await act(async () => click("runtime-key-environment:codex"));

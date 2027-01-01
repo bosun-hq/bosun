@@ -51,6 +51,7 @@ use crate::prs::{
     RUNTIME_UPDATE_CHECKS_SET,
 };
 use crate::queue::QueueEngine;
+use crate::runtimes::gateway::Refusal;
 use crate::runtimes::sign_in_command::RUNTIME_SIGN_IN;
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::service;
@@ -289,7 +290,11 @@ pub(crate) async fn dispatch_command(
                 let _ = session.publish_discovery(shared, true).await;
                 session.send_accepted(shared, sender, cmd_id, "applied", extra);
             }
-            Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+            Err(Refusal { reason, detail: None }) => session.send_rejected(shared, sender, cmd_id, reason),
+            Err(Refusal { reason, detail: Some(detail) }) => {
+                let body = json!({ "outcome": "rejected", "reason": reason, "detail": detail });
+                session.send_command_result(shared, sender, cmd_id, body.as_object().cloned().unwrap_or_default());
+            }
         },
         RUNTIME_UPDATE_CHECKS_SET => {
             handle_runtime_update_checks_set(session, shared, sender, cmd_id, body).await
