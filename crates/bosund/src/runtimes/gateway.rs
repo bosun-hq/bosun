@@ -34,6 +34,10 @@ pub(crate) const REFUSED_KEY: &str = "gateway_refused_key";
 pub(crate) const REFUSED_REQUEST: &str = "gateway_refused_request";
 pub(crate) const INCOMPATIBLE: &str = "gateway_incompatible";
 pub(crate) const BUSY: &str = "gateway_busy";
+/// OpenAI or Anthropic does not take the key.
+pub(crate) const KEY_REFUSED: &str = "key_refused";
+/// They could not be asked, or did not say.
+pub(crate) const KEY_UNCHECKED: &str = "key_unchecked";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Gateway {
@@ -179,7 +183,7 @@ impl Gateway {
                 codex_launch_env(),
             ),
         };
-        let answer = post(&format!("{}{path}", self.url), &headers, &body, &env).await.ok_or(UNREACHABLE)?;
+        let answer = send(&format!("{}{path}", self.url), &headers, Some(&body), &env).await.ok_or(UNREACHABLE)?;
         judge(&answer, mark)
     }
 }
@@ -219,6 +223,28 @@ fn usable_url(raw: &str) -> Option<String> {
     (!climbs).then(|| format!("{scheme}://{authority}{path}"))
 }
 
+/// Asks OpenAI or Anthropic whether they take `key`. It costs nothing, and does not tell whether the key has credit.
+pub(crate) async fn check_official(runtime: RuntimeId, key: &SecretBytes) -> Result<(), &'static str> {
+    let server = if runtime == RuntimeId::Claude { "https://api.anthropic.com" } else { "https://api.openai.com" };
+    check_key(runtime, server, key).await
+}
+
+pub(super) async fn check_key(runtime: RuntimeId, server: &str, key: &SecretBytes) -> Result<(), &'static str> {
+    let key = String::from_utf8_lossy(key.as_bytes());
+    let (headers, env) = match runtime {
+        RuntimeId::Claude => (vec!["anthropic-version: 2023-06-01".to_owned(), format!("x-api-key: {key}")], claude_launch_env()),
+        _ => (vec![format!("Authorization: Bearer {key}")], codex_launch_env()),
+    };
+    let answer = send(&format!("{server}/v1/models"), &headers, None, &env).await.ok_or(KEY_UNCHECKED)?;
+    match answer.status {
+        200 => Ok(()),
+        // A restricted key of OpenAI may not list models, and still be good for messages.
+        401 | 403 if answer.body.contains("Missing scopes") => Ok(()),
+        401 => Err(KEY_REFUSED),
+        _ => Err(KEY_UNCHECKED),
+    }
+}
+
 struct Answer {
     status: u16,
     body: String,
@@ -239,7 +265,8 @@ fn judge(answer: &Answer, mark: &str) -> Result<(), &'static str> {
 
 /// `curl` knows the proxy and the certificates of this machine, as the runtimes do. It follows no redirect, and
 /// gets the key through its input, where no other program sees it.
-async fn post(url: &str, headers: &[String], body: &Value, env: &HashMap<String, String>) -> Option<Answer> {
+/// Without a `body` it reads.
+async fn send(url: &str, headers: &[String], body: Option<&Value>, env: &HashMap<String, String>) -> Option<Answer> {
     let mut child = Command::new("curl")
         .args(["--disable", "--silent", "--no-buffer", "--include", "--globoff", "--suppress-connect-headers"])
         .args(["--proto", "=http,https", "--max-time", &TEST_TIMEOUT.as_secs().to_string(), "--config", "-"])
@@ -252,10 +279,13 @@ async fn post(url: &str, headers: &[String], body: &Value, env: &HashMap<String,
         .spawn()
         .ok()?;
     let mut config = format!("url = {}\n", escape_curl_config_value(url));
-    for header in headers.iter().map(String::as_str).chain(["Content-Type: application/json", "Accept: text/event-stream"]) {
+    let of_body: &[&str] = if body.is_some() { &["Content-Type: application/json", "Accept: text/event-stream"] } else { &[] };
+    for header in headers.iter().map(String::as_str).chain(of_body.iter().copied()) {
         config.push_str(&format!("header = {}\n", escape_curl_config_value(header)));
     }
-    config.push_str(&format!("data-raw = {}\n", escape_curl_config_value(&body.to_string())));
+    if let Some(body) = body {
+        config.push_str(&format!("data-raw = {}\n", escape_curl_config_value(&body.to_string())));
+    }
     let config = SecretBytes::new(config.into_bytes());
     let mut stdin = child.stdin.take()?;
     stdin.write_all(config.as_bytes()).await.ok()?;
@@ -308,7 +338,7 @@ pub(crate) fn remove_key_files(home: &Path, except: Option<&Path>) -> std::io::R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn gateway(runtime: RuntimeId, url: &str) -> Option<Gateway> {
@@ -376,13 +406,13 @@ mod tests {
     }
 
     /// Answers each request with what `answer` makes of it, and returns the address.
-    async fn server(answer: fn(&str) -> (u16, &'static str)) -> String {
+    pub(crate) async fn server(answer: fn(&str) -> (u16, &'static str)) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request = String::new();
-                while !request.contains("\"model\":\"m1\"") {
+                while !request.contains("\"model\":\"m1\"") && !(request.starts_with("GET ") && request.ends_with("\r\n\r\n")) {
                     let mut part = [0; 4096];
                     let read = stream.read(&mut part).await.unwrap();
                     assert!(read > 0, "{request}");
@@ -394,6 +424,30 @@ mod tests {
             }
         });
         format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn a_key_is_refused_only_by_a_clear_answer() {
+        let key = SecretBytes::new(b"sk-test".to_vec());
+        let openai = server(|request| {
+            assert!(request.starts_with("GET /v1/models HTTP/1.1\r\n") && !request.contains("Content-Type"), "{request}");
+            if request.contains("Authorization: Bearer sk-test\r\n") { (200, "{}") } else { (500, "") }
+        }).await;
+        assert_eq!(check_key(RuntimeId::Codex, &openai, &key).await, Ok(()));
+        let anthropic = server(|request| if request.contains("x-api-key: sk-test\r\n") { (200, "{}") } else { (401, "") }).await;
+        assert_eq!(check_key(RuntimeId::Claude, &anthropic, &key).await, Ok(()));
+        let answers: [(fn(&str) -> (u16, &'static str), _); 6] = [
+            (|_| (401, r#"{"error":{"code":"invalid_api_key"}}"#), Err(KEY_REFUSED)),
+            (|_| (403, r#"{"error":"Missing scopes: api.model.read"}"#), Ok(())),
+            (|_| (403, r#"{"error":{"code":"unsupported_country_region_territory"}}"#), Err(KEY_UNCHECKED)),
+            (|_| (429, ""), Err(KEY_UNCHECKED)),
+            (|_| (503, ""), Err(KEY_UNCHECKED)),
+            (|_| (302, ""), Err(KEY_UNCHECKED)),
+        ];
+        for (answer, expected) in answers {
+            assert_eq!(check_key(RuntimeId::Codex, &server(answer).await, &key).await, expected);
+        }
+        assert_eq!(check_key(RuntimeId::Codex, "http://127.0.0.1:1", &key).await, Err(KEY_UNCHECKED));
     }
 
     #[tokio::test]

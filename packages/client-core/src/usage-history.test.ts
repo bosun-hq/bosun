@@ -87,6 +87,14 @@ describe("usage history of the machines", () => {
     expect(only.machineRows?.map(row => [row.machineId, row.tokens])).toEqual([["mac", 10], ["box", 3]]);
   });
 
+  test("says that the account of a subscription may hold what a key of Claude Code used", () => {
+    const [a, b] = [`use_${"a".repeat(26)}`, `use_${"b".repeat(26)}`];
+    const usage = report([{ input: 10, output: 0, account: a, runtime: "claude" }, { input: 5, output: 0, account: b }]);
+    const note = (account: string | null) => usageSnapshot([machine("mac", { usage })], { ...ALL, account }, NOW).accountNote;
+    expect(note(a)).toContain("Claude Console");
+    expect([note(b), note(null)]).toEqual([undefined, undefined]);
+  });
+
   test("draws a year of days, with levels by rank", () => {
     const machines = [machine("mac", { usage: report([1, 2, 3, 1_000_000].map((input, i) => ({ input, output: 0, day: shiftUsageDay(DAY, -i * 20) }))) })];
     const days = usageCalendar(machines, { machineId: null, runtime: null }, NOW).filter(day => day.tokens > 0);

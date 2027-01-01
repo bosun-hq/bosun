@@ -649,7 +649,7 @@ pub(crate) fn persist_private_json<T: Serialize>(path: &Path, data: &T) -> io::R
 }
 
 /// Replaces a file that only the owner can read, all at once.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())

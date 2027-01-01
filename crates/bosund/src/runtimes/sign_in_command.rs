@@ -4,6 +4,7 @@
 //! signed in with stays as it is.
 //! No error here carries a word of a CLI, which could quote the key.
 
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -19,11 +20,12 @@ use tracing::{info, warn};
 use crate::config::user_home;
 use crate::crypto::DeviceIdentity;
 use crate::engine::{ask_agent, EngineShared};
+use crate::native_history::codex_home;
 use crate::protocol::RuntimeId;
 use crate::runtimes::catalog::{read_rpc_response, write_json_line};
 use crate::runtimes::codex::{codex_launch_env, CODEX_NO_TELEMETRY_ARGS};
 use crate::runtimes::discovery::find_runtime_binary;
-use crate::runtimes::gateway::Gateway;
+use crate::runtimes::gateway::{self, Gateway};
 use crate::secrets::{open_value, run_login, SecretBytes};
 
 pub(crate) const RUNTIME_SIGN_IN: &str = "runtime_sign_in";
@@ -107,7 +109,7 @@ fn read_gateway(runtime: RuntimeId, value: &SecretBytes) -> Result<(SecretBytes,
     Ok((key, Gateway::parse(runtime, &typed.url, &typed.models).ok_or("gateway_invalid")?))
 }
 
-/// Neither CLI checks a key before its first message. Codex even saves an empty one.
+/// Neither CLI looks at a key before its first message. Codex even saves an empty one.
 fn usable_key(key: SecretBytes) -> Option<SecretBytes> {
     let bytes = key.as_bytes();
     (!bytes.is_empty() && bytes.len() <= MAX_KEY_BYTES && bytes.iter().all(u8::is_ascii_graphic)).then_some(key)
@@ -143,6 +145,14 @@ pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Ma
         }
         method => method,
     };
+    // So would a wrong key, and by then it would have replaced the sign-in of Codex.
+    let method = match method {
+        Method::Environment => Method::ApiKey(environment_key(runtime).await.ok_or("no_environment_key")?),
+        method => method,
+    };
+    if let Method::ApiKey(key) = &method {
+        gateway::check_official(runtime, key).await?;
+    }
     let mut waiting = shared.sign_in_command.0.lock().await;
     let key = match method {
         Method::ChatGpt => {
@@ -167,24 +177,23 @@ pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Ma
             return Ok(Map::from_iter([("signIn".to_owned(), answer)]));
         }
         Method::ApiKey(key) => Some((key, None)),
-        Method::Environment => Some((environment_key(runtime).await.ok_or("no_environment_key")?, None)),
+        Method::Environment => unreachable!("read above"),
         Method::Custom { key, gateway, .. } => Some((key, Some(gateway))),
         Method::Own => None,
     };
-    let saved = match key {
+    let save = |saved| {
+        shared.machine_prefs.save_key(runtime, saved).map_err(|err| {
+            warn!(error = %err, %runtime, "failed to save a sign-in");
+            "sign_in_failed"
+        })
+    };
+    match key {
         // Codex keeps this one itself.
         Some((key, None)) if runtime == RuntimeId::Codex => {
-            if !run_login(&binary, key.as_bytes()).await {
-                return Err("sign_in_failed");
-            }
-            None
+            replace_codex_sign_in(&codex_home().join("auth.json"), run_login(&binary, key.as_bytes()), || save(None)).await?;
         }
-        key => key,
-    };
-    shared.machine_prefs.save_key(runtime, saved).map_err(|err| {
-        warn!(error = %err, %runtime, "failed to save a sign-in");
-        "sign_in_failed"
-    })?;
+        key => save(key)?,
+    }
     // A code that the person confirms later would replace this sign-in.
     if runtime == RuntimeId::Codex {
         if let Some(earlier) = waiting.take() {
@@ -194,6 +203,36 @@ pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Ma
     // It goes on when the answer no longer waits for it.
     let _ = tokio::time::timeout(REFRESH_WAIT, tokio::spawn(signed_in(Arc::clone(shared), runtime))).await;
     Ok(Map::new())
+}
+
+/// Runs `login`, which writes `file`, and then `finish`. If one of them fails, Codex has its earlier sign-in again.
+/// A sign-in that Codex keeps in the keychain is not in `file`, and Codex changes that one in a single step.
+async fn replace_codex_sign_in(
+    file: &Path, login: impl Future<Output = bool>, finish: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let read = || match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(SecretBytes::new(bytes))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
+    let before = read().map_err(|err| {
+        warn!(error = %err, "failed to read the sign-in of Codex before it is replaced");
+        "sign_in_failed"
+    })?;
+    let result = if login.await { finish() } else { Err("sign_in_failed") };
+    if result.is_err() {
+        let same = read().is_ok_and(|now| now.as_ref().map(SecretBytes::as_bytes) == before.as_ref().map(SecretBytes::as_bytes));
+        let restored = match before {
+            _ if same => Ok(()),
+            // The file may be a link to where the person keeps it.
+            Some(before) => crate::prs::write_private(&file.canonicalize().unwrap_or_else(|_| file.to_owned()), before.as_bytes()),
+            None => std::fs::remove_file(file),
+        };
+        if let Err(err) = restored {
+            warn!(error = %err, "failed to restore the sign-in of Codex");
+        }
+    }
+    result
 }
 
 /// The next message of each conversation is paid by the new sign-in, and the clients see it.
@@ -348,6 +387,36 @@ mod tests {
             assert_eq!(command(wrong, json!(null)).err(), Some(expected), "{field}");
         }
         assert_eq!(command(good, json!("yes")).err(), Some("invalid"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_has_its_earlier_sign_in_again_when_a_key_can_not_replace_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, file, codex) = (dir.path().join("kept.json"), dir.path().join("auth.json"), dir.path().join("codex"));
+        let run = |end: &str, saved: Result<(), &'static str>| {
+            crate::test_program::write(&codex, format!("#!/bin/sh\n/bin/cat > '{}'\n{end}\n", file.display())).unwrap();
+            let (codex, file) = (codex.clone(), file.clone());
+            async move { replace_codex_sign_in(&file, run_login(&codex, KEY.as_bytes()), || saved).await }
+        };
+        for before in [Some("chatgpt"), None] {
+            for (end, saved) in [("exit 1", Ok(())), ("exit 0", Err("sign_in_failed"))] {
+                let _ = std::fs::remove_file(&file);
+                if let Some(before) = before {
+                    std::fs::write(&kept, before).unwrap();
+                    std::os::unix::fs::symlink(&kept, &file).unwrap();
+                }
+                assert_eq!(run(end, saved).await, Err("sign_in_failed"));
+                assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), before);
+                if before.is_some() {
+                    assert!(file.is_symlink());
+                    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+                }
+            }
+        }
+        run("exit 0", Ok(())).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), KEY);
     }
 
     #[cfg(unix)]
