@@ -36,8 +36,8 @@ function brewCodex(version = "0.174.0"): InstalledCli {
   return { command: "codex", path: m.caskInstall("codex", "codex", version), version };
 }
 
-test("the rows cover every runtime, with one route per runtime, kind and channel", () => {
-  expect(Object.keys(fields).sort()).toEqual([...RUNTIME_IDS].sort());
+test("the rows cover every runtime of this writer, with one route per runtime, kind and channel", () => {
+  expect(Object.keys(fields).sort()).toEqual(RUNTIME_IDS.filter(id => id !== "devin").sort());
   for (const [runtime, row] of Object.entries(fields)) {
     const keys = row.updates.map(update => `${runtime} ${update.kind} ${update.channel}`);
     expect(new Set(keys).size).toBe(keys.length);

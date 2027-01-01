@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Grok, DSH (DeepSeek Harness) and Devin can be used like Antigravity, as experimental agents: install and sign in to their command line on the machine. Each decides itself what it asks for, and what it asks is approved on your device. The tokens of each conversation and the usage page include them. Tokens that subagents of DSH use are not counted. None of them has been tested with a real account yet.
 - 发布网站 works without a here.now key of your own. Like automatic publishing it then uses Bosun's account, if the API server has website publishing on. The preview says whose account it is, who can open the page and which files go out. A key that here.now refuses is never replaced by Bosun's account, and turning automatic publishing off does not stop you from publishing by hand. A site in Bosun's account can be taken down in the same dialog, also after the artifact got a new version.
 - Previews of artifacts load again after a reconnect, and no longer wait for slow storage.
 - Messages sent from an artifact, such as 批注, leave the queue when they run. They used to look like they were waiting for good when another message ran before them. While they wait they can be edited, cancelled and sent early like any message. Messages that an earlier version left waiting are corrected when the background service starts, and none of them runs again.

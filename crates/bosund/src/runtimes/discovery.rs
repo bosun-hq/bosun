@@ -1,7 +1,5 @@
-//! Fast parallel CLI discovery & read-only login probe strictly locked to V1's 3 active runtimes:
-//! `claude`, `codex`, and `agy`.
+//! Fast parallel CLI discovery & read-only login probe of every runtime in `RuntimeId::ALL`.
 //!
-//! Hidden runtimes are never probed.
 //! Antigravity red lines: never reads `~/.gemini/*/conversations/*.db`, never reads
 //! `antigravity-oauth-token` / `acp-auth-state.json`, never calls private Google endpoints.
 
@@ -38,14 +36,9 @@ pub struct DiscoveredRuntime {
     pub summary: RuntimeSummary,
 }
 
-/// Discovers ONLY the 3 active V1 runtimes (`claude`, `codex`, `agy`) in parallel.
+/// Discovers all runtimes in parallel.
 pub async fn discover_active_runtimes(usage_store: Option<&UsageStore>) -> Vec<DiscoveredRuntime> {
-    let (claude, codex, agy) = tokio::join!(
-        probe_one(RuntimeId::Claude, usage_store),
-        probe_one(RuntimeId::Codex, usage_store),
-        probe_one(RuntimeId::Agy, usage_store),
-    );
-    vec![claude, codex, agy]
+    futures_util::future::join_all(RuntimeId::ALL.map(|runtime| probe_one(runtime, usage_store))).await
 }
 
 pub async fn probe_one(
@@ -123,6 +116,9 @@ pub async fn probe_one(
                 (LoginState::Unknown, None)
             }
         }
+        RuntimeId::Dsh if crate::runtimes::dsh::has_credentials() => (LoginState::LoggedIn, None),
+        // They tell it themselves (`sign_in.rs`).
+        RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => (LoginState::Unknown, None),
     };
 
     let cached_models = usage_store
@@ -184,6 +180,12 @@ pub(crate) fn runtime_binary_candidates(runtime: RuntimeId, home: &Path) -> Vec<
             home.join("Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
         ],
         RuntimeId::Agy => vec![home.join(".local/bin/agy")],
+        RuntimeId::Grok => vec![home.join(".grok/bin/grok")],
+        RuntimeId::Dsh => {
+            let app = "Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh";
+            vec![Path::new("/").join(app), home.join(app)]
+        }
+        RuntimeId::Devin => Vec::new(),
     };
 
     search_dirs.into_iter().map(|dir| dir.join(cmd)).chain(extra_candidates).collect()
@@ -399,10 +401,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discover_active_runtimes_returns_exactly_v1_three() {
+    async fn discovery_reports_every_runtime() {
         let usage = UsageStore::open_in_memory().unwrap();
         let found = discover_active_runtimes(Some(&usage)).await;
         let ids: Vec<RuntimeId> = found.iter().map(|r| r.id).collect();
-        assert_eq!(ids, vec![RuntimeId::Claude, RuntimeId::Codex, RuntimeId::Agy]);
+        assert_eq!(ids, RuntimeId::ALL);
     }
 }

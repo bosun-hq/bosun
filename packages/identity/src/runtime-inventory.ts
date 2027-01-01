@@ -1,9 +1,9 @@
 // BOS-303's machine runtime summary inside the encrypted §11.5 discovery body.
-import { readRuntimeProfiles, type ProfileId } from "@bosun/protocol";
+import { isProfileRuntime, readRuntimeProfiles, type ProfileId } from "@bosun/protocol";
 import { readRuntimeUpdate, type RuntimeUpdate } from "./runtime-update.ts";
 
 export const RUNTIME_IDS = [
-  "claude", "codex", "dsh", "agy", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx",
+  "claude", "codex", "dsh", "agy", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx", "devin",
 ] as const;
 export const LIMIT_WINDOWS = ["five_hour", "weekly", "primary", "secondary", "unknown"] as const;
 export const MODEL_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -192,7 +192,7 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
     const telemetry = privacy?.telemetry;
     const models = readRuntimeModels(row.models);
     const profiles = readRuntimeProfiles(id, row.profiles);
-    const buildState = (id === "agy" || (id === "claude" && row.buildState === "outdated")) && (RUNTIME_BUILD_STATES as readonly unknown[]).includes(row.buildState)
+    const buildState = (isProfileRuntime(id) || (id === "claude" && row.buildState === "outdated")) && (RUNTIME_BUILD_STATES as readonly unknown[]).includes(row.buildState)
       ? row.buildState as RuntimeBuildState : undefined;
     const version = runtimeVersion(row.version);
     const validCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;

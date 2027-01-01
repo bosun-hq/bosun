@@ -264,7 +264,7 @@ impl MachinePreferencesStore {
             match runtime {
                 RuntimeId::Claude => guard.claude_api_key_override = Some(available),
                 RuntimeId::Codex => guard.codex_api_key_override = Some(available),
-                RuntimeId::Agy => {}
+                RuntimeId::Agy | RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => {}
             }
         }
     }

@@ -1,8 +1,8 @@
 //! What one CLI that speaks the Agent Client Protocol does in its own way. Everything else is the driver's
 //! (`runtimes/acp.rs`), so a CLI is connected by describing it here and not by driving it again.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -34,6 +34,14 @@ pub(crate) struct ResultExtras {
     pub used: Option<u64>,
 }
 
+/// What a CLI writes on this machine about the tokens of its session, when it doesn't tell them in the protocol.
+pub(crate) struct OwnLog {
+    pub file: fn(&HashMap<String, String>, &str) -> Option<PathBuf>,
+    /// The `usage` of what was written since a time, and whether the turn's end was written. `None` when no
+    /// request is in it.
+    pub spent: fn(&[u8], i64) -> (Option<Value>, bool),
+}
+
 pub(crate) struct Dialect {
     pub id: RuntimeId,
     /// The arguments after the binary. Nothing else is ever passed: options that let the CLI run without
@@ -48,6 +56,9 @@ pub(crate) struct Dialect {
     pub refuses: fn(Option<&str>) -> Option<String>,
     /// The sign-in to select before a session opens, from the answer to `initialize`. Never one that opens a browser.
     pub sign_in: fn(&Value, &HashMap<String, String>) -> Option<String>,
+    /// Whether the CLI is signed in, from the answer to `initialize` and, if it was asked, the one that opened a
+    /// session. `None` when they don't tell.
+    pub signed_in: fn(&Value, Option<&Value>) -> Option<bool>,
     /// `_meta` of the request that opens a session.
     pub session_meta: fn() -> Option<Value>,
     /// Whether `session/load` continues a session. It repeats the conversation, which is not shown again.
@@ -56,8 +67,10 @@ pub(crate) struct Dialect {
     pub modes: Option<Modes>,
     /// Gives a report of a tool call the fields of ACP that the CLI leaves out. `known` is the call so far.
     pub tool: fn(&mut Value, Option<&Value>, &Path),
-    /// Gives any other report, and the result of a prompt, the fields that the driver reads.
-    pub report: fn(&mut Value) -> ResultExtras,
+    /// Gives any other report, and the result of a prompt, the fields that the driver reads. The set lasts for
+    /// one turn, and is there to know a report that comes twice.
+    pub report: fn(&mut Value, &mut HashSet<String>) -> ResultExtras,
+    pub log: Option<OwnLog>,
     pub edits: &'static [EditTool],
     /// The input fields that name the file a tool reads or changes.
     pub paths: &'static [&'static str],
@@ -115,10 +128,17 @@ pub(crate) fn no_meta() -> Option<Value> {
 
 pub(crate) fn no_tool(_: &mut Value, _: Option<&Value>, _: &Path) {}
 
-pub(crate) fn no_report(_: &mut Value) -> ResultExtras {
+pub(crate) fn no_report(_: &mut Value, _: &mut HashSet<String>) -> ResultExtras {
     ResultExtras::default()
 }
 
 pub(crate) fn no_failure(_: Option<i64>, _: &str) -> Option<Failure> {
     None
+}
+
+/// Reports and requests of one call must name a file the same way.
+pub(crate) fn make_absolute(path: &mut Value, cwd: &Path) {
+    if let Some(whole) = path.as_str().filter(|path| !path.is_empty() && !path.starts_with('~')).map(|path| cwd.join(path)) {
+        *path = Value::String(whole.to_string_lossy().into_owned());
+    }
 }

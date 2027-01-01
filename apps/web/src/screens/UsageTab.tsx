@@ -14,6 +14,7 @@ import {
   type UsageRange,
   type UsageSnapshot,
   type UsageViewTab,
+  VISIBLE_RUNTIMES,
 } from "@bosun/client-core";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
@@ -507,7 +508,7 @@ export function UsageTab({
   const everything = runtime !== null || machineId !== null || account !== null
     ? source.usage({ range, machineId: null, runtime: null })
     : data;
-  const runtimes: readonly RuntimeLabel[] = everything.activeRuntimes.length > 0 ? everything.activeRuntimes : ["Claude Code", "Codex", "Antigravity"];
+  const runtimes: readonly RuntimeLabel[] = everything.activeRuntimes.length > 0 ? everything.activeRuntimes : VISIBLE_RUNTIMES.map(row => row.label);
   const accounts = data.accounts ?? [];
   const pill = (id: NonNullable<typeof picker>, label: string, disabled = false) => (
     <button type="button" className="trigger-pill" data-testid={`usage-filter-${id}`} disabled={disabled} onClick={() => setPicker(id)}>

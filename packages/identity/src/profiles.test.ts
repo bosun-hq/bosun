@@ -44,15 +44,17 @@ describe("inventory readers", () => {
     expect(rows.find(row => row.id === "agy")!.profiles).toEqual(["agy_native_default"]);
   });
 
-  test("an Antigravity row keeps its build state only when it is a known value", () => {
+  test("a row keeps its build state only when its runtime can have it and it is a known value", () => {
     const rows = readRuntimeSummaries([
       { id: "agy", login: "unknown", version: "1.5.26", healthy: false, buildState: "outdated", profiles: ["agy_native_default"] },
-      { id: "dsh", login: "logged_in", buildState: "outdated" },
+      { id: "devin", login: "logged_in", buildState: "quarantined" },
+      { id: "codex", login: "logged_in", buildState: "outdated" },
       { id: "claude", login: "logged_in", version: "2.1.30", healthy: false, buildState: "outdated" },
     ])!;
     expect(rows.find(row => row.id === "agy")).toMatchObject({ version: "1.5.26", healthy: false, buildState: "outdated" });
     expect(rows.find(row => row.id === "claude")).toMatchObject({ buildState: "outdated" });
-    expect(rows.find(row => row.id === "dsh")).not.toHaveProperty("buildState");
+    expect(rows.find(row => row.id === "devin")).toMatchObject({ buildState: "quarantined" });
+    expect(rows.find(row => row.id === "codex")).not.toHaveProperty("buildState");
     expect(readRuntimeSummaries([{ id: "agy", login: "unknown", buildState: "maybe" }])![0]).not.toHaveProperty("buildState");
   });
 

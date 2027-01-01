@@ -113,7 +113,7 @@ import { quotaFailures } from "./models/quota-error.ts";
 import { usageCalendar, withUsageAllowed } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
-import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
+import { isVisibleRuntime, PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, questionRecord, readQuestionReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
@@ -851,9 +851,8 @@ function normalizeWorkspaceMode(raw: string | undefined): WorkspaceMode {
 
 function normalizeRuntimeId(raw: string | undefined): RuntimeId {
   const lower = (raw ?? "claude").toLowerCase();
-  if (lower === "codex") return "codex";
-  if (lower === "agy" || lower === "antigravity") return "agy";
-  return "claude";
+  if (lower === "antigravity") return "agy";
+  return isVisibleRuntime(lower) ? lower : "claude";
 }
 
 function mapSubtaskState(raw: string): SubtaskState {

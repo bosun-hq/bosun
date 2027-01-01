@@ -20,13 +20,16 @@ pub const FRAME_BOOT_LIMIT: usize = 16;
 // Runtimes, Permission Modes, Workspace Modes
 // ---------------------------------------------------------------------------
 
-/// V1 active runtimes: `claude`, `codex`, and `agy`.
+/// The runtimes of a writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuntimeId {
     Claude,
     Codex,
     Agy,
+    Grok,
+    Dsh,
+    Devin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +45,23 @@ pub struct RuntimeMetadata {
 }
 
 impl RuntimeId {
-    pub const ALL: [RuntimeId; 3] = [RuntimeId::Claude, RuntimeId::Codex, RuntimeId::Agy];
+    pub const ALL: [RuntimeId; 6] = [
+        RuntimeId::Claude,
+        RuntimeId::Codex,
+        RuntimeId::Agy,
+        RuntimeId::Grok,
+        RuntimeId::Dsh,
+        RuntimeId::Devin,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             RuntimeId::Claude => "claude",
             RuntimeId::Codex => "codex",
             RuntimeId::Agy => "agy",
+            RuntimeId::Grok => "grok",
+            RuntimeId::Dsh => "dsh",
+            RuntimeId::Devin => "devin",
         }
     }
 
@@ -57,6 +70,9 @@ impl RuntimeId {
             RuntimeId::Claude => "Claude Code",
             RuntimeId::Codex => "Codex",
             RuntimeId::Agy => "Antigravity",
+            RuntimeId::Grok => "Grok",
+            RuntimeId::Dsh => "DSH",
+            RuntimeId::Devin => "Devin",
         }
     }
 
@@ -65,6 +81,9 @@ impl RuntimeId {
             RuntimeId::Claude => "Claude",
             RuntimeId::Codex => "Codex",
             RuntimeId::Agy => "Antigravity",
+            RuntimeId::Grok => "Grok",
+            RuntimeId::Dsh => "DSH",
+            RuntimeId::Devin => "Devin",
         }
     }
 
@@ -73,6 +92,9 @@ impl RuntimeId {
             RuntimeId::Claude => "claude",
             RuntimeId::Codex => "codex",
             RuntimeId::Agy => "agy",
+            RuntimeId::Grok => "grok",
+            RuntimeId::Dsh => "dsh",
+            RuntimeId::Devin => "devin",
         }
     }
 
@@ -108,6 +130,47 @@ impl RuntimeId {
                 supports_subtasks: true,
                 supports_live_quota: true,
             },
+            RuntimeId::Grok => RuntimeMetadata {
+                id: RuntimeId::Grok,
+                wire_id: "grok",
+                display_name: "Grok",
+                short_label: "Grok",
+                binary_name: "grok",
+                series_color_token: "fish-4",
+                supports_subtasks: true,
+                supports_live_quota: false,
+            },
+            RuntimeId::Dsh => RuntimeMetadata {
+                id: RuntimeId::Dsh,
+                wire_id: "dsh",
+                display_name: "DSH",
+                short_label: "DSH",
+                binary_name: "dsh",
+                series_color_token: "series-dsh",
+                supports_subtasks: true,
+                supports_live_quota: false,
+            },
+            RuntimeId::Devin => RuntimeMetadata {
+                id: RuntimeId::Devin,
+                wire_id: "devin",
+                display_name: "Devin",
+                short_label: "Devin",
+                binary_name: "devin",
+                series_color_token: "fish-3",
+                supports_subtasks: true,
+                supports_live_quota: false,
+            },
+        }
+    }
+
+    /// The execution profile of a runtime that decides itself what it asks for. It can't be kept to reading.
+    pub const fn native_profile(self) -> Option<&'static str> {
+        match self {
+            RuntimeId::Claude | RuntimeId::Codex => None,
+            RuntimeId::Agy => Some("agy_native_default"),
+            RuntimeId::Grok => Some("grok_native_default"),
+            RuntimeId::Dsh => Some("dsh_native_default"),
+            RuntimeId::Devin => Some("devin_native_default"),
         }
     }
 
@@ -130,8 +193,11 @@ impl FromStr for RuntimeId {
             "claude" | "claude code" => Ok(RuntimeId::Claude),
             "codex" => Ok(RuntimeId::Codex),
             "agy" | "antigravity" => Ok(RuntimeId::Agy),
+            "grok" => Ok(RuntimeId::Grok),
+            "dsh" => Ok(RuntimeId::Dsh),
+            "devin" => Ok(RuntimeId::Devin),
             other => Err(format!(
-                "unsupported runtime '{other}' (V1 supports only: claude, codex, agy)"
+                "unsupported runtime '{other}' (supported: claude, codex, agy, grok, dsh, devin)"
             )),
         }
     }

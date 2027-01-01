@@ -22,6 +22,7 @@ import {
   type PermissionMode,
   type ProjectHome,
   type ThreadId,
+  runsUnderProfile,
   runtimeMeta,
   signedOutRuntime,
   signInHint,
@@ -362,10 +363,10 @@ export function NewThreadScreen({
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
   const presenceUnknown = Boolean(connection === "connected" && activeMachine?.presenceUnknown);
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
-  const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
+  const isNativeProfileRuntime = runsUnderProfile(effectiveChoice?.runtimeId);
   const machineCap = modeCeiling(activeMachine, activeRuntimeId);
   const effectivePermissionMode = startingMode(activeMachine, activeRuntimeId, permissionMode);
-  // Antigravity cannot be kept to reading. A draft that asked for that does not get more without a word.
+  // An agent with a profile cannot be kept to reading. A draft that asked for that does not get more without a word.
   const modeWidened = askedMode === "read_only" && effectivePermissionMode !== "read_only";
   const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && workspace.complete && !chatUnsupported && !machineOffline && !presenceUnknown && !machineGone && !folderGone && !problem && !modeWidened);
   const remote = projectRemote(members, allMachines);
@@ -493,7 +494,7 @@ export function NewThreadScreen({
   const machineHint = (machineNote || canAdd || isNativeProfileRuntime || otherDrafts.length > 0) && (
     <div className="bosun-new-thread__machine-note" data-testid="new-thread-machine-note">
       {machineNote && <span role="status">{machineNote}</span>}
-      {isNativeProfileRuntime && !machineNote && <span role="status">Antigravity 不能派子任务。要把工作拆给几个智能体，请选 Claude Code 或 Codex。</span>}
+      {isNativeProfileRuntime && !machineNote && <span role="status">{runtimeMeta(activeRuntimeId).label} 不能派子任务。要把工作拆给几个智能体，请选 Claude Code 或 Codex。</span>}
       {otherDrafts.map(({ key, label, onOpen }) => (
         <span key={key} data-testid="new-thread-other-draft">
           {label}

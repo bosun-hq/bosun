@@ -173,6 +173,8 @@ pub(in crate::runtimes) struct Link {
     integrity: StdMutex<GrantIntegrity>,
     pub native: StdMutex<Native>,
     windows: StdMutex<HashMap<String, u64>>,
+    /// What this turn reported about its tokens.
+    reported: StdMutex<HashSet<String>>,
     /// The CLI repeats the conversation that it continues.
     repeating: AtomicBool,
     mode_changed: Notify,
@@ -417,6 +419,7 @@ impl Link {
         *guard(&self.events) = Some(events);
         *guard(&self.speaking) = None;
         guard(&self.pictures).clear();
+        guard(&self.reported).clear();
         let home = guard(&self.hooks).extras.extra_env.get("HOME").map_or_else(user_home, PathBuf::from);
         let session = guard(&self.session).clone().unwrap_or_default();
         *guard(&self.drawn) = if self.d.is_agy { Drawn::begin(&home, &session) } else { Drawn::default() };
@@ -621,7 +624,7 @@ impl Link {
             return;
         }
         if !is_call {
-            (self.d.report)(call);
+            self.report(call);
             return;
         }
         let id = call["toolCallId"].as_str().unwrap_or("").to_owned();
@@ -630,12 +633,18 @@ impl Link {
         if self.d.empty_means_new {
             let absent = guard(&self.absent).get(&id).cloned().unwrap_or_default();
             for block in call["content"].as_array_mut().into_iter().flatten() {
-                let new = block["path"].as_str().is_some_and(|path| absent.contains(Path::new(path)));
+                let new = block["path"].as_str().map(Path::new)
+                    .is_some_and(|path| absent.contains(path) || path.symlink_metadata().is_err());
                 if new && block["oldText"] == "" {
                     block["oldText"] = Value::Null;
                 }
             }
         }
+    }
+
+    /// Runs for every report, and for the result of a prompt.
+    pub(in crate::runtimes) fn report(&self, report: &mut Value) -> super::dialect::ResultExtras {
+        (self.d.report)(report, &mut guard(&self.reported))
     }
 
     fn repeats(&self, update: &Value) -> bool {
@@ -1444,7 +1453,7 @@ pub(in crate::runtimes) struct AcpProcess {
 }
 
 /// A file that only this process's CLI reads, and that goes with it.
-pub(in crate::runtimes) struct LaunchFile(PathBuf);
+pub(crate) struct LaunchFile(PathBuf);
 
 impl LaunchFile {
     fn write(text: &str) -> std::io::Result<Self> {
@@ -1541,6 +1550,7 @@ impl AcpProcess {
             integrity: StdMutex::new(GrantIntegrity::of(d.edits)),
             native: Default::default(),
             windows: Default::default(),
+            reported: Default::default(),
             repeating: AtomicBool::new(false),
             mode_changed: Notify::new(),
             pinned: StdMutex::new(d.modes.as_ref().map_or("", |modes| modes.asks)),

@@ -1,6 +1,6 @@
 //! Data-only context for a runtime switch. Never serialize a record or native
 //! session wholesale: only the fields selected below may leave the writer.
-use crate::protocol::RecordBody;
+use crate::protocol::{RecordBody, RuntimeId};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -11,10 +11,7 @@ const MASK: &str = "[redacted]";
 
 fn workspace(runtime: &str, scratch: bool) -> Value {
     // Neither a directory name nor Git metadata is part of the input.
-    let runtime = match runtime {
-        "codex" | "claude" | "agy" => runtime,
-        _ => "unavailable",
-    };
+    let runtime = runtime.parse::<RuntimeId>().map_or("unavailable", RuntimeId::as_str);
     json!({
         "runtime": runtime, "machine": "local",
         "project": (!scratch).then_some("unavailable"),

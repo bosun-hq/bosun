@@ -1,7 +1,7 @@
 import { parseTaskRequest, ProtocolError, type RecordBody, type TaskDecisionBinding } from "@bosun/protocol";
 import type { AttentionItem, Machine, MachineId, PermissionMode, RuntimeId, RuntimeLabel, ThreadId, ThreadLocation } from "../types.ts";
 import type { MachineNameOf } from "./daemon-text.ts";
-import { runtimeMeta } from "./runtime-visibility.ts";
+import { isVisibleRuntime, runtimeMeta } from "./runtime-visibility.ts";
 
 export type IncomingTaskState = "pending" | "accepted" | "declined" | "expired" | "withdrawn";
 
@@ -84,7 +84,7 @@ export function readIncomingTask(
   const { data } = record;
   const target = context.machines.find(m => m.id === owner.target);
   const project = target?.projects.find(p => p.id === data.project);
-  const runtimeId: RuntimeId = data.runtime === "codex" || data.runtime === "agy" ? data.runtime : "claude";
+  const runtimeId: RuntimeId = isVisibleRuntime(data.runtime) ? data.runtime : "claude";
   const runtime: RuntimeLabel = runtimeMeta(runtimeId).label;
   const permissionMode: PermissionMode = data.mode === "auto" ? "auto_edit" : data.mode;
   const noProject = !project && data.project === NO_PROJECT;

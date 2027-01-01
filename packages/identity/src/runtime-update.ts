@@ -60,7 +60,7 @@ export const AGY_UPDATE_MINIMUM_VERSION = "1.5.25";
 export const CLAUDE_MINIMUM_VERSION = "2.1.38";
 /** The runtimes with a vendor install and update page, which an expired command falls back to. */
 export const RUNTIME_UPDATE_DOCS_RUNTIMES: ReadonlySet<string> = new Set([
-  "claude", "agy", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx",
+  "claude", "agy", "cursor", "opencode", "grok", "kiro", "pi", "muse", "fx", "devin",
 ]);
 
 const FIELDS = new Set(["v", "kind", "source", "channel", "status", "latest", "offer", "hint", "reason", "checkedAt"]);

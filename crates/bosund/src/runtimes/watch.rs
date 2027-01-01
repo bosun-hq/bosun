@@ -12,7 +12,7 @@ use crate::usage_history::{claude_account_on_disk, claude_metadata_path};
 pub(crate) const CHECK_MS: i64 = 10_000;
 /// A CLI can still be unpacking when it is first seen, so it is looked at once more.
 const AGAIN_MS: i64 = 20_000;
-/// How often Antigravity, which keeps its sign-in where only it can read it, is asked whether it is signed in.
+/// How often an ACP agent, which keeps its sign-in where only it can read it, is asked whether it is signed in.
 const SIGN_IN_MS: i64 = 25_000;
 /// The same when nothing about it changed for `RECENT_MS`.
 const IDLE_SIGN_IN_MS: i64 = 2 * 60_000;
@@ -41,7 +41,7 @@ pub(crate) struct Watch {
     seen: Option<Seen>,
     checked_at: i64,
     again_at: Option<i64>,
-    agy_changed_at: i64,
+    acp_changed_at: i64,
     /// When to read a sign-in again that could not be read, and how long the wait was.
     unread: Option<(i64, i64)>,
 }
@@ -53,6 +53,7 @@ struct Seen {
     claude_file: Stamp,
     claude_signed_in: bool,
     agy_dirs: Vec<Stamp>,
+    dsh_key: Stamp,
 }
 
 impl Seen {
@@ -76,6 +77,7 @@ impl Seen {
             claude_file,
             claude_signed_in: home.join(".claude/.credentials.json").exists(),
             agy_dirs: ["antigravity-cli", "antigravity"].map(|dir| stamp(&gemini.join(dir))).to_vec(),
+            dsh_key: stamp(&home.join(".dsh/.credentials.yaml")),
         }
     }
 }
@@ -93,13 +95,14 @@ impl Watch {
         self.checked_at = now;
         let seen = Seen::now(home, self.seen.as_ref());
         let Some(before) = self.seen.replace(seen) else {
-            self.agy_changed_at = now;
+            self.acp_changed_at = now;
             return false;
         };
         let after = self.seen.as_ref().expect("set above");
-        let agy = RuntimeId::ALL.iter().position(|id| *id == RuntimeId::Agy).expect("one of all");
-        if before.agy_dirs != after.agy_dirs || before.binaries[agy] != after.binaries[agy] {
-            self.agy_changed_at = now;
+        let acp_binary = RuntimeId::ALL.iter().zip(before.binaries.iter().zip(&after.binaries))
+            .any(|(id, (before, after))| id.speaks_acp() && before != after);
+        if before.agy_dirs != after.agy_dirs || acp_binary {
+            self.acp_changed_at = now;
         }
         if before.binaries != after.binaries {
             self.again_at = Some(now + AGAIN_MS);
@@ -109,7 +112,9 @@ impl Watch {
             self.again_at = None;
             return true;
         }
-        before.claude_account != after.claude_account || before.claude_signed_in != after.claude_signed_in
+        before.claude_account != after.claude_account
+            || before.claude_signed_in != after.claude_signed_in
+            || before.dsh_key != after.dsh_key
     }
 
     /// Whether to read the sign-ins again, because one of them `is_unread`.
@@ -127,14 +132,14 @@ impl Watch {
         true
     }
 
-    /// How long to wait before asking Antigravity again whether the person signed in.
-    pub(crate) fn agy_sign_in_interval(&self, now: i64) -> i64 {
-        if now - self.agy_changed_at < RECENT_MS { SIGN_IN_MS } else { IDLE_SIGN_IN_MS }
+    /// How long to wait before asking an ACP agent again whether the person signed in.
+    pub(crate) fn acp_sign_in_interval(&self, now: i64) -> i64 {
+        if now - self.acp_changed_at < RECENT_MS { SIGN_IN_MS } else { IDLE_SIGN_IN_MS }
     }
 
     /// The person asked for it, so they are probably signing in.
     pub(crate) fn person_asked(&mut self, now: i64) {
-        self.agy_changed_at = now;
+        self.acp_changed_at = now;
     }
 }
 
@@ -182,6 +187,12 @@ mod tests {
             assert!(check(&mut watch));
             assert!(!check(&mut watch));
         }
+
+        assert!(!check(&mut watch));
+        std::fs::create_dir_all(home.join(".dsh")).unwrap();
+        std::fs::write(home.join(".dsh/.credentials.yaml"), "k").unwrap();
+        assert!(check(&mut watch));
+        assert!(!check(&mut watch));
     }
 
     #[test]
@@ -201,10 +212,10 @@ mod tests {
         let mut watch = Watch::default();
         let start = 1_800_000_000_000;
         watch.changed_in(home.path(), start);
-        assert!(watch.agy_sign_in_interval(start) <= 30_000);
-        assert_eq!(watch.agy_sign_in_interval(start + RECENT_MS), IDLE_SIGN_IN_MS);
+        assert!(watch.acp_sign_in_interval(start) <= 30_000);
+        assert_eq!(watch.acp_sign_in_interval(start + RECENT_MS), IDLE_SIGN_IN_MS);
         std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
         assert!(!watch.changed_in(home.path(), start + RECENT_MS));
-        assert!(watch.agy_sign_in_interval(start + RECENT_MS + 1) <= 30_000);
+        assert!(watch.acp_sign_in_interval(start + RECENT_MS + 1) <= 30_000);
     }
 }

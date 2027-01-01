@@ -535,6 +535,24 @@ const ENTRIES = {
       statement: machine => experimentalStatement("fx", machine),
     },
   },
+  devin: {
+    label: "Devin",
+    shortLabel: "Devin",
+    hidden: true,
+    experimental: true,
+    mark: { icon: "prompt", color: "description", tile: "bg-fill-weak" },
+    settings: { rank: 11, onlyWhenReported: true },
+    usage: { title: "Devin 用量", series: true },
+    subtaskTarget: false,
+    signIn: [{ command: "devin auth login" }],
+    updates: { cliName: "devin", docs: "https://docs.devin.ai/cli" },
+    approvals: { onceOnly: true, boundCwd: true, ownCallCard: true },
+    profile: {
+      id: "devin_native_default",
+      name: "Devin 执行配置",
+      statement: machine => experimentalStatement("Devin", machine),
+    },
+  },
 } as const satisfies Record<RuntimeId, RuntimeSpec>;
 
 type Entry = (typeof ENTRIES)[RuntimeId];

@@ -363,6 +363,8 @@ pub fn compute_runtime_log_source_keys(
             RuntimeId::Claude => &roots.claude_projects,
             RuntimeId::Codex => &roots.codex_sessions,
             RuntimeId::Agy => &roots.agy_conversations,
+            // Bosun's own record is all there is of them.
+            RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => &[],
         };
         let mut ids: BTreeSet<String> = BTreeSet::new();
         for root in rt_roots {
@@ -1040,13 +1042,15 @@ fn is_codex_model_id(value: &str) -> bool {
 
 /// Matches `^(?:gemini|claude|gpt)-[a-z0-9]+(?:[._-][a-z0-9]+)*$` (len <= 96).
 fn is_agy_model_id(value: &str) -> bool {
+    is_model_of(&["gemini", "claude", "gpt"], value)
+}
+
+/// The same for the names of other makers' models.
+fn is_model_of(makers: &[&str], value: &str) -> bool {
     if value.is_empty() || value.len() > 96 {
         return false;
     }
-    let rest = value
-        .strip_prefix("gemini-")
-        .or_else(|| value.strip_prefix("claude-"))
-        .or_else(|| value.strip_prefix("gpt-"));
+    let rest = makers.iter().find_map(|maker| value.strip_prefix(maker)?.strip_prefix('-'));
     let Some(rest) = rest else {
         return false;
     };
@@ -1084,6 +1088,9 @@ pub fn is_usage_model_id(runtime: RuntimeId, value: &str) -> bool {
         RuntimeId::Claude => is_public_claude_model_id(value),
         RuntimeId::Codex => is_codex_model_id(value),
         RuntimeId::Agy => is_agy_model_id(value),
+        RuntimeId::Grok => is_model_of(&["grok"], value),
+        RuntimeId::Dsh => is_model_of(&["deepseek"], value),
+        RuntimeId::Devin => is_model_of(&["swe", "gemini", "claude", "gpt", "grok", "deepseek", "kimi", "glm"], value),
     }
 }
 
@@ -1164,6 +1171,12 @@ pub fn public_model_id(runtime: RuntimeId, raw: Option<&str>) -> Option<String> 
             let stripped = strip_trailing_version_suffix(stripped, false);
             strip_trailing_yyyymmdd(stripped).to_owned()
         }
+        // dsh names the provider and the model in a JSON list.
+        RuntimeId::Dsh => match serde_json::from_str::<Vec<String>>(label) {
+            Ok(parts) => parts.last()?.clone(),
+            Err(_) => label.to_owned(),
+        },
+        RuntimeId::Grok | RuntimeId::Devin => label.to_owned(),
     };
 
     let model: &str = match runtime {
@@ -1223,7 +1236,7 @@ pub fn public_model_id(runtime: RuntimeId, raw: Option<&str>) -> Option<String> 
                 &unwrapped
             }
         }
-        RuntimeId::Agy => &unwrapped,
+        _ => &unwrapped,
     };
 
     is_usage_model_id(runtime, model).then(|| model.to_owned())
@@ -1334,6 +1347,7 @@ pub fn map_window(
             "weekly" | "seven_day" => LimitWindowKind::Weekly,
             _ => LimitWindowKind::Unknown,
         },
+        RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => LimitWindowKind::Unknown,
     }
 }
 
@@ -3637,7 +3651,7 @@ fn parse_single_file_stateless(
         let parsed = match runtime {
             RuntimeId::Claude => parse_claude_line(line, &mut claude_ctx),
             RuntimeId::Codex => parse_codex_line(line, &mut codex_ctx),
-            RuntimeId::Agy => ParsedLine::default(),
+            _ => ParsedLine::default(),
         };
         if let Some(owner) = parsed.session_owner {
             session_owners.push(owner);
@@ -4305,6 +4319,9 @@ pub struct UsageSummary {
     /// Independent non-quota runtime counters (`agy`), merged transparently by `readUsageSummary`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<Box<UsageSummary>>,
+    /// The same for runtimes that earlier clients don't know. They drop a whole part with one of these in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<Box<UsageSummary>>,
 }
 
 pub fn is_valid_day(day: &str) -> bool {
@@ -4347,7 +4364,7 @@ pub fn summarize_windows(scoped: &[RateLimitState]) -> Vec<UsageSummaryAccountWi
                     entry.native == "five_hour" || entry.native == "seven_day"
                 }
                 RuntimeId::Codex => is_codex_account_wide_native(&entry.native),
-                RuntimeId::Agy => true,
+                _ => true,
             })
             .collect();
 
@@ -5013,6 +5030,7 @@ pub fn summarize_usage(
         calendar,
         model_breakdown,
         native: None,
+        more: None,
     }
 }
 
@@ -5248,27 +5266,33 @@ fn roll_up_model_hours(
         .collect()
 }
 
-/// Splits non-quota runtime rows (`agy`) into `usage.native` so v1 and newer clients both
+/// The part of the report that a runtime's rows go into.
+fn usage_part(runtime: RuntimeId) -> u8 {
+    match runtime {
+        RuntimeId::Claude | RuntimeId::Codex => 0,
+        RuntimeId::Agy => 1,
+        RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => 2,
+    }
+}
+
+/// Splits non-quota runtime rows into `usage.native` and `usage.more` so v1 and newer clients both
 /// validate cleanly via `readUsageSummary` (matches `usageForDiscovery` in TS).
 pub fn usage_for_discovery(report: UsageSummary) -> UsageSummary {
-    let has_native = report
-        .history
-        .as_ref()
-        .is_some_and(|h| h.days.iter().any(|r| !is_quota_runtime(r.runtime)))
-        || report.extended.as_ref().is_some_and(|e| {
-            e.days.iter().any(|r| !is_quota_runtime(r.runtime))
-                || e.hours.iter().any(|r| !is_quota_runtime(r.runtime))
-        })
-        || report
-            .calendar
-            .as_ref()
-            .is_some_and(|c| c.days.iter().any(|r| !is_quota_runtime(r.runtime)));
-    if report.history.is_none() || !has_native {
+    let has = |part: u8| {
+        let is = |runtime: RuntimeId| usage_part(runtime) == part;
+        report.history.as_ref().is_some_and(|h| h.days.iter().any(|r| is(r.runtime)))
+            || report.extended.as_ref().is_some_and(|e| {
+                e.days.iter().any(|r| is(r.runtime)) || e.hours.iter().any(|r| is(r.runtime))
+            })
+            || report.calendar.as_ref().is_some_and(|c| c.days.iter().any(|r| is(r.runtime)))
+    };
+    let (has_native, has_more) = (has(1), has(2));
+    if report.history.is_none() || !(has_native || has_more) {
         return report;
     }
 
-    let select = |want_native: bool| -> UsageSummary {
-        let keep = |rt: RuntimeId| (!is_quota_runtime(rt)) == want_native;
+    let select = |part: u8| -> UsageSummary {
+        let keep = |rt: RuntimeId| usage_part(rt) == part;
         let sources: BTreeMap<RuntimeId, String> = report
             .sources
             .iter()
@@ -5277,7 +5301,7 @@ pub fn usage_for_discovery(report: UsageSummary) -> UsageSummary {
             .collect();
         UsageSummary {
             v: 1,
-            accounts: if want_native {
+            accounts: if part > 0 {
                 Vec::new()
             } else {
                 report.accounts.clone()
@@ -5342,11 +5366,13 @@ pub fn usage_for_discovery(report: UsageSummary) -> UsageSummary {
                 }
             }),
             native: None,
+            more: None,
         }
     };
 
-    let mut primary = select(false);
-    primary.native = Some(Box::new(select(true)));
+    let mut primary = select(0);
+    primary.native = has_native.then(|| Box::new(select(1)));
+    primary.more = has_more.then(|| Box::new(select(2)));
     primary
 }
 
@@ -5667,7 +5693,7 @@ pub fn scan_v1_usage_history(
     // explicitly recorded runtime turns not covered by local JSONL logs.
     let agy_turns: Vec<RecordedTurnUsage> = visible_turns
         .iter()
-        .filter(|t| t.runtime == RuntimeId::Agy)
+        .filter(|t| t.runtime.speaks_acp())
         .cloned()
         .collect();
     let runtime_turn_usage = build_runtime_turn_usage(&agy_turns, input.zone);
@@ -6073,7 +6099,7 @@ fn stream_fold_single_file_compact(
         let parsed = match runtime {
             RuntimeId::Claude => parse_claude_line(line, &mut claude_ctx),
             RuntimeId::Codex => parse_codex_line(line, &mut codex_ctx),
-            RuntimeId::Agy => ParsedLine::default(),
+            _ => ParsedLine::default(),
         };
         acc.push_parsed(parsed);
     })
@@ -6623,6 +6649,9 @@ pub fn scan_v1_local_usage_cached_with_host_id(
             RuntimeId::Claude => 1,
             RuntimeId::Codex => 2,
             RuntimeId::Agy => 4,
+            RuntimeId::Grok => 8,
+            RuntimeId::Dsh => 16,
+            RuntimeId::Devin => 32,
         }
     });
 
@@ -6915,7 +6944,7 @@ pub fn scan_v1_local_usage_cached_with_host_id(
     let log_rate_limits: Vec<RateLimitObservation> = latest_limits.into_values().collect();
     let agy_turns: Vec<RecordedTurnUsage> = visible_turns
         .iter()
-        .filter(|t| t.runtime == RuntimeId::Agy)
+        .filter(|t| t.runtime.speaks_acp())
         .cloned()
         .collect();
     let runtime_turn_usage = build_runtime_turn_usage(&agy_turns, zone);
@@ -7169,7 +7198,7 @@ pub fn runtime_limits_to_rate_limit_states(
             (RuntimeId::Claude, LimitWindowKind::Unknown) => ("unknown", None),
             (RuntimeId::Agy, LimitWindowKind::FiveHour) => ("5h", Some(300)),
             (RuntimeId::Agy, LimitWindowKind::Weekly) => ("weekly", Some(10_080)),
-            (RuntimeId::Agy, _) => ("unknown", None),
+            _ => ("unknown", None),
         };
         let status = if lim.limited || utilization.is_some_and(|u| u >= 1.0) {
             RateLimitStatus::Rejected
@@ -8210,7 +8239,7 @@ pub fn parse_machine_usage_source_action(
 /// `packages/identity/src/usage-summary.ts` so wire compliance can be verified directly.
 pub fn validate_usage_summary_wire(value: &Value, published_at: i64) -> Result<(), String> {
     validate_usage_report_wire(value, published_at, false)?;
-    if let Some(native) = value.get("native") {
+    for native in ["native", "more"].into_iter().filter_map(|part| value.get(part)) {
         validate_usage_report_wire(native, published_at, true)?;
         let primary_hist = value
             .get("history")
@@ -8323,7 +8352,7 @@ fn validate_usage_report_wire(
             if is_native_part && is_quota_runtime(rt) {
                 return Err("quota runtime source in native partition".into());
             }
-            if !is_native_part && body.contains_key("native") && !is_quota_runtime(rt) {
+            if !is_native_part && (body.contains_key("native") || body.contains_key("more")) && !is_quota_runtime(rt) {
                 return Err("native runtime source in primary partition".into());
             }
             let id = id_val
@@ -8363,7 +8392,7 @@ fn validate_usage_report_wire(
         if is_native_part && is_quota_runtime(rt) {
             return Err("quota runtime in native partition".into());
         }
-        if !is_native_part && body.contains_key("native") && !is_quota_runtime(rt) {
+        if !is_native_part && (body.contains_key("native") || body.contains_key("more")) && !is_quota_runtime(rt) {
             return Err("native runtime in primary partition".into());
         }
         Ok(())
@@ -9197,6 +9226,64 @@ mod tests {
         assert_eq!(daily_total.input, 800_000);
         assert_eq!(daily_total.output, 150_000);
         assert_eq!(daily_total.cached, 100_000);
+    }
+
+    #[test]
+    fn the_runtimes_added_later_have_a_part_of_their_own() {
+        let at_ms = parse_rfc3339_ms("2026-11-25T09:30:00Z").unwrap();
+        let ledger = TurnUsageLedger::new();
+        for (runtime, model) in [
+            (RuntimeId::Agy, "gemini-3.1-pro-preview"),
+            (RuntimeId::Grok, "grok-4.7-build"),
+            (RuntimeId::Dsh, r#"["deepseek","deepseek-v4.1-flash"]"#),
+            (RuntimeId::Devin, "swe-1.7"),
+            (RuntimeId::Devin, "private-deployment"),
+        ] {
+            ledger.record(RecordedTurnUsage {
+                runtime,
+                thread_id: format!("thr_{model}"),
+                native_session_id: None,
+                model: Some(model.into()),
+                ts_ms: at_ms - 60_000,
+                input_tokens: 700,
+                output_tokens: 50,
+                cached_tokens: 200,
+                cache_write_tokens: 0,
+                input_includes_cached: true,
+            });
+        }
+        let out = scan_v1_usage_history(
+            &mut UsageHistoryScanner::new(),
+            &V1UsageScanInput {
+                roots: &UsageScanRoots { claude_projects: vec![], codex_sessions: vec![], agy_conversations: vec![] },
+                recorded_turns: &ledger.snapshot(),
+                active_accounts: &HashMap::new(),
+                live_rate_limits: &[],
+                account_key_secret: &[7u8; 32],
+                now_ms: at_ms,
+                zone: DayZone::Utc,
+                fold_history_accounts: false,
+                disabled_runtimes: &[],
+            },
+        );
+        validate_usage_summary_wire(&serde_json::to_value(&out.inventory_usage).unwrap(), at_ms).unwrap();
+        let days = |part: &UsageSummary| -> Vec<(RuntimeId, u64, u64, u64)> {
+            part.history.as_ref().unwrap().days.iter().map(|d| (d.runtime, d.input, d.output, d.requests)).collect()
+        };
+        assert_eq!(days(&out.inventory_usage), []);
+        assert_eq!(days(out.inventory_usage.native.as_ref().unwrap()), [(RuntimeId::Agy, 700, 50, 1)]);
+        let more = out.inventory_usage.more.as_ref().unwrap();
+        let mut rows = days(more);
+        rows.sort();
+        assert_eq!(rows, [(RuntimeId::Grok, 700, 50, 1), (RuntimeId::Dsh, 700, 50, 1), (RuntimeId::Devin, 1400, 100, 2)]);
+        // A name that no public model has stays on the machine.
+        let mut models: Vec<&str> = more.model_breakdown.as_ref().unwrap().days.iter().map(|row| row.model.as_str()).collect();
+        models.sort_unstable();
+        assert_eq!(models, ["deepseek-v4.1-flash", "grok-4.7-build", "swe-1.7"]);
+        for runtime in [RuntimeId::Grok, RuntimeId::Dsh, RuntimeId::Devin] {
+            let turns = &out.runtime_turn_usage[&runtime];
+            assert!(turns.iter().any(|row| row.thread.is_empty() && row.cached >= 200), "{runtime:?}");
+        }
     }
 
     #[test]

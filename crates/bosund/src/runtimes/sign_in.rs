@@ -8,6 +8,7 @@ use crate::protocol::{LoginState, RuntimeId};
 use crate::engine::EngineShared;
 use crate::runtimes::catalog::CodexLiveProbe;
 use crate::runtimes::discovery::DiscoveredRuntime;
+use crate::runtimes::acp::{dialect_of, quarantined};
 use crate::runtimes::AdapterError;
 
 type FileStamp = Option<(SystemTime, u64)>;
@@ -18,6 +19,8 @@ pub(crate) struct SignIn {
     codex: Option<(Option<LoginState>, bool, FileStamp)>,
     /// What proved that Antigravity is signed out.
     agy_signed_out: Option<AgyProof>,
+    /// What the other ACP CLIs last told, or none in it for one that was asked and did not tell.
+    acp: std::collections::BTreeMap<RuntimeId, Option<bool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,12 +34,16 @@ pub(crate) enum AgyProof {
 /// What a turn told about the sign-in: it needs one, or it ran.
 pub(crate) fn turn_told(shared: &EngineShared, runtime: RuntimeId, by: AgyProof, failure: Option<&AdapterError>) {
     let signed_in = match failure {
-        _ if runtime != RuntimeId::Agy => return,
+        _ if !runtime.speaks_acp() => return,
         None => true,
-        Some(AdapterError::Failed(_, failure)) if failure.message == crate::runtimes::agy::DIALECT.sign_in_needed() => false,
+        Some(AdapterError::Failed(_, failure)) if dialect_of(runtime).is_some_and(|d| failure.message == d.sign_in_needed()) => false,
         Some(_) => return,
     };
-    shared.agy_told(signed_in, by);
+    if runtime == RuntimeId::Agy {
+        shared.agy_told(signed_in, by);
+    } else {
+        shared.acp_told(runtime, signed_in);
+    }
 }
 
 pub(crate) fn codex_auth_file() -> PathBuf {
@@ -80,6 +87,30 @@ impl SignIn {
         before.is_some() != self.agy_signed_out.is_some()
     }
 
+    /// Returns whether the sign-in changed. One that is told for the first time is a change.
+    pub(crate) fn acp_told(&mut self, runtime: RuntimeId, signed_in: bool) -> bool {
+        self.acp.insert(runtime, Some(signed_in)) != Some(Some(signed_in))
+    }
+
+    pub(crate) fn acp_asked(&mut self, runtime: RuntimeId) {
+        self.acp.entry(runtime).or_default();
+    }
+
+    /// Whether to ask the CLI itself: it was not asked yet, or it was signed out.
+    pub(crate) fn acp_is_open(&self, runtime: RuntimeId) -> bool {
+        matches!(self.acp.get(&runtime), None | Some(Some(false)))
+    }
+
+    /// Whether an agent that only tells its sign-in itself is signed out.
+    pub(crate) fn acp_signed_out(&self, runtime: RuntimeId) -> bool {
+        if runtime == RuntimeId::Agy { self.agy_signed_out() } else { self.acp_signed_in(runtime) == Some(false) }
+    }
+
+    /// `None` when the CLI has not told.
+    pub(crate) fn acp_signed_in(&self, runtime: RuntimeId) -> Option<bool> {
+        self.acp.get(&runtime).copied().flatten()
+    }
+
     pub(crate) fn agy_signed_out(&self) -> bool {
         self.agy_signed_out.is_some()
     }
@@ -116,17 +147,23 @@ impl SignIn {
                     summary.login_probe_failed = None;
                     summary.quota_groups = None;
                 }
-                let stopped = data_dir
-                    .zip(summary.version.as_deref())
-                    .and_then(|(dir, version)| crate::runtimes::agy::quarantined(dir, version));
-                if let Some(state) = stopped {
-                    summary.build_state = Some(state);
-                    summary.healthy = Some(false);
-                    summary.models = None;
-                    summary.quota_groups = None;
+            }
+            RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => {
+                if let Some(signed_in) = self.acp_signed_in(runtime.id) {
+                    summary.login = if signed_in { LoginState::LoggedIn } else { LoginState::LoggedOut };
+                    summary.account_count = Some(u32::from(signed_in));
                 }
             }
             RuntimeId::Claude => {}
+        }
+        let stopped = dialect_of(runtime.id)
+            .zip(data_dir.zip(summary.version.as_deref()))
+            .and_then(|(d, (dir, version))| quarantined(d, dir, version));
+        if let Some(state) = stopped {
+            summary.build_state = Some(state);
+            summary.healthy = Some(false);
+            summary.models = None;
+            summary.quota_groups = None;
         }
     }
 }
@@ -186,6 +223,23 @@ mod tests {
                 relays_questions: None,
             },
         }
+    }
+
+    #[test]
+    fn an_acp_agent_is_asked_until_it_is_signed_in() {
+        let mut sign_in = SignIn::default();
+        for runtime in [RuntimeId::Grok, RuntimeId::Dsh, RuntimeId::Devin] {
+            assert!(sign_in.acp_is_open(runtime) && !sign_in.acp_signed_out(runtime), "nobody asked yet");
+            assert!(sign_in.acp_told(runtime, false));
+            // One that does not tell leaves what is known.
+            sign_in.acp_asked(runtime);
+            assert!(sign_in.acp_is_open(runtime) && sign_in.acp_signed_out(runtime));
+            assert!(sign_in.acp_told(runtime, true));
+            assert!(!sign_in.acp_is_open(runtime) && !sign_in.acp_signed_out(runtime));
+        }
+        assert!(!sign_in.acp_signed_out(RuntimeId::Codex) && !sign_in.acp_signed_out(RuntimeId::Agy));
+        sign_in.agy_told(false, AgyProof::Session);
+        assert!(sign_in.acp_signed_out(RuntimeId::Agy));
     }
 
     #[test]

@@ -67,7 +67,7 @@ interface NavItem {
 
 const NAVIGATION: readonly NavItem[] = [
   { id: "account", label: "账号与设备", group: 0, keywords: "登录方式 同步 中继 恢复码 密钥 退出" },
-  { id: "runtimes", label: "运行时", group: 1, keywords: "智能体 agent 登录 版本 Claude Code Codex Antigravity" },
+  { id: "runtimes", label: "运行时", group: 1, keywords: "智能体 agent 登录 版本 Claude Code Codex Antigravity Grok DSH DeepSeek Devin" },
   { id: "machines", label: "机器与服务", group: 1, keywords: "本机 bosund 自动清理 工作区 在线 离线" },
   { id: "projects", label: "项目与工作区", group: 1, keywords: "仓库 工作树 branch 清理" },
   { id: "permissions", label: "权限与 MCP", group: 1, keywords: "审批规则 权限上限 自动编辑 严格审批 服务器" },

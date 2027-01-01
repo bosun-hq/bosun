@@ -62,11 +62,17 @@ pub(crate) static DIALECT: Dialect = Dialect {
     version: Some(|init| init["agentInfo"]["version"].as_str().map(str::to_owned)),
     refuses,
     sign_in: dialect::no_sign_in,
+    // A session opens only with a sign-in.
+    signed_in: |_, session| {
+        let opened = |new: &&Value| new["sessionId"].is_string() || super::catalog::normalize_agy_acp_models(new).is_some();
+        session.filter(opened).map(|_| true)
+    },
     session_meta: dialect::no_meta,
     loads: false,
     modes: Some(Modes { asks: "default", reviews: Some("auto") }),
     tool: dialect::no_tool,
     report: dialect::no_report,
+    log: None,
     edits: &[
         EditTool { name: "edit_file", path: "Path", old: Some("Target"), new: "Replacement", everywhere: None },
         EditTool { name: "write_file", path: "Path", old: None, new: "Content", everywhere: None },
@@ -142,11 +148,6 @@ pub const TOKEN_COUNTERS: [&str; 5] = [
     "cache_read_tokens",
     "total_tokens",
 ];
-
-/// Whether this machine stopped `version` after a breach.
-pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::RuntimeBuildState> {
-    super::acp::quarantined(&DIALECT, data_dir, version)
-}
 
 /// Whether questions of the installed CLI become cards, as clients tell the person before the first use.
 pub(crate) fn relays_questions(agy: &crate::protocol::RuntimeSummary, allowed: bool) -> bool {

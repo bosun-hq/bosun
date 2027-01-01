@@ -30,17 +30,31 @@ use crate::runtimes::{
     TurnResult,
 };
 
-pub(in crate::runtimes) mod dialect;
+pub(crate) mod dialect;
 pub(in crate::runtimes) mod integrity;
 pub(in crate::runtimes) mod link;
 pub(in crate::runtimes) mod outcome;
 pub(in crate::runtimes) mod quarantine;
 mod silence;
 #[cfg(test)]
+mod cli_tests;
+#[cfg(test)]
 pub(in crate::runtimes) mod testing;
 
-use dialect::Dialect;
+use dialect::{Dialect, OwnLog};
 use link::{AcpHooks, AcpProcess, Halt};
+pub(crate) use link::LaunchFile;
+
+/// How each CLI that speaks ACP does so. `None` for the others.
+pub(crate) const fn dialect_of(runtime: RuntimeId) -> Option<&'static Dialect> {
+    match runtime {
+        RuntimeId::Claude | RuntimeId::Codex => None,
+        RuntimeId::Agy => Some(&super::agy::DIALECT),
+        RuntimeId::Grok => Some(&super::grok::DIALECT),
+        RuntimeId::Dsh => Some(&super::dsh::DIALECT),
+        RuntimeId::Devin => Some(&super::devin::DIALECT),
+    }
+}
 
 /// Whether this machine stopped `version` of the CLI after a breach.
 pub(crate) fn quarantined(d: &Dialect, data_dir: &Path, version: &str) -> Option<crate::protocol::RuntimeBuildState> {
@@ -1054,8 +1068,13 @@ impl RuntimeAdapter for AcpAdapter {
             });
 
             let prompt = json!({ "sessionId": sid, "prompt": prompt_blocks });
+            let started_at = chrono::Utc::now().timestamp_millis();
+            let logged = self.d.log.as_ref().and_then(|log| (log.file)(&link.env(), &sid)?.metadata().ok()).map_or(0, |file| file.len());
             let mut res = self.prompt(&proc, prompt).await;
-            let extras = res.as_mut().map(|value| (self.d.report)(value)).unwrap_or_default();
+            let extras = res.as_mut().map(|value| link.report(value)).unwrap_or_default();
+            if let (Some(log), Some(usage)) = (&self.d.log, res.as_mut().ok().map(|value| &mut value["usage"]).filter(|usage| usage.is_null())) {
+                *usage = logged_usage(log, &link.env(), &sid, started_at, logged).await.unwrap_or(Value::Null);
+            }
 
             let stopped = self.interrupted.load(Ordering::SeqCst);
             let reason = match (&res, stopped) {
@@ -1163,6 +1182,37 @@ fn unconfirmed(d: &Dialect) -> AdapterError {
     )
 }
 
+/// The largest part of a CLI's own log that one turn is read from.
+const LOG_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// What a turn used, from the CLI's own log behind the first `from` bytes. The CLI may still be writing its end.
+async fn logged_usage(log: &OwnLog, env: &HashMap<String, String>, session: &str, since: i64, from: u64) -> Option<Value> {
+    let (file, spent) = (log.file, log.spent);
+    let mut found = None;
+    for wait in [0, 50, 200, 500] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let (env, session) = (env.clone(), session.to_owned());
+        let (usage, ended) = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek};
+            let mut file = std::fs::File::open(file(&env, &session)?).ok()?;
+            // A log that became shorter was written again.
+            let start = if file.metadata().ok()?.len() >= from { from } else { 0 };
+            file.seek(std::io::SeekFrom::Start(start)).ok()?;
+            let mut bytes = Vec::new();
+            file.take(LOG_LIMIT).read_to_end(&mut bytes).ok()?;
+            Some(spent(&bytes, since))
+        })
+        .await
+        .ok()?
+        .unwrap_or_default();
+        found = usage.or(found);
+        if ended {
+            break;
+        }
+    }
+    found
+}
+
 /// How a turn that Bosun stopped fails. A new rule only cancels it.
 fn halt_failure(d: &Dialect, halt: Halt) -> Option<AdapterError> {
     match halt {
@@ -1174,7 +1224,7 @@ fn halt_failure(d: &Dialect, halt: Halt) -> Option<AdapterError> {
 }
 
 /// The version of a CLI that doesn't tell it in the protocol. Asked once for each file that is installed.
-async fn version_of(runtime: RuntimeId, binary: &Path) -> Option<String> {
+pub(crate) async fn version_of(runtime: RuntimeId, binary: &Path) -> Option<String> {
     type Known = HashMap<(PathBuf, Option<std::time::SystemTime>), String>;
     static KNOWN: std::sync::OnceLock<StdMutex<Known>> = std::sync::OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);

@@ -58,6 +58,7 @@ export type RuntimeLabel =
   | "Codex"
   | "Antigravity"
   | "DSH"
+  | "Devin"
   | "Cursor"
   | "OpenCode"
   | "Grok"

@@ -620,15 +620,11 @@ pub fn selectable_runtimes(machine: &MachineView) -> Vec<&RuntimeStatusView> {
 
 /// Checks whether a runtime is considered experimental for Onboarding grouping (`01-onboarding.md`).
 pub const fn is_experimental_runtime(runtime: RuntimeId) -> bool {
-    matches!(runtime, RuntimeId::Agy)
+    runtime.native_profile().is_some()
 }
 
 pub const fn runtime_short_label(runtime: RuntimeId) -> &'static str {
-    match runtime {
-        RuntimeId::Claude => "Claude",
-        RuntimeId::Codex => "Codex",
-        RuntimeId::Agy => "Antigravity",
-    }
+    runtime.short_label()
 }
 
 pub const fn runtime_login_command(runtime: RuntimeId) -> &'static str {
@@ -636,6 +632,9 @@ pub const fn runtime_login_command(runtime: RuntimeId) -> &'static str {
         RuntimeId::Claude => "claude auth login",
         RuntimeId::Codex => "codex login",
         RuntimeId::Agy => "agy auth login",
+        RuntimeId::Grok => "grok login",
+        RuntimeId::Dsh => "dsh web",
+        RuntimeId::Devin => "devin auth login",
     }
 }
 

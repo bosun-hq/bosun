@@ -307,14 +307,15 @@ impl BosunConfig {
         RuntimeId::ALL.into_iter().filter(|&rt| !consent.refuses(rt)).collect()
     }
 
-    /// Whether the operator allows native execution profiles, which only Antigravity needs. A setting
-    /// that cannot be read turns them off.
-    pub fn native_profile_allowed(&self) -> bool {
+    /// Whether the operator allows the native execution profile of `runtime`, if it needs one. A setting that
+    /// cannot be read turns them off.
+    pub fn native_profile_allowed(&self, runtime: RuntimeId) -> bool {
+        let Some(profile) = crate::thread_ops::profile_for_runtime(runtime) else { return true };
         match &self.native_profiles {
             None => true,
             Some(serde_json::Value::Array(ids)) => {
                 ids.iter().all(serde_json::Value::is_string)
-                    && ids.iter().any(|id| id == crate::thread_ops::AGY_NATIVE_PROFILE_ID)
+                    && ids.iter().any(|id| id == profile)
             }
             Some(setting) => setting == true,
         }
@@ -328,8 +329,10 @@ impl BosunConfig {
     /// execution profile they need.
     pub fn runtimes_off(&self) -> Vec<String> {
         let mut off = self.disabled_runtimes.clone();
-        if !self.native_profile_allowed() && !off.iter().any(|name| name == RuntimeId::Agy.as_str()) {
-            off.push(RuntimeId::Agy.as_str().to_owned());
+        for runtime in RuntimeId::ALL {
+            if !self.native_profile_allowed(runtime) && !off.iter().any(|name| name == runtime.as_str()) {
+                off.push(runtime.as_str().to_owned());
+            }
         }
         off
     }
@@ -575,16 +578,18 @@ mod tests {
     #[test]
     fn the_operator_can_turn_native_profiles_off() {
         let mut cfg = BosunConfig::default_for_device("dev_x", false);
+        let all = ["agy", "grok", "dsh", "devin"];
         for (setting, off) in [
-            ("null", false), ("true", false), (r#"["agy_native_default"]"#, false),
-            ("false", true), ("[]", true), (r#"["agy_native_default", 1]"#, true), (r#""yes""#, true),
+            ("null", &[][..]), ("true", &[]), (r#"["agy_native_default"]"#, &all[1..]),
+            (r#"["agy_native_default","grok_native_default","dsh_native_default","devin_native_default"]"#, &[]),
+            ("false", &all), ("[]", &all), (r#"["agy_native_default", 1]"#, &all), (r#""yes""#, &all),
         ] {
             cfg.native_profiles = Some(serde_json::from_str(setting).unwrap()).filter(|v: &serde_json::Value| !v.is_null());
-            assert_eq!(cfg.runtimes_off(), if off { vec!["agy"] } else { vec![] }, "{setting}");
+            assert_eq!(cfg.runtimes_off(), off, "{setting}");
         }
         assert_eq!(serde_json::to_value(&cfg).unwrap()["nativeProfiles"], "yes");
         cfg.disabled_runtimes = vec!["agy".to_owned()];
-        assert_eq!(cfg.runtimes_off(), ["agy"]);
+        assert_eq!(cfg.runtimes_off().iter().filter(|id| **id == "agy").count(), 1);
     }
 
     #[test]
@@ -692,13 +697,13 @@ mod tests {
             cfg.usage_allowed_runtimes()
         };
         use RuntimeId::{Agy, Claude, Codex};
-        assert_eq!(allowed(None), [Claude, Codex, Agy]);
+        assert_eq!(allowed(None), RuntimeId::ALL);
 
         // Saved before refusals were kept.
         let saved = |json: &str| serde_json::from_str::<UsageConsentConfig>(json).unwrap();
         assert_eq!(allowed(Some(saved(r#"{"decided":true,"revision":2}"#))), []);
         let old = saved(r#"{"decided":true,"allowedRuntimes":["claude","codex"],"revision":1}"#);
-        assert_eq!(allowed(Some(old.clone())), [Claude, Codex, Agy]);
+        assert_eq!(allowed(Some(old.clone())), RuntimeId::ALL);
 
         let without_agy = |id| id != Agy;
         let chosen = old.choose(vec!["claude".into()], without_agy);

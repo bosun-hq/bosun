@@ -8,12 +8,16 @@ import { CHILD_PROFILES, IMPLEMENTED_PROFILES, PROFILE_RUNTIMES, RUNTIME_BILLING
 import { RUNTIME_IDS } from "@bosun/identity";
 import { descriptors, runtimeIds } from "./registry.ts";
 
+// Only the Rust writer runs these, or starts subtasks of them.
+const RUST_ONLY: readonly string[] = ["devin"];
+const RUST_ONLY_CHILDREN: readonly string[] = ["grok", "devin"];
+
 test("the registry's ids, profiles and capabilities agree with the wire validators", () => {
-  expect(runtimeIds()).toEqual([...RUNTIME_IDS]);
+  expect(runtimeIds() as string[]).toEqual(RUNTIME_IDS.filter(id => !RUST_ONLY.includes(id)));
   const profiles = Object.fromEntries(descriptors().flatMap(entry => entry.profile ? [[entry.profile, entry.id]] : []));
-  expect(profiles as Record<string, string>).toEqual(Object.fromEntries(IMPLEMENTED_PROFILES.map(profile => [profile, PROFILE_RUNTIMES[profile]])));
+  expect(profiles as Record<string, string>).toEqual(Object.fromEntries(IMPLEMENTED_PROFILES.filter(profile => !RUST_ONLY.includes(PROFILE_RUNTIMES[profile])).map(profile => [profile, PROFILE_RUNTIMES[profile]])));
   // A child profile's runtime can be a subtask target.
-  for (const profile of CHILD_PROFILES) expect(runtimeIds(entry => entry.capabilities.subtaskTarget) as string[]).toContain(PROFILE_RUNTIMES[profile]);
+  for (const profile of CHILD_PROFILES.filter(id => !RUST_ONLY_CHILDREN.includes(PROFILE_RUNTIMES[id]))) expect(runtimeIds(entry => entry.capabilities.subtaskTarget) as string[]).toContain(PROFILE_RUNTIMES[profile]);
   // Billing preferences cover only runtimes whose mode the factory can attest.
   for (const runtime of RUNTIME_BILLING_RUNTIMES) expect(runtimeIds() as string[]).toContain(runtime);
   // Both adapters can apply the chosen mode. Profile-only runtimes cannot.

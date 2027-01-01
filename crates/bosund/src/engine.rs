@@ -538,7 +538,7 @@ pub async fn start_daemon(
         .load_recorded_turn_usage(turn_usage_cutoff_ms)
         .unwrap_or_default()
         .into_iter()
-        .filter(|row| row.runtime == RuntimeId::Agy)
+        .filter(|row| row.runtime.speaks_acp())
         .map(RecordedTurnUsage::from)
         .collect();
     let turn_usage = Arc::new(TurnUsageLedger::with_records(persisted_turns));
@@ -680,6 +680,7 @@ pub async fn start_daemon(
         cached_local_usage: Mutex::new(None),
         cached_live_limits: Mutex::new(HashMap::new()),
         quota_clock: Mutex::default(),
+        acp_asked_at: Mutex::default(),
         cached_active_accounts: Mutex::new(HashMap::new()),
         cached_runtime_turn_usage: Mutex::new(HashMap::new()),
         cached_discovered_projects: Mutex::new(Vec::new()),
@@ -1653,6 +1654,8 @@ pub(crate) struct EngineShared {
     /// provider account ID (`acct_*`) so cross-account misattribution can never occur.
     pub(crate) cached_live_limits: Mutex<HashMap<RuntimeId, BoundLiveLimits>>,
     pub(crate) quota_clock: Mutex<crate::quota::QuotaClock>,
+    /// When the ACP agents other than Antigravity were last asked for their models.
+    pub(crate) acp_asked_at: Mutex<HashMap<RuntimeId, i64>>,
     pub(crate) cached_active_accounts: Mutex<HashMap<RuntimeId, String>>,
     pub(crate) cached_runtime_turn_usage: Mutex<HashMap<RuntimeId, Vec<RuntimeTurnUsageEntry>>>,
     pub(crate) cached_discovered_projects: Mutex<Vec<Value>>,
@@ -1785,12 +1788,20 @@ impl EngineShared {
         }
     }
 
+    /// The same for the other CLIs that speak ACP.
+    pub(crate) fn acp_told(&self, runtime: RuntimeId, signed_in: bool) {
+        if self.runtime_sign_in.lock().unwrap().acp_told(runtime, signed_in) {
+            info!(runtime = runtime.as_str(), signed_in, "the sign-in changed");
+            self.discovery_notify.notify_one();
+        }
+    }
+
     /// Takes what a running session reports about the levels of its model.
-    fn level_notes(self: &Arc<Self>) -> crate::runtimes::LevelNotes {
+    fn level_notes(self: &Arc<Self>, runtime: RuntimeId) -> crate::runtimes::LevelNotes {
         let shared = Arc::downgrade(self);
         Arc::new(move |version, model, levels| {
             let Some(shared) = shared.upgrade() else { return };
-            if shared.usage_store.note_model_levels(RuntimeId::Agy, version, model, levels) {
+            if shared.usage_store.note_model_levels(runtime, version, model, levels) {
                 shared.discovery_notify.notify_one();
             }
         })
@@ -5438,8 +5449,8 @@ impl EngineTurnDispatcher {
             });
             adapter.update_mode(mode);
             adapter.set_native_children(Arc::new(crate::native_children::NativeChildren::new(&self.shared, thread_id)));
-            if runtime == RuntimeId::Agy {
-                adapter.set_level_notes(self.shared.level_notes());
+            if runtime.speaks_acp() {
+                adapter.set_level_notes(self.shared.level_notes(runtime));
             }
             adapter.set_billing_gate(Arc::new(crate::runtimes::billing::BillingGate {
                 prefs: Arc::clone(&self.shared.machine_prefs),
@@ -7122,9 +7133,9 @@ impl EngineTurnDispatcher {
                             };
                             crate::context_usage::spent(&stream_shared, &entry);
                             // Claude & Codex have canonical local JSONL session logs scanned by
-                            // `usage_history`; only record & persist ACP (`agy`) turns here so
+                            // `usage_history`; only record & persist ACP turns here so
                             // Claude/Codex turns are never double-counted.
-                            if runtime == RuntimeId::Agy {
+                            if runtime.speaks_acp() {
                                 let _ = stream_shared
                                     .usage_store
                                     .append_recorded_turn_usage(&entry.to_persisted());
@@ -7599,7 +7610,7 @@ fn fit_inventory(inventory: &mut Value, seal: impl Fn(&Value) -> Option<String>)
     let mut raw = seal(inventory)?;
     if raw.len() > MAX_ENVELOPE_BYTES {
         // The parts of a cost are the first to go. A reader can estimate them.
-        for models in ["/usage/modelBreakdown", "/usage/native/modelBreakdown"] {
+        for models in ["/usage/modelBreakdown", "/usage/native/modelBreakdown", "/usage/more/modelBreakdown"] {
             for rows in ["days", "hours"] {
                 let rows = inventory.pointer_mut(&format!("{models}/{rows}")).and_then(Value::as_array_mut);
                 for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
@@ -7613,7 +7624,7 @@ fn fit_inventory(inventory: &mut Value, seal: impl Fn(&Value) -> Option<String>)
         if raw.len() <= MAX_ENVELOPE_BYTES {
             break;
         }
-        for part in [parent.to_owned(), format!("{parent}/native")] {
+        for part in [parent.to_owned(), format!("{parent}/native"), format!("{parent}/more")] {
             if let Some(object) = inventory.pointer_mut(&part).and_then(Value::as_object_mut) {
                 object.remove(key);
             }
@@ -7718,14 +7729,15 @@ impl EngineSession {
             } else {
                 // An official `agy` background probe is already running; never spawn a competing
                 // `agy --version` process or block the event loop waiting for it.
-                let (claude, codex) = tokio::join!(
-                    probe_one(RuntimeId::Claude, Some(&shared.usage_store)),
-                    probe_one(RuntimeId::Codex, Some(&shared.usage_store)),
-                );
+                let others = RuntimeId::ALL.into_iter().filter(|runtime| *runtime != RuntimeId::Agy);
+                let mut found =
+                    futures_util::future::join_all(others.map(|runtime| probe_one(runtime, Some(&shared.usage_store)))).await;
                 let latest = shared.cached_runtimes.lock().unwrap().clone();
                 let bin = find_runtime_binary(RuntimeId::Agy, &user_home());
                 let agy = agy_as_last_seen(bin, &[&latest, self.cached_runtimes.as_deref().unwrap_or_default()]);
-                vec![claude, codex, agy]
+                found.push(agy);
+                found.sort_by_key(|runtime| runtime.id);
+                found
             };
             self.cached_runtimes = Some(found.clone());
             found
@@ -9062,9 +9074,9 @@ async fn run_in_process_engine(
                         info!("an agent's CLI or sign-in changed");
                         refresh_interval.reset_immediately();
                     }
-                    // Antigravity has a check of its own, which can stay without an answer for good.
+                    // The CLIs that speak ACP have a check of their own, which can stay without an answer for good.
                     let is_unread = shared.cached_runtimes.lock().unwrap().iter().any(|rt| {
-                        rt.installed && rt.id != RuntimeId::Agy && rt.summary.login == LoginState::Unknown
+                        rt.installed && !rt.id.speaks_acp() && rt.summary.login == LoginState::Unknown
                             && rt.summary.api_key_auth != Some(true)
                     });
                     if shared.runtime_watch.lock().unwrap().read_again(is_unread, Utc::now().timestamp_millis()) {
@@ -10714,6 +10726,7 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
         RuntimeId::Agy => ask_agy(Arc::clone(&shared), manual).await,
         RuntimeId::Codex => ask_codex(Arc::clone(&shared), manual).await,
         RuntimeId::Claude => ask_claude(Arc::clone(&shared), manual).await,
+        RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => ask_acp(&shared, runtime, manual).await,
     };
     // `ask_agy` saves its own errors, with their reason.
     if runtime != RuntimeId::Agy {
@@ -10727,8 +10740,8 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
         .chain(groups.iter().flat_map(|group| &group.windows).filter_map(|window| window.reset_at))
         .collect();
     let now = Utc::now().timestamp_millis();
-    let sign_in_at = (runtime == RuntimeId::Agy && shared.runtime_sign_in.lock().unwrap().agy_signed_out())
-        .then(|| now + shared.runtime_watch.lock().unwrap().agy_sign_in_interval(now));
+    let sign_in_at = shared.runtime_sign_in.lock().unwrap().acp_signed_out(runtime)
+        .then(|| now + shared.runtime_watch.lock().unwrap().acp_sign_in_interval(now));
     let mut clock = shared.quota_clock.lock().unwrap();
     clock.answered(runtime, matches!(answered, Answer::Told | Answer::NoQuota | Answer::NoPlan), &resets, now);
     if answered == Answer::RateLimited {
@@ -10745,8 +10758,10 @@ pub(crate) async fn ask_agent(shared: Arc<EngineShared>, runtime: RuntimeId, man
 fn ask_for_due_quotas(shared: &Arc<EngineShared>) {
     let mut runtimes = shared.config.lock().unwrap().usage_allowed_runtimes();
     // Nothing else tells that the person signed in again.
-    if shared.runtime_sign_in.lock().unwrap().agy_signed_out() && !runtimes.contains(&RuntimeId::Agy) {
-        runtimes.push(RuntimeId::Agy);
+    for runtime in RuntimeId::ALL {
+        if !runtimes.contains(&runtime) && shared.runtime_sign_in.lock().unwrap().acp_signed_out(runtime) {
+            runtimes.push(runtime);
+        }
     }
     for runtime in runtimes {
         let due = {
@@ -10878,6 +10893,42 @@ async fn ask_agy_catalog(shared: &EngineShared, bin: &Path, ver: Option<&str>) -
         shared.discovery_notify.notify_one();
     }
     signed_in
+}
+
+/// Asks a CLI that speaks ACP for its models and whether it is signed in. None of these tells a quota.
+async fn ask_acp(shared: &EngineShared, runtime: RuntimeId, manual: bool) -> Answer {
+    let version = if manual { None } else { cached_runtime_version(shared, runtime) };
+    let known = version.and_then(|version| shared.usage_store.load_models(runtime, Some(&version)).ok().flatten());
+    let now = Utc::now().timestamp_millis();
+    let asked = shared.acp_asked_at.lock().unwrap().get(&runtime).copied();
+    // Levels that could not be read are asked for again, but not each time.
+    let is_read = known.is_some_and(|models| {
+        !crate::runtimes::catalog::has_unread_levels(&models) || asked.is_some_and(|at| now - at < AGY_LEVELS_RETRY_MS)
+    });
+    if !is_read || shared.runtime_sign_in.lock().unwrap().acp_is_open(runtime) {
+        ask_acp_catalog(shared, runtime).await;
+    }
+    Answer::NoQuota
+}
+
+/// Returns whether the CLI is signed in, or none if it is not installed or did not tell.
+pub(crate) async fn ask_acp_catalog(shared: &EngineShared, runtime: RuntimeId) -> Option<bool> {
+    let dialect = crate::runtimes::acp::dialect_of(runtime)?;
+    let bin = find_runtime_binary(runtime, &user_home())?;
+    shared.acp_asked_at.lock().unwrap().insert(runtime, Utc::now().timestamp_millis());
+    let told = crate::runtimes::catalog::probe_acp_catalog(dialect, &bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
+    if told.signed_out || told.logged_in {
+        shared.acp_told(runtime, told.logged_in);
+    } else {
+        shared.runtime_sign_in.lock().unwrap().acp_asked(runtime);
+    }
+    if let (Some(version), Some(models)) = (told.version, told.models) {
+        if shared.usage_store.save_models_keeping_levels(runtime, &version, &models).is_ok() {
+            info!(runtime = runtime.as_str(), version = %version, count = models.len(), "cached the model catalog");
+        }
+        shared.discovery_notify.notify_one();
+    }
+    if told.signed_out { Some(false) } else { told.logged_in.then_some(true) }
 }
 
 /// Codex `codex app-server`: live `model/list` and consent-gated `account/rateLimits/read`.
@@ -11246,18 +11297,9 @@ async fn handle_inbound_message(
 // Discovery Inventory Builder (100% compatible with @bosun/identity & client)
 // ---------------------------------------------------------------------------
 
+/// Only a runtime that runs under a profile advertises it, and only while its version may run.
 fn runtime_profiles(id: RuntimeId, has_build_state: bool) -> Option<Vec<&'static str>> {
-    match id {
-        // Only profile-mediated runtimes advertise `profiles`; claude and codex do not use profiles.
-        RuntimeId::Claude | RuntimeId::Codex => None,
-        RuntimeId::Agy => {
-            if has_build_state {
-                None
-            } else {
-                Some(vec!["agy_native_default"])
-            }
-        }
-    }
+    profile_for_runtime(id).filter(|_| !has_build_state).map(|profile| vec![profile])
 }
 
 /// Maps internal `PermissionMode` onto the strict `@bosun/protocol` `PERMISSION_MODES` enum.
@@ -11425,7 +11467,7 @@ fn build_discovery_inventory_with_extras(
             obj.insert("healthy".into(), json!(false));
         }
         if let Some(profiles) = runtime_profiles(rt.id, rt.summary.build_state.is_some())
-            .filter(|_| cfg.native_profile_allowed())
+            .filter(|_| cfg.native_profile_allowed(rt.id))
         {
             obj.insert("profiles".into(), json!(profiles));
         }
@@ -12472,7 +12514,7 @@ pub(crate) mod tests {
             json!(["agy_native_default"])
         );
 
-        // Verify ONLY V1's 3 active runtimes appear in discovery with exact profiles & quotaGroups.
+        // Only the installed runtimes appear in discovery with exact profiles & quotaGroups.
         let runtimes = inventory["runtimes"].as_array().unwrap();
         let ids: Vec<&str> = runtimes
             .iter()
@@ -12485,7 +12527,7 @@ pub(crate) mod tests {
         // Nobody decided about usage here, so every agent's is read and shown.
         assert_eq!(
             ms["usageConsent"],
-            json!({ "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 0 })
+            json!({ "decided": true, "allowedRuntimes": RuntimeId::ALL, "revision": 0 })
         );
         assert_eq!(runtimes[2]["quotaGroups"][0]["key"], "gemini");
         for rt in runtimes {
@@ -18551,16 +18593,16 @@ done
                         delay_ms: 20,
                         alive: std::sync::atomic::AtomicBool::new(false),
                     }),
-                    RuntimeId::Agy => Arc::new(ScriptedChildAdapter {
-                        runtime: RuntimeId::Agy,
-                        reply: "AGY_CHILD_REPLY_BETA".into(),
-                        delay_ms: 60,
-                        alive: std::sync::atomic::AtomicBool::new(false),
-                    }),
                     RuntimeId::Claude => Arc::new(ScriptedChildAdapter {
                         runtime: RuntimeId::Claude,
                         reply: "CLAUDE_CHILD".into(),
                         delay_ms: 20,
+                        alive: std::sync::atomic::AtomicBool::new(false),
+                    }),
+                    _ => Arc::new(ScriptedChildAdapter {
+                        runtime: RuntimeId::Agy,
+                        reply: "AGY_CHILD_REPLY_BETA".into(),
+                        delay_ms: 60,
                         alive: std::sync::atomic::AtomicBool::new(false),
                     }),
                 }
@@ -19257,6 +19299,7 @@ done
         let usage = json!({
             "calendar": part, "modelBreakdown": part, "extended": part, "history": part,
             "native": { "calendar": "", "modelBreakdown": "", "extended": "", "history": "" },
+            "more": { "calendar": "", "modelBreakdown": "", "extended": "", "history": "" },
         });
         for (free, kept) in [
             (450_000, Some(vec!["calendar", "extended", "history", "modelBreakdown"])),
@@ -19269,8 +19312,8 @@ done
             let raw = fit_inventory(&mut inventory, |inv| serde_json::to_string(inv).ok()).unwrap();
             let sent: Value = serde_json::from_str(&raw).unwrap();
             assert!(sent["name"].is_string());
-            for part in [&sent["usage"], &sent["usage"]["native"]] {
-                let keys = part.as_object().map(|o| o.keys().map(String::as_str).filter(|k| *k != "native").collect::<Vec<_>>());
+            for part in [&sent["usage"], &sent["usage"]["native"], &sent["usage"]["more"]] {
+                let keys = part.as_object().map(|o| o.keys().map(String::as_str).filter(|k| !["native", "more"].contains(k)).collect::<Vec<_>>());
                 assert_eq!(keys, kept);
             }
         }
@@ -19280,12 +19323,12 @@ done
         let models = json!({ "days": rows, "hours": rows });
         let mut inventory = json!({
             "name": "n".repeat(MAX_ENVELOPE_BYTES - 50_000),
-            "usage": { "calendar": "c", "modelBreakdown": models, "native": { "modelBreakdown": models } },
+            "usage": { "calendar": "c", "modelBreakdown": models, "native": { "modelBreakdown": models }, "more": { "modelBreakdown": models } },
         });
         let raw = fit_inventory(&mut inventory, |inv| serde_json::to_string(inv).ok()).unwrap();
         let sent: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(sent["usage"]["calendar"], "c");
-        for part in [&sent["usage"], &sent["usage"]["native"]] {
+        for part in [&sent["usage"], &sent["usage"]["native"], &sent["usage"]["more"]] {
             for rows in ["days", "hours"] {
                 assert_eq!(part["modelBreakdown"][rows], json!([{ "model": "m", "costUsd": 1 }]));
             }
@@ -19435,7 +19478,7 @@ done
         .unwrap();
         assert_eq!(
             inv0["machineSettings"]["usageConsent"],
-            json!({ "decided": true, "allowedRuntimes": ["claude", "codex", "agy"], "revision": 0 })
+            json!({ "decided": true, "allowedRuntimes": RuntimeId::ALL, "revision": 0 })
         );
         assert!(ensure_usage_history_scanned(Arc::clone(&daemon.shared), 0).await);
         let expires_at = Utc::now().timestamp_millis() + 60_000;
@@ -19551,7 +19594,7 @@ done
             crate::config::UsageConsentConfig {
                 decided: true,
                 allowed_runtimes: vec![],
-                refused_runtimes: Some(vec!["claude".into(), "codex".into(), "agy".into()]),
+                refused_runtimes: Some(RuntimeId::ALL.iter().map(ToString::to_string).collect()),
                 revision: 2,
             }
         );

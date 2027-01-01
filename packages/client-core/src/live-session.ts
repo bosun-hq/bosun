@@ -115,6 +115,7 @@ import {
   type GitHubPreviewRequest,
   type PrCheckoutResult,
   type PrDiffTarget,
+  runtimeProfile,
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
@@ -141,7 +142,7 @@ import { formatRelativeTime } from "./models/format.ts";
 import { approvalOffers, approvalReceipt, approvalWire } from "./models/approval-offers.ts";
 import { secretTimes } from "./models/secret-times.ts";
 import { approvalDetails } from "./models/approval-details.ts";
-import { isRuntimeSignedIn, PERMISSION_MODE_META, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
+import { isRuntimeSignedIn, isVisibleRuntime, PERMISSION_MODE_META, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, questionRecord, readQuestionReply, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { answerChildApproval } from "./child-approval.ts";
@@ -581,8 +582,13 @@ function normalizeLiveMode(raw: unknown): PermissionMode {
 }
 
 function normalizeLiveRuntimeId(raw: unknown): RuntimeId {
-  if (raw === "claude" || raw === "codex" || raw === "agy") return raw;
-  return "claude";
+  return isVisibleRuntime(raw) ? raw : "claude";
+}
+
+/** The profile that the command names for a runtime that needs one. */
+function runsAs(runtime: RuntimeId): { profile?: string } {
+  const profile = runtimeProfile(runtime);
+  return profile ? { profile } : {};
 }
 
 function parseMarkdownPlanSteps(markdown: string): string[] {
@@ -5402,7 +5408,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         : input.worktree ? { workspace: "attach", worktree: input.worktree }
         : input.workspaceMode === "main" ? { workspace: "shared" }
         : { workspace: "worktree", ...(input.base ? { base: input.base } : {}) }),
-      ...(input.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+      ...runsAs(input.runtimeId),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
       ...(input.role ? { role: input.role } : {}),
@@ -5530,7 +5536,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         expectedRuntimeEpoch: verified.runtimeEpoch,
         method: "context",
         mode,
-        ...(verified.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+        ...runsAs(verified.runtimeId),
         workspace,
       }, descriptor.thread);
     } catch (err) {
@@ -5747,7 +5753,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
         thread: threadId,
         expectedRuntimeEpoch: verified.runtimeEpoch,
         runtime: choice.runtimeId,
-        ...(choice.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+        ...runsAs(choice.runtimeId),
         ...(choice.model ? { model: choice.model } : {}),
         ...(choice.effort ? { effort: choice.effort } : {}),
         ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
