@@ -45,6 +45,20 @@ export const runtimeSignInSecret = (how: RuntimeSignIn): string | undefined =>
   how.method === "api_key" ? how.key
     : how.method === "custom" ? JSON.stringify({ key: how.key, url: how.url, models: how.models }) : undefined;
 
+/** Where a server of the person's own is. `path` is where it lists its models, if that is not `/v1/models`. */
+export interface GatewayAddress { key: string; url: string; path?: string }
+
+/** Asks for the models of a server with the command that signs in, sealed in the same way. */
+export const gatewayModelsCommand = (runtime: RuntimeId) =>
+  ({ op: RUNTIME_SIGN_IN, runtime, method: "models", expiresAt: Date.now() + RUNTIME_SIGN_IN_TIMEOUT_MS });
+export const gatewayModelsSecret = ({ key, url, path }: GatewayAddress): string => JSON.stringify({ key, url, ...(path && { path }) });
+
+export function readGatewayModels({ models }: Readonly<Record<string, unknown>>): string[] {
+  const names = Array.isArray(models) ? models.filter((id): id is string => typeof id === "string" && /^\S{1,128}$/.test(id)) : [];
+  if (names.length === 0) throw new ProtocolError("invalid", rejectionText("gateway_no_models"));
+  return names;
+}
+
 export function readRuntimeSignInCode(answer: Readonly<Record<string, unknown>>): RuntimeSignInCode | undefined {
   if (answer.signIn === undefined) return undefined;
   const { url, code, expiresAt } = (answer.signIn ?? {}) as Record<string, unknown>;
@@ -59,7 +73,7 @@ export type MachineReport = Pick<Machine,
   | "taskPolicy" | "ownTaskDecision" | "supportsTaskPolicyReset" | "developmentPorts" | "usageConsent" | "usageImport"
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
   | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
-  | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "supportsRuntimeSignIn" | "mcpServers" | "modeCaps"
+  | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "supportsRuntimeSignIn" | "supportsGatewayModels" | "mcpServers" | "modeCaps"
   | "runsSubtasks" | "runsSubtaskProfiles" | "mergesStages" | "terminalInstance" | "terminalPolicy" | "sshHost" | "homeDirectory" | "leftAccount">;
 
 const SSH_HOST = /^(?:[a-z\d_][a-z\d_.-]*@)?[a-z\d_][a-z\d_.-]*$/i;
@@ -107,6 +121,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(inventory.threadDeletion === true && { supportsThreadDeletion: true }),
     ...(inventory.threadFork === true && { supportsFork: true }),
     ...(inventory.runtimeSignIn === true && { supportsRuntimeSignIn: true }),
+    ...(inventory.gatewayModels === true && { supportsGatewayModels: true }),
     ...(inventory.taskOrchestrationV1 === true && { runsSubtasks: true }),
     ...(inventory.taskIntegration === true && { mergesStages: true }),
     ...(inventory.taskProfileChildren === true && { runsSubtaskProfiles: true }),

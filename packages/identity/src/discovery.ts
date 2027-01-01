@@ -77,6 +77,8 @@ export interface Inventory {
   threadFork?: true;
   /** §5.19: this writer signs Codex and Claude Code in. */
   runtimeSignIn?: true;
+  /** §5.19: this writer asks a gateway for its models. */
+  gatewayModels?: true;
   /** §§8.4, 8.6: this machine admits subtasks under the subtask profiles its runtime rows advertise. */
   taskProfileChildren?: true;
   /** §11.5: the subtask profiles this machine's task policy accepts, per source. */
@@ -209,6 +211,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (author.role !== "machine" || inventory.pauseActions !== true) delete inventory.pauseActions;
   if (author.role !== "machine" || inventory.threadFork !== true) delete inventory.threadFork;
   if (author.role !== "machine" || inventory.runtimeSignIn !== true) delete inventory.runtimeSignIn;
+  if (author.role !== "machine" || inventory.gatewayModels !== true) delete inventory.gatewayModels;
   if (author.role !== "machine" || inventory.taskProfileChildren !== true) delete inventory.taskProfileChildren;
   if (inventory.taskProfilePolicy !== undefined) {
     const policy = author.role === "machine" ? readTaskProfilePolicy(inventory.taskProfilePolicy) : undefined;

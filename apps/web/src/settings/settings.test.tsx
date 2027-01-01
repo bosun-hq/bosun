@@ -342,6 +342,50 @@ it("tries an address of one's own before it is used, and goes back to the agent'
   expect(screen.getByTestId("runtime-sign-in:codex")).toHaveTextContent("现在使用订阅账号");
 });
 
+it("offers the models that an address of one's own lists, and still takes typed names", async () => {
+  const source = new DemoDataSource();
+  const machine = source.machines().find(m => m.supportsGatewayModels && m.online && m.runtimes.some(rt => rt.id === "claude"))!;
+  const gatewayModels = vi.spyOn(source, "gatewayModels");
+  const { rerender } = render(<RuntimesPage source={source} machine={machine} onSelectMachine={() => {}} />);
+  click("settings-runtime:claude");
+  fireEvent.click(screen.getByText("自定义地址"));
+  type("runtime-url:claude", "https://gateway.example.com");
+  expect(screen.getByTestId("runtime-models-list:claude")).toBeDisabled();
+  type("runtime-key:claude", "sk-test");
+  const address = { key: "sk-test", url: "https://gateway.example.com" };
+
+  gatewayModels.mockRejectedValueOnce(new Error("没有返回模型列表"));
+  await act(async () => click("runtime-models-list:claude"));
+  expect(gatewayModels).toHaveBeenLastCalledWith(machine.id, "claude", address);
+  expect(screen.getByTestId("runtime-sign-in-error:claude")).toHaveTextContent("没有返回模型列表");
+  type("runtime-models:claude", "typed");
+
+  const many = Array.from({ length: 20 }, (_, n) => `m${n}`);
+  gatewayModels.mockResolvedValueOnce(many);
+  type("runtime-models-path:claude", "/list");
+  await act(async () => click("runtime-models-list:claude"));
+  expect(gatewayModels).toHaveBeenLastCalledWith(machine.id, "claude", { ...address, path: "/list" });
+  type("runtime-models-search:claude", "M7");
+  expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+  fireEvent.click(screen.getByLabelText("m7"));
+  expect(screen.getByTestId("runtime-models:claude")).toHaveValue("typed, m7");
+  type("runtime-models:claude", "m7");
+  expect(screen.getByLabelText(/m7/)).toBeChecked();
+  type("runtime-models-search:claude", "");
+  for (const model of many.slice(8, 20)) fireEvent.click(screen.getByLabelText(model));
+  for (const model of ["m0", "m1", "m2"]) fireEvent.click(screen.getByLabelText(model));
+  expect(screen.getByLabelText("m3")).toBeDisabled();
+  fireEvent.click(screen.getByLabelText(/^m7/));
+  expect(screen.getByTestId("runtime-models:claude")).toHaveValue([...many.slice(8, 20), "m0", "m1", "m2"].join(", "));
+
+  // The list belongs to the address it came from.
+  type("runtime-url:claude", "https://other.example.com");
+  expect(screen.queryByTestId("runtime-models-listed:claude")).toBeNull();
+  rerender(<RuntimesPage source={source} machine={{ ...machine, supportsGatewayModels: false }} onSelectMachine={() => {}} />);
+  expect(screen.queryByTestId("runtime-models-list:claude")).toBeNull();
+  expect(screen.getByTestId("runtime-models:claude")).toBeInTheDocument();
+});
+
 it("asks before a key replaces the sign-in that Codex has on the machine", async () => {
   const source = new DemoDataSource();
   const machine = () => source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "codex"))!;
