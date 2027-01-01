@@ -14,10 +14,10 @@ describe("cloud machines", () => {
 
   test("reads only what it knows", async () => {
     const { port, sent } = answering(200, { agents: ["claude", "codex", "other"], machines: [
-      { agent: "claude", name: "云端 Claude Code", state: "running", device: "d_1" }, { agent: "codex", name: "x", state: "melting" }, { agent: "other" }, null,
+      { agent: "claude", name: "Claude Code Sandbox", state: "running", device: "d_1" }, { agent: "codex", name: "x", state: "melting" }, { agent: "other" }, null,
     ] });
     expect(await port.change("create", "claude")).toEqual({ agents: ["claude", "codex"], machines: [
-      { agent: "claude", name: "云端 Claude Code", state: "running", device: "d_1" }, { agent: "codex", name: "x", state: "unknown" },
+      { agent: "claude", name: "Claude Code Sandbox", state: "running", device: "d_1" }, { agent: "codex", name: "x", state: "unknown" },
     ] });
     expect(sent).toEqual([{ op: "create", agent: "claude" }]);
   });

@@ -24,21 +24,21 @@ export interface CloudMachinesPort {
 export const CLOUD_AGENT_NAMES: Record<CloudAgent, string> = { claude: "Claude Code", codex: "Codex" };
 const STATES: readonly string[] = ["starting", "running", "sleeping", "failed", "deleting", "unknown"] satisfies CloudMachineState[];
 const ERRORS: Record<string, string> = {
-  exists: "这台机器已经创建过了。",
-  full: "云端机器的名额已满，请联系管理员。",
+  exists: "这个 Sandbox 已经创建过了。",
+  full: "Sandbox 的名额已满，请联系管理员。",
   busy: "它正在处理上一个操作，请稍后再试。",
-  unavailable: "云端服务的配置有变动，请联系管理员。",
-  no_machine: "这台机器已经不在了。",
+  unavailable: "Sandbox 服务的配置有变动，请联系管理员。",
+  no_machine: "这个 Sandbox 已经不在了。",
   interrupted: "创建中断了，请重试。",
-  limited: "云端服务给不了足够的内存或数据盘，请联系管理员。",
-  join_failed: "机器已启动，但没能接入你的账号。请保持 Bosun 打开，然后重试。",
+  limited: "Sandbox 服务给不了足够的内存或数据盘，请联系管理员。",
+  join_failed: "Sandbox 已启动，但没能接入你的账号。请保持 Bosun 打开，然后重试。",
   start_failed: "没能启动，请重试。",
   stop_failed: "没能休眠，请重试。",
   start_timeout: "启动超时，请重试。",
-  unreachable: "暂时连不上云端服务，请稍后重试。",
+  unreachable: "暂时连不上 Sandbox 服务，请稍后重试。",
   rate_limited: "操作太频繁，请稍后再试。",
-  refused: "云端服务拒绝了请求，请联系管理员。",
-  lost: "云端已经没有这台机器了。删除后可以重新创建。",
+  refused: "Sandbox 服务拒绝了请求，请联系管理员。",
+  lost: "这个 Sandbox 已经不存在了。删除后可以重新创建。",
   delete_failed: "没能删除，服务器会自动重试。",
 };
 export const cloudMachineError = (code: string): string => ERRORS[code] ?? "操作没有完成，请重试。";

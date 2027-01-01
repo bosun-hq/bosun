@@ -67,9 +67,9 @@ describe.skipIf(!hasRustDaemon)("cloud machines", () => {
     expect(screens[0] + argv.join(" ")).not.toContain(ticket);
     expect(other.session.devices().filter(device => device.role === "machine")).toEqual([]);
 
-    await waitUntil(() => mine.session.machines().some(machine => machine.online && machine.name === "云端 Claude Code"), 20_000, "machine online");
+    await waitUntil(() => mine.session.machines().some(machine => machine.online && machine.name === "Claude Code Sandbox"), 20_000, "machine online");
     const { machines: [cloud] } = (await mine.session.cloudMachines.list())!;
-    expect(cloud).toEqual({ agent: "claude", name: "云端 Claude Code", state: "running", device: machines()[0]!.device });
+    expect(cloud).toEqual({ agent: "claude", name: "Claude Code Sandbox", state: "running", device: machines()[0]!.device });
 
     // The ticket was for one use.
     const again = await fetch(`${auth.options.origin}/v0/machine-sign-in/ticket`, {

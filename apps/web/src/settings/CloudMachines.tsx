@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CLOUD_AGENT_NAMES, cloudMachineError,
   type BosunDataSource, type CloudAgent, type CloudMachine, type CloudMachineList, type CloudMachineOperation, type CloudMachinesPort,
@@ -14,8 +14,20 @@ const STATES: Record<CloudMachine["state"], string> = {
 const MOVING = new Set<CloudMachine["state"]>(["starting", "deleting"]);
 type Change = Exclude<CloudMachineOperation, "list">;
 
-/** The list, read again while it is on screen: often while a machine changes. */
-function useList(port: CloudMachinesPort | undefined) {
+export interface Sandboxes {
+  port: CloudMachinesPort;
+  list: CloudMachineList;
+  show(next: CloudMachineList | undefined): void;
+  /** Which of the account's devices they are. */
+  devices: ReadonlySet<string>;
+}
+
+/**
+ * The sandboxes of this account, read again while something shows them: often while one changes. Nothing for an account that the
+ * operator of the server has not allowed, so that nobody else sees that they exist.
+ */
+export function useSandboxes(source: BosunDataSource, shown = true): Sandboxes | undefined {
+  const port = shown ? source.cloudMachines : undefined;
   const [list, setList] = useState<CloudMachineList>();
   const turn = useRef(0);
   const show = useCallback((next: CloudMachineList | undefined) => { turn.current++; setList(next); }, []);
@@ -34,19 +46,20 @@ function useList(port: CloudMachinesPort | undefined) {
     else void read();
     return () => { stopped = true; clearTimeout(timer); };
   }, [port, moving, show]);
-  return [list, show] as const;
+  const devices = useMemo(() => new Set(list?.machines.flatMap(machine => machine.device ?? [])), [list]);
+  return port && list && list.agents.length > 0 ? { port, list, show, devices } : undefined;
 }
 
-/** Machines in the cloud, for the accounts that the operator of the server allowed. Nobody else sees that they exist. */
-export function CloudMachines({ source }: { source: BosunDataSource }) {
-  const port = source.cloudMachines;
-  const [list, show] = useList(port);
+/** What a sandbox is, and the one of each agent. */
+export function SandboxPanel({ source, sandboxes: { port, list, show }, onOpen }: {
+  source: BosunDataSource; sandboxes: Sandboxes; onOpen?: (device: string) => void;
+}) {
   const [busy, setBusy] = useState<{ agent: CloudAgent; op: Change }>();
   const [failed, setFailed] = useState<{ agent: CloudAgent; text: string }>();
   const [deleting, setDeleting] = useState<CloudMachine>();
   const { remove } = useRemovals(source);
-  if (!port || !list || list.agents.length === 0) return null;
 
+  const known = new Set<string>(source.machines().map(machine => machine.id));
   const change = async (op: Change, agent: CloudAgent): Promise<boolean> => {
     setBusy({ agent, op });
     setFailed(undefined);
@@ -66,8 +79,16 @@ export function CloudMachines({ source }: { source: BosunDataSource }) {
   };
 
   return (
-    <div className="set-divided" data-testid="cloud-machines" style={{ paddingTop: 24 }}>
-      <Section title="云端机器">
+    <div className="set-sandbox" data-testid="cloud-machines">
+      <div className="set-sandbox__intro">
+        <p>不用自己准备机器。Sandbox 是一个云端的隔离环境，里面装好了一个智能体和 Bosun 服务，创建后会自动接入你的账号。</p>
+        <Bullets lines={[
+          "由 Berth 提供。Berth 是一个自托管的应用和沙箱平台，运行在管理员自己的服务器上",
+          "代码、会话和智能体登录保存在它自己的数据盘上，休眠后也会保留",
+          "服务器的管理员可以读取里面的内容",
+        ]} />
+      </div>
+      <Section title="我的 Sandbox">
         {list.agents.map((agent, index) => {
           const machine = list.machines.find(item => item.agent === agent);
           const error = failed?.agent === agent ? failed.text : machine?.error && cloudMachineError(machine.error);
@@ -81,10 +102,13 @@ export function CloudMachines({ source }: { source: BosunDataSource }) {
                 ? <span data-testid={`cloud-state:${agent}`} role="status" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <StateDot on={machine.state === "running"} />{STATES[machine.state]}
                   </span>
-                : "还没有创建。创建后会自动接入你的账号，文件和会话留在它的数据盘上。"}
+                : "还没有创建"}
               note={error ? <ErrorLine testId={`cloud-error:${agent}`}>{error}</ErrorLine>
                 : machine?.state === "starting" && !machine.device && <div className="bosun-setting-row__detail">请保持 Bosun 打开，直到它接入账号。</div>}>
               <span style={{ display: "inline-flex", gap: 8 }}>
+                {onOpen && machine?.device && known.has(machine.device) && machine.state !== "deleting" && (
+                  <Button testId={`cloud-open:${agent}`} label="设置" variant="tertiary" compact onClick={() => onOpen(machine.device!)} />
+                )}
                 {!machine && button("create", "创建", "正在创建…")}
                 {machine?.state === "failed" && machine.error !== "lost" && button("create", "重试", "正在重试…")}
                 {machine?.state === "running" && button("stop", "休眠", "正在休眠…")}

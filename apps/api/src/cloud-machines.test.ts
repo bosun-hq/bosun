@@ -80,9 +80,9 @@ for (const [kind, open] of [["SQLite", sqlite], ...(testPostgresUrl ? [["Postgre
       const runs: { argv: string[]; stdin: string }[] = [];
       berth.state.exec = async run => { runs.push(run); return joins(() => cloud)(run); };
       const made = await send(ALICE, { op: "create", agent: "claude" });
-      expect(made).toEqual({ status: 200, body: { agents: ["claude", "codex"], machines: [{ agent: "claude", name: "云端 Claude Code", state: "starting" }] } });
+      expect(made).toEqual({ status: 200, body: { agents: ["claude", "codex"], machines: [{ agent: "claude", name: "Claude Code Sandbox", state: "starting" }] } });
       await until(async () => (await state()).state === "running");
-      expect(await state()).toEqual({ agent: "claude", name: "云端 Claude Code", state: "running", device: DEVICE });
+      expect(await state()).toEqual({ agent: "claude", name: "Claude Code Sandbox", state: "running", device: DEVICE });
 
       const { body: spec } = berth.calls.find(call => call.method === "POST" && call.path === "")!;
       expect(spec).toMatchObject({
@@ -90,7 +90,7 @@ for (const [kind, open] of [["SQLite", sqlite], ...(testPostgresUrl ? [["Postgre
         runtime_mode: "runsc", network_mode: "internet",
       });
       const ticket = runs[0]!.stdin;
-      expect(runs[0]!.argv).toEqual(["/usr/local/bin/bosun", "login", "--ticket", "--if-needed", "--name", "云端 Claude Code", "--relay", "wss://api.test"]);
+      expect(runs[0]!.argv).toEqual(["/usr/local/bin/bosun", "login", "--ticket", "--if-needed", "--name", "Claude Code Sandbox", "--relay", "wss://api.test"]);
       expect(await cloud.redeem(ticket, DEVICE)).toBeUndefined();
       // Neither the account nor the secrets go where they are not needed.
       expect(JSON.stringify(berth.calls.map(call => ({ ...call, body: { ...call.body, stdin: undefined } })))).not.toContain(ALICE);

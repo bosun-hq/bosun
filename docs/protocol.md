@@ -9464,7 +9464,7 @@ A service can rent sandboxes from Berth and offer them as machines. It is option
 **Requests.** `POST /v0/cloud-machines` with `Authorization: Bosun-Device` (§3.6) and the body `{ op, agent? }`. `op` is `list`, `create`, `start`, `stop` or `delete`; all but `list` need `agent`, `claude` or `codex`. An account has at most one machine for each agent. Only an active client device may ask, not a machine. The answer to every `op` is the list as it is then:
 
 ```json
-{ "agents": ["claude", "codex"], "machines": [{ "agent": "claude", "name": "云端 Claude Code", "state": "running", "device": "dev_…" }] }
+{ "agents": ["claude", "codex"], "machines": [{ "agent": "claude", "name": "Claude Code Sandbox", "state": "running", "device": "dev_…" }] }
 ```
 
 - `state` is `starting`, `running`, `sleeping`, `failed`, `deleting` or `unknown` (Berth does not answer). `device` is there once the machine signed in. `error` is a code for why it failed, or why the last change to it did.

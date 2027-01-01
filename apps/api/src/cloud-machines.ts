@@ -47,7 +47,7 @@ const RENEW_MS = 10 * 60_000;
 const STATUS_MS = 3_000;
 const BOSUN = "/usr/local/bin/bosun";
 const TEMPLATES: Record<CloudAgent, string> = { claude: "bosun-claude-code", codex: "bosun-codex" };
-const NAMES: Record<CloudAgent, string> = { claude: "云端 Claude Code", codex: "云端 Codex" };
+const NAMES: Record<CloudAgent, string> = { claude: "Claude Code Sandbox", codex: "Codex Sandbox" };
 
 const isObj = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const answer = (status: number, body: object) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });

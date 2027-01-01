@@ -21,7 +21,8 @@ import { PublishPage } from "../settings/PublishPage.tsx";
 import { StoragePage } from "../settings/StoragePage.tsx";
 import { StateDot } from "../settings/parts.tsx";
 import { MachinePage } from "../settings/MachinePage.tsx";
-import { CloudMachines } from "../settings/CloudMachines.tsx";
+import { Button } from "./kit.tsx";
+import { SandboxPanel, useSandboxes } from "../settings/CloudMachines.tsx";
 import { ChatPage } from "../settings/ChatPage.tsx";
 import { GeneralPage } from "../settings/GeneralPage.tsx";
 import { NotificationsPage } from "../settings/NotificationsPage.tsx";
@@ -50,6 +51,7 @@ export type DesktopSettingsPageId =
 export type DesktopSettingsSection =
   | DesktopSettingsPageId
   | "appearance"
+  | "sandbox"
   | "mcp"
   | "notifications"
   | "storage"
@@ -80,6 +82,7 @@ const NAVIGATION: readonly NavItem[] = [
 
 const PARENT_OF: Partial<Record<DesktopSettingsSection, DesktopSettingsPageId>> = {
   appearance: "general",
+  sandbox: "machines",
   mcp: "permissions",
   notifications: "chat",
   storage: "privacy",
@@ -89,6 +92,10 @@ const PARENT_OF: Partial<Record<DesktopSettingsSection, DesktopSettingsPageId>> 
 };
 
 const SUB_TABS: Partial<Record<DesktopSettingsPageId, readonly { id: DesktopSettingsSection; label: string }[]>> = {
+  machines: [
+    { id: "machines", label: "我的设备" },
+    { id: "sandbox", label: "Sandbox" },
+  ],
   permissions: [
     { id: "permissions", label: "审批规则" },
     { id: "mcp", label: "MCP 服务器" },
@@ -242,10 +249,16 @@ export function DesktopSettingsPage({
   }, [onClose]);
 
   const currentPage: DesktopSettingsPageId = PARENT_OF[section] ?? (section as DesktopSettingsPageId);
+  const sandboxes = useSandboxes(source, currentPage === "machines");
+  const inSandbox = (machine: Machine) => sandboxes?.devices.has(machine.id) ?? false;
+  const ownMachines = machines.filter(machine => !inSandbox(machine));
+  // A sandbox is set up like any machine, but under its own tab.
+  const openSandbox = currentPage === "machines" ? roster.all.find(m => m.id === selectedMachineId && inSandbox(m)) : undefined;
+  const sandboxTab = sandboxes !== undefined && (section === "sandbox" || openSandbox !== undefined);
   const activeMachine: Machine | undefined =
     // An old machine has only its own page.
     (selectedMachineId ? (currentPage === "machines" ? roster.all : machines).find(m => m.id === selectedMachineId) : undefined) ??
-    preferredMachine(machines);
+    preferredMachine(currentPage === "machines" ? ownMachines : machines);
   const loginMethods = currentPage === "account" && showLoginMethods ? source.loginMethods : undefined;
   const thisComputer = roster.all.find(m => m.isLocal);
   const localPending = localMachinePending(source);
@@ -254,6 +267,7 @@ export function DesktopSettingsPage({
   // 发布网站 is only there where the client can do it.
   const publishes = Boolean(source.websites || source.setWebsiteChoice);
   const subTabs = (SUB_TABS[currentPage] ?? []).filter(tab => tab.id !== "publish" || publishes);
+  const tabs = currentPage === "machines" && !sandboxes ? [] : subTabs;
 
   const q = search.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(q);
@@ -266,8 +280,9 @@ export function DesktopSettingsPage({
   const nothingListed = Boolean(q) && !NAVIGATION.some(isListed);
 
   const selectNav = (item: NavItem) => {
-    const hitTab = q ? SUB_TABS[item.id]?.find(t => matches(t.label) && (t.id !== "publish" || publishes)) : undefined;
+    const hitTab = q ? SUB_TABS[item.id]?.find(t => matches(t.label) && (t.id !== "publish" || publishes) && t.id !== "sandbox") : undefined;
     setShowLoginMethods(false);
+    if (item.id === "machines" && openSandbox) setSelectedMachineId("");
     setSection(hitTab ? hitTab.id : item.id);
   };
 
@@ -350,7 +365,7 @@ export function DesktopSettingsPage({
                   </div>
                   {items.map(item => {
                     const current = currentPage === item.id;
-                    const filled = current && !(item.id === "machines" && Boolean(activeMachine));
+                    const filled = current && !(item.id === "machines" && !sandboxTab && Boolean(activeMachine));
                     const showMachineSublist =
                       item.id === "machines" && (currentPage === "machines" || Boolean(q));
                     return (
@@ -370,12 +385,12 @@ export function DesktopSettingsPage({
                           <span className="truncate">{item.label}</span>
                         </button>
 
-                        {showMachineSublist && (machines.length > 0 || oldMachines.length > 0) && (
+                        {showMachineSublist && (ownMachines.length > 0 || oldMachines.length > 0) && (
                           <div className="bosun-settings-machine-list">
-                            {machines
+                            {ownMachines
                               .filter(m => !q || matches(m.name) || matches("机器"))
                               .map(m => {
-                                const mActive = currentPage === "machines" && activeMachine?.id === m.id;
+                                const mActive = currentPage === "machines" && !sandboxTab && activeMachine?.id === m.id;
                                 return (
                                   <button
                                     key={m.id}
@@ -425,7 +440,7 @@ export function DesktopSettingsPage({
                               <div className="set-old-machines" data-testid="settings-inactive-machines">
                                 <h3>已停用 / 已合并</h3>
                                 {oldMachines.map(entry => {
-                                  const current = currentPage === "machines" && activeMachine?.id === entry.machine.id;
+                                  const current = currentPage === "machines" && !sandboxTab && activeMachine?.id === entry.machine.id;
                                   return (
                                     <button key={entry.machine.id} type="button" data-testid={`settings-machine:${entry.machine.id}`}
                                       aria-current={current ? "page" : undefined}
@@ -501,12 +516,12 @@ export function DesktopSettingsPage({
               </div>
             )}
 
-            {currentPage === "machines" && activeMachine && (
+            {currentPage === "machines" && (sandboxTab || activeMachine) && (
               <div className="bosun-breadcrumb" data-testid="settings-machine-crumb">
-                <span style={{ fontSize: 14, color: "var(--description)", flexShrink: 0 }}>机器</span>
+                <span style={{ fontSize: 14, color: "var(--description)", flexShrink: 0 }}>{openSandbox ? "Sandbox" : "机器"}</span>
                 <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>
                 <span className="truncate" style={{ fontSize: 14, fontWeight: 500, color: "var(--title)" }}>
-                  {activeMachine.name}
+                  {sandboxTab && !openSandbox ? "Sandbox" : activeMachine?.name}
                 </span>
               </div>
             )}
@@ -548,14 +563,14 @@ export function DesktopSettingsPage({
               options={NAVIGATION.map(item => ({ value: item.id, label: item.label }))}
               onChange={val => setSection(val)}
             />
-            {currentPage === "machines" && roster.all.length > 0 && (
+            {currentPage === "machines" && !sandboxTab && roster.all.length > 0 && (
               <ChoiceSelect
                 ariaLabel="机器"
                 testId="settings-machine-select"
                 align="start"
                 value={activeMachine?.id ?? ""}
                 options={[
-                  ...machines.map(m => ({ value: m.id, label: m.name })),
+                  ...ownMachines.map(m => ({ value: m.id, label: m.name })),
                   ...roster.inactive.map(entry => ({ value: entry.machine.id, label: oldMachineName(entry) })),
                 ]}
                 onChange={setSelectedMachineId}
@@ -569,7 +584,7 @@ export function DesktopSettingsPage({
             {!loginMethods && <div className="bosun-settings-page-head">
               <div className="bosun-settings-page-head__row">
                 <h1 className="bosun-settings-page-title">{pageTitle}</h1>
-                {currentPage === "machines" && onOpenConnectMachine && (
+                {currentPage === "machines" && !sandboxTab && onOpenConnectMachine && (
                   <button
                     type="button"
                     data-testid="settings-connect-machine-btn"
@@ -593,18 +608,18 @@ export function DesktopSettingsPage({
                   </button>
                 )}
               </div>
-              {subTabs.length > 0 && (
+              {tabs.length > 0 && (
                 <DesktopSegGroup<DesktopSettingsSection>
                   label={pageTitle}
                   testId="settings-tab"
                   role="tablist"
-                  value={section}
-                  options={subTabs.map(t => ({
+                  value={sandboxTab ? "sandbox" : section === "sandbox" ? "machines" : section}
+                  options={tabs.map(t => ({
                     id: t.id,
                     label: t.label,
                     testId: `settings-tab:${t.id}`,
                   }))}
-                  onChange={setSection}
+                  onChange={next => { if (currentPage === "machines") setSelectedMachineId(""); setSection(next); }}
                 />
               )}
             </div>}
@@ -630,7 +645,15 @@ export function DesktopSettingsPage({
             )}
 
             {/* ---- 3. 机器与服务 (`MachinePage.tsx`) ---- */}
-            {currentPage === "machines" && (
+            {sandboxTab && (
+              <div data-testid="settings-sandbox-page" className="bosun-settings-body">
+                {openSandbox ? <>
+                  <div><Button testId="settings-sandbox-back" label="返回 Sandbox" variant="secondary" compact onClick={() => { setSelectedMachineId(""); setSection("sandbox"); }} /></div>
+                  <MachinePage source={source} machine={openSandbox} onOpenProjects={() => setSection("projects")} />
+                </> : <SandboxPanel source={source} sandboxes={sandboxes} onOpen={setSelectedMachineId} />}
+              </div>
+            )}
+            {currentPage === "machines" && !sandboxTab && (
               <div data-testid="settings-machine-page" className="bosun-settings-body">
                 {localPending && <ThisComputer source={source} machine={thisComputer} />}
                 {!activeMachine ? !localPending && (
@@ -659,7 +682,6 @@ export function DesktopSettingsPage({
                     </div>
                   </SettingSection>
                 ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} onOpenProjects={() => setSection("projects")} />}
-                <CloudMachines source={source} />
               </div>
             )}
 
