@@ -4697,13 +4697,13 @@ impl ClientEngine {
                 let is_scratch =
                     req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
                 let requested = match canonical_permission_mode(req.permission_mode) {
-                    // Antigravity can't be kept to reading.
-                    PermissionMode::ReadOnly if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
+                    // A runtime with a profile can't be kept to reading.
+                    PermissionMode::ReadOnly if req.runtime.native_profile().is_some() => PermissionMode::ApprovalRequired,
                     mode => mode,
                 };
                 let effective_mode = match machine_cap {
                     Some(cap) => PermissionMode::strictest(requested, cap),
-                    None if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
+                    None if req.runtime.native_profile().is_some() => PermissionMode::ApprovalRequired,
                     None => requested,
                 };
 
@@ -4736,8 +4736,8 @@ impl ClientEngine {
                         "mode".into(),
                         json!(permission_mode_wire_str(effective_mode)),
                     );
-                    if req.runtime == RuntimeId::Agy {
-                        body.insert("profile".into(), json!("agy_native_default"));
+                    if let Some(profile) = req.runtime.native_profile() {
+                        body.insert("profile".into(), json!(profile));
                     }
                     if let Some(ref m) = req.model
                         && !m.trim().is_empty()
@@ -5702,8 +5702,8 @@ impl ClientEngine {
                             json!(verified.runtime_epoch),
                         );
                         body.insert("runtime".into(), json!(runtime_wire_str(target_runtime)));
-                        if target_runtime == RuntimeId::Agy {
-                            body.insert("profile".into(), json!("agy_native_default"));
+                        if let Some(profile) = target_runtime.native_profile() {
+                            body.insert("profile".into(), json!(profile));
                         }
                         if let Some(ref m) = model
                             && !m.trim().is_empty()
@@ -9034,8 +9034,8 @@ impl ClientEngine {
             "mode": permission_mode_wire_str(fork.mode),
             "workspace": fork.workspace,
         });
-        if header.runtime == RuntimeId::Agy {
-            body["profile"] = json!("agy_native_default");
+        if let Some(profile) = header.runtime.native_profile() {
+            body["profile"] = json!(profile);
         }
         self.send_live_command_and_await_ack(&machine, &body).await?;
 
@@ -10828,8 +10828,8 @@ fn effective_cap_for(
         return Some(rt_cap);
     }
     let cap = d.machine_permission_caps.get(machine_id).copied();
-    // A machine that says nothing about Antigravity is older and runs it only with approval.
-    if runtime == RuntimeId::Agy {
+    // A machine that says nothing about a runtime with a profile is older and runs it only with approval.
+    if runtime.native_profile().is_some() {
         return cap.map(|cap| PermissionMode::strictest(cap, PermissionMode::ApprovalRequired));
     }
     cap
@@ -14628,19 +14628,13 @@ fn parse_wire_permission_mode(raw: &str) -> Option<PermissionMode> {
 }
 
 fn runtime_wire_str(rt: RuntimeId) -> &'static str {
-    match rt {
-        RuntimeId::Claude => "claude",
-        RuntimeId::Codex => "codex",
-        RuntimeId::Agy => "agy",
-    }
+    rt.as_str()
 }
 
 fn parse_wire_runtime_id(raw: &str) -> Option<RuntimeId> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "claude" => Some(RuntimeId::Claude),
-        "codex" => Some(RuntimeId::Codex),
-        "agy" | "antigravity" => Some(RuntimeId::Agy),
-        _ => None,
+        "antigravity" => Some(RuntimeId::Agy),
+        name => RuntimeId::ALL.into_iter().find(|runtime| runtime.as_str() == name),
     }
 }
 
@@ -14819,9 +14813,10 @@ fn offered_scopes(data: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Codex and Antigravity take only a choice. Where the machine can, it sends the words as the next message.
+/// Codex and the runtimes with a profile take only a choice. Where the machine can, it sends the words as the next message.
 fn decline_note(data: &Value) -> Option<String> {
-    if !matches!(data.pointer("/native/provider").and_then(Value::as_str), Some("codex" | "agy")) {
+    let provider = data.pointer("/native/provider").and_then(Value::as_str).and_then(parse_wire_runtime_id);
+    if !provider.is_some_and(|runtime| runtime == RuntimeId::Codex || runtime.native_profile().is_some()) {
         return None;
     }
     let next_turn = data.pointer("/action/declineFeedback").and_then(Value::as_str) == Some("next_turn");

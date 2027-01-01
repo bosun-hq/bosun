@@ -109,6 +109,9 @@ const BLOB_TAG_BYTES: usize = 16;
 
 /// V1 native execution profile ID for Antigravity (`agy`).
 pub const AGY_NATIVE_PROFILE_ID: &str = "agy_native_default";
+pub const GROK_NATIVE_PROFILE_ID: &str = "grok_native_default";
+pub const DSH_NATIVE_PROFILE_ID: &str = "dsh_native_default";
+pub const DEVIN_NATIVE_PROFILE_ID: &str = "devin_native_default";
 
 /// Allowed rejection reason codes for `thread_delete` (`apps/client/src/data/thread-deletion.ts`).
 pub const THREAD_DELETE_REJECTIONS: &[&str] = &[
@@ -347,20 +350,23 @@ pub fn is_task_attempt_pair(task: &str, attempt: &str) -> bool {
             .is_some_and(|suffix| !suffix.is_empty())
 }
 
-/// V1 profile check: only Antigravity's native execution profile is supported in V1.
+/// Whether a runtime of this daemon runs under `profile`.
 pub fn is_v1_profile_id(profile: &str) -> bool {
-    profile == AGY_NATIVE_PROFILE_ID
+    runtime_for_profile(profile).is_some()
 }
 
 /// Returns the required native execution profile for a V1 runtime, if any.
 pub const fn profile_for_runtime(runtime: RuntimeId) -> Option<&'static str> {
     match runtime {
         RuntimeId::Agy => Some(AGY_NATIVE_PROFILE_ID),
+        RuntimeId::Grok => Some(GROK_NATIVE_PROFILE_ID),
+        RuntimeId::Dsh => Some(DSH_NATIVE_PROFILE_ID),
+        RuntimeId::Devin => Some(DEVIN_NATIVE_PROFILE_ID),
         RuntimeId::Claude | RuntimeId::Codex => None,
     }
 }
 
-/// The widest mode `runtime` runs in. Antigravity has no way to run without asking under its profile.
+/// The widest mode `runtime` runs in. None runs without asking under its profile.
 pub const fn mode_cap_for_runtime(runtime: RuntimeId) -> PermissionMode {
     match profile_for_runtime(runtime) {
         Some(_) => PermissionMode::AutoEdit,
@@ -376,10 +382,7 @@ pub fn runtime_offers_mode(runtime: RuntimeId, mode: PermissionMode) -> bool {
 
 /// Maps a V1 profile ID back to its owning runtime.
 pub fn runtime_for_profile(profile: &str) -> Option<RuntimeId> {
-    match profile {
-        AGY_NATIVE_PROFILE_ID => Some(RuntimeId::Agy),
-        _ => None,
-    }
+    RuntimeId::ALL.into_iter().find(|runtime| profile_for_runtime(*runtime) == Some(profile))
 }
 
 /// Normalizes a permission mode string per `packages/protocol/src/permissions.ts` (`auto` -> `auto_edit`).

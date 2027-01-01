@@ -1,4 +1,5 @@
 import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
+import { isProfileRuntime } from "@bosun/protocol";
 import { daemonText } from "./daemon-text.ts";
 import type { Machine, ModelCatalog, ModelChoice, ModelOption, PermissionMode, RuntimeId, RuntimeLabel } from "../types.ts";
 
@@ -20,14 +21,15 @@ export const RUNTIME_REGISTRY: readonly RuntimeMetadata[] = [
   { id: "claude", label: "Claude Code", shortLabel: "Claude", usageTitle: "Claude", visibleInV1: true, liveQuota: true, colorVar: "var(--series-claude)", brandDotClass: "bg-series-claude", rank: 0 },
   { id: "codex", label: "Codex", shortLabel: "Codex", usageTitle: "Codex", visibleInV1: true, liveQuota: true, apiKeyAuth: true, colorVar: "var(--series-codex)", brandDotClass: "bg-series-codex", rank: 1 },
   { id: "agy", label: "Antigravity", shortLabel: "Antigravity", usageTitle: "Antigravity", visibleInV1: true, liveQuota: true, colorVar: "var(--fish-2)", brandDotClass: "bg-fish-2", rank: 2 },
-  { id: "dsh", label: "DSH", shortLabel: "DSH", usageTitle: "DSH 用量", visibleInV1: false, colorVar: "var(--series-dsh)", brandDotClass: "bg-series-dsh", rank: 3 },
-  { id: "cursor", label: "Cursor", shortLabel: "Cursor", usageTitle: "Cursor", visibleInV1: false, experimental: true, colorVar: "var(--fish-2)", brandDotClass: "bg-fish-2", rank: 4 },
-  { id: "opencode", label: "OpenCode", shortLabel: "OpenCode", usageTitle: "OpenCode", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", brandDotClass: "bg-fish-5", rank: 5 },
-  { id: "grok", label: "Grok", shortLabel: "Grok", usageTitle: "Grok", visibleInV1: false, experimental: true, colorVar: "var(--fish-4)", brandDotClass: "bg-fish-4", rank: 6 },
-  { id: "kiro", label: "Kiro", shortLabel: "Kiro", usageTitle: "Kiro", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", brandDotClass: "bg-fish-5", rank: 7 },
-  { id: "pi", label: "Pi", shortLabel: "Pi", usageTitle: "Pi", visibleInV1: false, experimental: true, colorVar: "var(--fish-6)", brandDotClass: "bg-fish-6", rank: 8 },
-  { id: "muse", label: "Muse Code", shortLabel: "Muse", usageTitle: "Muse Code", visibleInV1: false, experimental: true, colorVar: "var(--fish-7)", brandDotClass: "bg-fish-7", rank: 9 },
-  { id: "fx", label: "fx", shortLabel: "fx", usageTitle: "fx", visibleInV1: false, experimental: true, colorVar: "var(--fish-8)", brandDotClass: "bg-fish-8", rank: 10 },
+  { id: "dsh", label: "DSH", shortLabel: "DSH", usageTitle: "DSH", visibleInV1: true, experimental: true, colorVar: "var(--series-dsh)", brandDotClass: "bg-series-dsh", rank: 4 },
+  { id: "cursor", label: "Cursor", shortLabel: "Cursor", usageTitle: "Cursor", visibleInV1: false, experimental: true, colorVar: "var(--fish-2)", brandDotClass: "bg-fish-2", rank: 6 },
+  { id: "opencode", label: "OpenCode", shortLabel: "OpenCode", usageTitle: "OpenCode", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", brandDotClass: "bg-fish-5", rank: 7 },
+  { id: "grok", label: "Grok", shortLabel: "Grok", usageTitle: "Grok", visibleInV1: true, experimental: true, colorVar: "var(--fish-4)", brandDotClass: "bg-fish-4", rank: 3 },
+  { id: "kiro", label: "Kiro", shortLabel: "Kiro", usageTitle: "Kiro", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", brandDotClass: "bg-fish-5", rank: 8 },
+  { id: "pi", label: "Pi", shortLabel: "Pi", usageTitle: "Pi", visibleInV1: false, experimental: true, colorVar: "var(--fish-6)", brandDotClass: "bg-fish-6", rank: 9 },
+  { id: "muse", label: "Muse Code", shortLabel: "Muse", usageTitle: "Muse Code", visibleInV1: false, experimental: true, colorVar: "var(--fish-7)", brandDotClass: "bg-fish-7", rank: 10 },
+  { id: "fx", label: "fx", shortLabel: "fx", usageTitle: "fx", visibleInV1: false, experimental: true, colorVar: "var(--fish-8)", brandDotClass: "bg-fish-8", rank: 11 },
+  { id: "devin", label: "Devin", shortLabel: "Devin", usageTitle: "Devin", visibleInV1: true, experimental: true, colorVar: "var(--fish-3)", brandDotClass: "bg-fish-3", rank: 5 },
 ] as const;
 
 export const VISIBLE_RUNTIMES: readonly RuntimeMetadata[] = RUNTIME_REGISTRY.filter(r => r.visibleInV1);
@@ -91,12 +93,15 @@ export const PERMISSION_MODE_META: Readonly<Record<PermissionMode, { label: stri
 
 const ANTIGRAVITY: RuntimeId = "agy";
 
+/** Whether the runtime decides itself what it asks for. It runs only under a profile, and can't be kept to reading. */
+export const runsUnderProfile = (runtime: RuntimeId | RuntimeLabel | undefined): boolean =>
+  isProfileRuntime((runtimeById(runtime) ?? runtimeByLabel(runtime))?.id);
+
 export function modeMenuDescription(mode: PermissionMode, runtime?: RuntimeId | RuntimeLabel): string {
   const isCodex = runtime === "codex" || runtime === "Codex";
   if (isCodex && mode === "approval_required") return "除了只读命令，其他操作先问你";
   if (isCodex && mode === "auto_edit") return "在项目里直接改文件、跑命令；联网、推送和改项目外的文件由 Codex 自动审查，它不能决定的才问你";
-  // It decides itself what it asks for.
-  if ((runtime === ANTIGRAVITY || runtime === "Antigravity") && mode === "approval_required") return "它请求批准时先问你";
+  if (runsUnderProfile(runtime) && mode === "approval_required") return "它请求批准时先问你";
   return PERMISSION_MODE_META[mode].description;
 }
 
@@ -122,21 +127,21 @@ export function strictestMode(...modes: (PermissionMode | undefined)[]): Permiss
   return known.reduce((a, b) => (MODE_RANK[b] < MODE_RANK[a] ? b : a), "full_access" as PermissionMode);
 }
 
-/** The modes a runtime offers up to `ceiling`. Antigravity can't be kept to reading. */
+/** The modes a runtime offers up to `ceiling`. */
 export function permissionModesUpTo(ceiling: PermissionMode, runtime?: RuntimeId | RuntimeLabel): PermissionMode[] {
   const maxIndex = PERMISSION_MODE_ORDER.indexOf(ceiling);
   const modes: PermissionMode[] = maxIndex < 0 ? ["read_only", "approval_required"] : PERMISSION_MODE_ORDER.slice(0, maxIndex + 1);
-  return runtime === "agy" || runtime === "Antigravity" ? modes.filter(mode => mode !== "read_only") : modes;
+  return runsUnderProfile(runtime) ? modes.filter(mode => mode !== "read_only") : modes;
 }
 
-/** The widest mode `machine` runs `runtime` in. One that says nothing about Antigravity is older and runs it only with approval. */
+/** The widest mode `machine` runs `runtime` in. One that says nothing about a runtime with a profile is older and runs it only with approval. */
 export function modeCeiling(
   machine: Pick<Machine, "permissionCap" | "permissionCaps"> | null | undefined,
   runtime: RuntimeId,
 ): PermissionMode {
   const own = machine?.permissionCaps?.[runtime];
   if (own) return own;
-  return runtime === "agy" ? "approval_required" : machine?.permissionCap ?? "full_access";
+  return runsUnderProfile(runtime) ? "approval_required" : machine?.permissionCap ?? "full_access";
 }
 
 /** The mode a new thread of `runtime` gets on `machine` when `wanted` is asked for. */
@@ -146,7 +151,7 @@ export function startingMode(
   wanted: PermissionMode = "auto_edit",
 ): PermissionMode {
   const mode = strictestMode(wanted, modeCeiling(machine, runtime));
-  return runtime === "agy" && mode === "read_only" ? "approval_required" : mode;
+  return runsUnderProfile(runtime) && mode === "read_only" ? "approval_required" : mode;
 }
 
 export interface ExtendedRuntimeSummary extends RuntimeSummary {
@@ -288,7 +293,7 @@ function catalogsOf(rows: readonly RuntimeSummary[], now: number): ModelCatalog[
       ...(m.efforts ? { efforts: m.efforts.map(id => ({ id, label: effortLabel(id) })) } : {}),
       ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),
       // It tells the levels of one model at a time. The others name all of them at once.
-      ...(row.id === ANTIGRAVITY && !m.efforts?.length && !m.noEfforts ? { effortsUnread: true } : {}),
+      ...(runsUnderProfile(row.id) && !m.efforts?.length && !m.noEfforts ? { effortsUnread: true } : {}),
       ...(m.fast ? { fastOutput: true } : {}),
     }));
     const defaultModel = row.models?.find(m => m.default)?.id ?? models[0]?.id;

@@ -1,6 +1,6 @@
 import type { ApprovalEffects, ApprovalItem, ApprovalTask } from "../types.ts";
 import type { MachineNameOf } from "./daemon-text.ts";
-import { PERMISSION_MODE_META, runtimeMeta } from "./runtime-visibility.ts";
+import { isVisibleRuntime, PERMISSION_MODE_META, runtimeMeta } from "./runtime-visibility.ts";
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -10,7 +10,7 @@ function readTask(raw: unknown, nameOf: MachineNameOf): ApprovalTask | null {
   const { target, runtime, model, mode, attachments, refs } = raw;
   const where = [
     typeof target === "string" ? nameOf(target) ?? "未知机器" : "",
-    runtime === "claude" || runtime === "codex" || runtime === "agy" ? runtimeMeta(runtime).label : typeof runtime === "string" ? runtime : "",
+    isVisibleRuntime(runtime) ? runtimeMeta(runtime).label : typeof runtime === "string" ? runtime : "",
     typeof model === "string" ? model : "",
     // The daemon has two names for one mode.
     mode === "auto" ? PERMISSION_MODE_META.auto_edit.label : typeof mode === "string" ? (Object.hasOwn(PERMISSION_MODE_META, mode) ? PERMISSION_MODE_META[mode as keyof typeof PERMISSION_MODE_META].label : mode) : "",

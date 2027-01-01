@@ -1187,9 +1187,10 @@ pub(crate) const NATIVE_DECLINE_FEEDBACK: &str = "next_turn";
 pub(crate) const MAX_NATIVE_DECLINE_FEEDBACK: usize = 4096;
 
 impl PendingApprovalDetails {
-    /// Codex and Antigravity take only a choice as the answer. What the person writes has to follow as a message.
+    /// Codex and the ACP agents take only a choice as the answer. What the person writes has to follow as a message.
     fn takes_no_words_itself(&self) -> bool {
-        self.native["provider"] == "codex" || self.native["provider"] == "agy"
+        let provider = self.native["provider"].as_str().and_then(|id| id.parse::<RuntimeId>().ok());
+        provider.is_some_and(|runtime| runtime == RuntimeId::Codex || runtime.speaks_acp())
     }
 
     pub(crate) fn supports_native_decline_feedback(&self) -> bool {
@@ -4268,9 +4269,10 @@ impl PermissionPolicyStore {
                         }),
                     );
                 }
-                // Antigravity can't be kept to reading, and each of its requests is answered once.
-                RuntimeId::Agy if cap == PermissionMode::ReadOnly => {}
-                RuntimeId::Agy => {
+                // A CLI that decides itself what it asks can't be kept to reading, and each of its requests is
+                // answered once.
+                _ if cap == PermissionMode::ReadOnly => {}
+                RuntimeId::Agy | RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => {
                     let cap = PermissionMode::strictest(cap, crate::thread_ops::mode_cap_for_runtime(*rt));
                     let modes: Vec<&str> = [PermissionMode::ApprovalRequired, PermissionMode::AutoEdit]
                         .into_iter()
@@ -4278,7 +4280,7 @@ impl PermissionPolicyStore {
                         .map(permission_mode_str)
                         .collect();
                     caps_map.insert(
-                        "agy".into(),
+                        rt.as_str().into(),
                         json!({
                             "modes": modes,
                             "scopes": [ApprovalScope::Once.as_str()],

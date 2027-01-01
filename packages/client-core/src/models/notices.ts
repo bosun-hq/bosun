@@ -70,12 +70,8 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
   plan_unavailable: card("warning", "无法读取这个会话的计划", "请让智能体写出可读的计划再提交。"),
   record_too_large: card("warning", "计划太长，无法完整显示", "请让智能体提交更短的计划。"),
   thread_writer_conflict: card("warning", "另一个 Codex 客户端正在使用这条会话", "请先在那里关闭这条会话，再回到这里重试。"),
-  agy_action_not_asked: card("warning", "Antigravity 未经询问就修改了文件或运行了命令",
-    "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。"),
-  agy_ended_declined: line("操作被拒绝，没有执行。Antigravity 随后结束了这一轮", "warning"),
   claude_review_unavailable: card("warning", "Claude Code 在当前连接下无法自动审查，拒绝了一个操作",
     "之后改由 Bosun 判断。让 Claude 再试一次就行。"),
-  agy_silent: card("warning", "Antigravity 很久没有任何进展", "它可能仍在工作。如果这一轮卡住了，你可以停止它。"),
   thread_forked: data => card("neutral", data.seed === "none" ? "这个线程从另一线程分叉而来，不带之前的对话" : "这个线程从另一线程的一条消息处分叉",
     data.changesNotCopied === true ? `${FORK_COPY.intact}${FORK_COPY.uncommitted}` : FORK_COPY.intact),
   fork_seed_uncertain: card("warning", FORK_COPY.uncertain),
@@ -93,7 +89,7 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
 };
 
 const AGENTS: Record<string, string> = {
-  agy: "Antigravity", cursor: "Cursor", opencode: "OpenCode", grok: "Grok", kiro: "Kiro", muse: "Muse Code", fx: "fx", pi: "Pi", dsh: "DSH",
+  agy: "Antigravity", cursor: "Cursor", opencode: "OpenCode", grok: "Grok", kiro: "Kiro", muse: "Muse Code", fx: "fx", pi: "Pi", dsh: "DSH", devin: "Devin",
 };
 
 /** What every agent that is driven over the same protocol can report: `<agent>_<what>`. */
@@ -114,6 +110,13 @@ function agentNotice(code: string): Shown | undefined {
     case "quarantined":
       return card("danger", `这个版本的 ${name} CLI 已停用`,
         `${name} 在另一个线程中报告了未经批准的操作。这台机器上的 Bosun 已停用这个版本的 ${name} CLI。`);
+    case "action_not_asked":
+      return card("warning", `${name} 未经询问就修改了文件或运行了命令`,
+        `哪些操作需要批准由 ${name} 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。`);
+    case "ended_declined":
+      return line(`操作被拒绝，没有执行。${name} 随后结束了这一轮`, "warning");
+    case "silent":
+      return card("warning", `${name} 很久没有任何进展`, "它可能仍在工作。如果这一轮卡住了，你可以停止它。");
     case "picture_unreadable":
       return card("warning", `${name} 发来的图片无法读取`, "图片的格式不支持，或者内容不完整。可以让它重新生成，或者把图片存成文件。");
     case "config_changed":
@@ -157,11 +160,11 @@ function failureWords(failure: string, words: string): Pick<NoticeItem, "body" |
 }
 
 /** How a turn fails that Bosun stopped with a notice of its own. */
-const STOPPED_BY_BOSUN: ReadonlySet<string> = new Set([
-  "Antigravity left its approval mode; the turn was stopped",
-  "Antigravity reported an action that did not match Bosun's answer to its request",
-  "This Antigravity version was stopped on this writer",
-]);
+const STOPPED_BY_BOSUN: ReadonlySet<string> = new Set(Object.values(AGENTS).flatMap(name => [
+  `${name} left its approval mode; the turn was stopped`,
+  `${name} reported an action that did not match Bosun's answer to its request`,
+  `This ${name} version was stopped on this writer`,
+]));
 
 const LIMIT = 500;
 

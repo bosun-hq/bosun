@@ -22,10 +22,10 @@ function input(runtime: keyof typeof RUNTIME_UPDATE_FIELDS, kind: UpdateSource["
   };
 }
 
-test("the reader's copies match the writer's rows", () => {
+test("the reader's copies match the writer's rows, apart from Devin, which only the Rust writer runs", () => {
   expect(AGY_UPDATE_MINIMUM_VERSION).toBe(AGY_MINIMUM_VERSION);
   const documented = Object.entries(RUNTIME_UPDATE_FIELDS).filter(([, fields]) => fields.docs).map(([id]) => id);
-  expect(documented.sort()).toEqual([...RUNTIME_UPDATE_DOCS_RUNTIMES].sort());
+  expect(documented.sort()).toEqual([...RUNTIME_UPDATE_DOCS_RUNTIMES].filter(id => id !== "devin").sort());
 });
 
 test("versions compare as numbers", () => {

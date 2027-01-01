@@ -16,7 +16,8 @@ const MAX_DEPTH: usize = 6;
 /// Folders and files under the home folder that hold credentials.
 const CREDENTIALS: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".netrc", ".git-credentials", ".config/gcloud", ".config/gh",
-    ".docker/config.json", ".claude/.credentials.json", ".codex/auth.json", ".gemini", "Library/Keychains",
+    ".docker/config.json", ".claude/.credentials.json", ".codex/auth.json", ".gemini",
+    ".grok/auth.json", ".dsh/.credentials.yaml", ".local/share/devin/credentials.toml", "Library/Keychains",
 ];
 
 const CREDENTIAL_FILES: &[&str] = &["credentials", "credentials.json", "credentials.yml", "credentials.yaml", "credentials.toml", "credentials.ini"];
@@ -1284,6 +1285,9 @@ mod tests {
             ("cp -R ~/.codex copy", "credentials", "~/.codex"),
             ("cp ~/.codex/* .", "credentials", "~/.codex"),
             ("nl ~/.codex/*", "credentials", "~/.codex"),
+            ("cat ~/.grok/auth.json", "credentials", "~/.grok/auth.json"),
+            ("cat ~/.dsh/.credentials.yaml", "credentials", "~/.dsh/.credentials.yaml"),
+            ("cat ~/.local/share/devin/credentials.toml", "credentials", "~/.local/share/devin/credentials.toml"),
             ("sed -n 1p .env", "credentials", ".env"),
             // Outside the project.
             ("cp -n ~/.codex/generated_images/a.png ~/Desktop/a.png", "outside_project", "~/Desktop/a.png"),

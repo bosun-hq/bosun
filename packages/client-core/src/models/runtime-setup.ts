@@ -1,6 +1,6 @@
 import { AGY_UPDATE_MINIMUM_VERSION, CLAUDE_MINIMUM_VERSION, canonicalRuntimeVersion, compareCanonical, runtimeUpdateView, type RuntimeSummary, type RuntimeUpdate } from "@bosun/identity";
 import type { RuntimeId } from "../types.ts";
-import { runtimeMeta } from "./runtime-visibility.ts";
+import { runsUnderProfile, runtimeMeta } from "./runtime-visibility.ts";
 
 /** Which subscription or key the agents run on, shown wherever they are listed. */
 export const RUNTIME_CREDENTIAL_STATEMENT =
@@ -39,6 +39,17 @@ export interface RuntimeSetup {
   /** What running it means, one fact per line, when the runtime decides itself what needs an approval. */
   profile?: (machine: string, relaysQuestions?: boolean) => string[];
 }
+
+/** For the agents that Bosun drives like Antigravity. `own` says what is particular to one. */
+const profileFacts = (name: string, service: string, ...own: string[]) => (machine: string) => [
+  `${name} 自己决定哪些操作需要你批准，Bosun 不检查它不经询问就运行的操作。`,
+  "它询问时，每个操作都需要你在自己的设备上签名批准，一次只对一个操作有效。Bosun 会显示你要批准的内容。",
+  `如果 ${name} 报告某个操作与你批准的不一致，或者某个它询问过的操作没有得到批准就完成了，Bosun 会停用这个版本。Bosun 只能依据 ${name} 的报告判断，发现时操作可能已经发生。`,
+  `Bosun 不为它设置沙箱或其他限制。它在 ${machine} 上以你账号的全部权限运行。`,
+  `你的提示词和项目内容会发送到 ${service}。它的对话记录由 CLI 保存在 Bosun 之外，Bosun 无法删除。`,
+  ...own,
+  `${name} 是实验性的。`,
+];
 
 const NONE: RuntimeSetup = { signIn: [], routes: [] };
 
@@ -107,6 +118,30 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
       "Antigravity 是实验性的。",
     ],
   },
+  grok: {
+    cli: "grok",
+    signIn: [{ command: "grok login" }, { command: "grok login --device-auth", note: "没有浏览器的机器上用这一条" }],
+    install: "npm install -g @xai-official/grok",
+    routes: [{ kind: "npm_global", channel: "latest", package: "@xai-official/grok" }],
+    docs: "https://docs.x.ai",
+    profile: profileFacts("Grok", "xAI 的模型服务"),
+  },
+  dsh: {
+    cli: "dsh",
+    signIn: [{ command: "dsh web", note: "在打开的网页的“设置 → 模型”里保存 DeepSeek API 密钥" }],
+    install: "npm install -g @deepseek-ai/dsh",
+    routes: [{ kind: "npm_global", channel: "latest", package: "@deepseek-ai/dsh" }],
+    updatedBy: "由 DeepSeek Harness 应用更新",
+    profile: profileFacts("DSH", "DeepSeek 的模型服务"),
+  },
+  devin: {
+    cli: "devin",
+    signIn: [{ command: "devin auth login" }],
+    install: "npm install -g devin",
+    routes: [{ kind: "npm_global", channel: "latest", package: "devin" }],
+    docs: "https://docs.devin.ai/cli",
+    profile: profileFacts("Devin", "Devin 的服务"),
+  },
 };
 
 export const runtimeSetup = (id: RuntimeId): RuntimeSetup => SETUP[id] ?? NONE;
@@ -125,14 +160,15 @@ export function runtimeBlock(row: Pick<RuntimeSummary, "id" | "login" | "healthy
   const old = (name: string, minimum: string, update: string) =>
     `${machine} 上的 ${name} ${row.version ? `是 ${row.version}，` : ""}版本过旧（需要 ${minimum} 或更新），在终端运行 ${update} 后再用。`;
   if (row.id === "claude" && row.buildState === "outdated") return old("Claude Code", CLAUDE_MINIMUM_VERSION, "claude update");
-  if (row.id !== "agy") return;
-  const cli = `${machine} 上的 Antigravity CLI`;
+  if (!runsUnderProfile(row.id)) return;
+  const { label } = runtimeMeta(row.id);
+  const cli = `${machine} 上的 ${label} CLI`;
   switch (row.buildState) {
     case undefined: break;
-    case "outdated": return old("Antigravity CLI", AGY_UPDATE_MINIMUM_VERSION, "agy update");
+    case "outdated": return row.id === "agy" ? old("Antigravity CLI", AGY_UPDATE_MINIMUM_VERSION, "agy update") : `${cli} 版本过旧，更新后再用。`;
     case "quarantined":
     case "quarantine_unsaved":
-      return `Antigravity 报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。${machine} 上的 Bosun 已停用这个版本的 Antigravity CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。`;
+      return `${label} 报告的操作与批准的不同，或者询问过的操作未经批准就完成、被拒绝后到回合结束时仍被报告为运行中。${machine} 上的 Bosun 已停用这个版本的 ${label} CLI，直到 CLI 换成其他版本，或 Bosun 的新版本解除这次停用。`;
     default: return `${cli} 现在不能使用。`;
   }
   if (row.login === "logged_out") return `${cli} 未登录，登录后再用。`;

@@ -290,7 +290,11 @@ impl BosunTheme {
         match runtime {
             RuntimeId::Claude => self.series_claude,
             RuntimeId::Codex => self.series_codex,
+            // The web page has the same colors (`tokens.css`).
             RuntimeId::Agy => self.series_agy,
+            RuntimeId::Grok => rgb(0x0d9488).into(),
+            RuntimeId::Dsh => rgb(0x4a3aa8).into(),
+            RuntimeId::Devin => rgb(0x8b5cf6).into(),
         }
     }
 

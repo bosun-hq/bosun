@@ -3031,7 +3031,7 @@ mod tests {
             let own = TaskSpawnRequest { source_machine: mac_b.device.clone(), ..req.clone() };
             assert_eq!(orch.evaluate_spawn(&own), SpawnPolicyDecision::AutoAccept);
             let (expected, state) = match rt {
-                RuntimeId::Agy => (SpawnPolicyDecision::AskApproval, TaskState::PendingPolicy),
+                rt if rt.speaks_acp() => (SpawnPolicyDecision::AskApproval, TaskState::PendingPolicy),
                 _ => (SpawnPolicyDecision::AutoAccept, TaskState::Accepted),
             };
             orch.set_peer_decision(&mac_a.device, "accept");

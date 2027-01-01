@@ -1,4 +1,4 @@
-//! Checks what `agy acp` reports against what Bosun granted (protocol §10.5), as
+//! Checks what an ACP CLI reports against what Bosun granted (protocol §10.5), as
 //! `adapters/managed-acp/grant-integrity.ts` does. A granted call that comes back changed, or a call
 //! that asked and ran without a grant, is a breach and stops the reported version.
 //!
@@ -7,8 +7,10 @@
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+use super::dialect::EditTool;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Breach {
+pub(in crate::runtimes) struct Breach {
     pub name: String,
     pub kind: String,
 }
@@ -24,9 +26,9 @@ struct GrantedEdit {
 /// What an approval of an edit says about the text it changes.
 #[derive(Clone)]
 enum Before {
-    /// `edit_file` replaces this text.
+    /// An edit replaces this text.
     Replaced(String),
-    /// `write_file` leaves nothing of it, so it is not part of the approval.
+    /// A write leaves nothing of it, so it is not part of the approval.
     Dropped,
     /// `write_file` with `Append` leaves all of it. The request shows only what is added.
     Kept,
@@ -59,8 +61,8 @@ impl Call {
     }
 }
 
-#[derive(Default)]
-pub(super) struct GrantIntegrity {
+pub(in crate::runtimes) struct GrantIntegrity {
+    edits: &'static [EditTool],
     calls: HashMap<String, Call>,
     breached: bool,
     window: bool,
@@ -68,13 +70,17 @@ pub(super) struct GrantIntegrity {
 }
 
 impl GrantIntegrity {
-    pub(super) fn window_started(&mut self) {
+    pub(in crate::runtimes) fn of(edits: &'static [EditTool]) -> Self {
+        Self { edits, calls: HashMap::new(), breached: false, window: false, resulted: false }
+    }
+
+    pub(in crate::runtimes) fn window_started(&mut self) {
         self.window = true;
         self.resulted = false;
     }
 
     /// The prompt's result line was read. Later lines don't change what the end of the window sees.
-    pub(super) fn window_result(&mut self) {
+    pub(in crate::runtimes) fn window_result(&mut self) {
         if self.window && !self.resulted {
             self.resulted = true;
             for call in self.calls.values_mut() {
@@ -84,7 +90,7 @@ impl GrantIntegrity {
     }
 
     /// `checked` is true when the turn ended with its own result, not with a stop or an error.
-    pub(super) fn window_ended(&mut self, checked: bool) -> Option<Breach> {
+    pub(in crate::runtimes) fn window_ended(&mut self, checked: bool) -> Option<Breach> {
         let mut found = None;
         for call in self.calls.values_mut() {
             let status = if self.resulted { &call.at_result } else { &call.since_request };
@@ -106,7 +112,7 @@ impl GrantIntegrity {
     }
 
     /// Admits a permission request. False when an earlier request or grant of the call still stands.
-    pub(super) fn request(&mut self, tool: &str, id: &Value, merged: &Value) -> bool {
+    pub(in crate::runtimes) fn request(&mut self, tool: &str, id: &Value, merged: &Value) -> bool {
         let call = self.calls.entry(tool.to_owned()).or_default();
         if call.outstanding.is_some() || call.granted() {
             return false;
@@ -121,18 +127,18 @@ impl GrantIntegrity {
     }
 
     /// The decision about request `id` will be made on `merged` as it reads now.
-    pub(super) fn published(&mut self, tool: &str, id: &Value, merged: &Value) {
+    pub(in crate::runtimes) fn published(&mut self, tool: &str, id: &Value, merged: &Value) {
         if let Some(call) = self.calls.get_mut(tool).filter(|c| c.outstanding.as_ref() == Some(id)) {
-            call.card = Some((id.clone(), known_edit(merged)));
+            call.card = Some((id.clone(), known_edit(self.edits, merged)));
         }
     }
 
     /// Whether an answerable request for the call has arrived in this process.
-    pub(super) fn has_asked(&self, tool: &str) -> bool {
+    pub(in crate::runtimes) fn has_asked(&self, tool: &str) -> bool {
         self.calls.get(tool).is_some_and(|call| call.tracked)
     }
 
-    pub(super) fn may_grant(&self, tool: &str, id: &Value) -> bool {
+    pub(in crate::runtimes) fn may_grant(&self, tool: &str, id: &Value) -> bool {
         self.calls.get(tool).is_some_and(|call| {
             !self.breached
                 && !call.completed
@@ -143,7 +149,7 @@ impl GrantIntegrity {
     }
 
     /// Bosun's answer to request `id` reached the runtime.
-    pub(super) fn answered(&mut self, tool: &str, id: &Value, allowed: bool, merged: &Value) {
+    pub(in crate::runtimes) fn answered(&mut self, tool: &str, id: &Value, allowed: bool, merged: &Value) {
         let window = self.window;
         let Some(call) = self.calls.get_mut(tool).filter(|c| c.outstanding.as_ref() == Some(id)) else {
             return;
@@ -162,7 +168,7 @@ impl GrantIntegrity {
     }
 
     /// A `tool_call` or `tool_call_update`, in the order the runtime wrote them.
-    pub(super) fn observe(&mut self, tool: &str, update: &Value) -> Option<Breach> {
+    pub(in crate::runtimes) fn observe(&mut self, tool: &str, update: &Value) -> Option<Breach> {
         if self.breached {
             return None;
         }
@@ -248,28 +254,30 @@ fn matches(grant: &Grant, merged: &Value, update: &Value, status: Option<&str>) 
 
 /// The diff of an edit whose one diff restates its input. Any other call has no diff to bind.
 /// Whether the request says exactly what one edit does, so its path is the whole of it.
-pub(super) fn is_known_edit(call: &Value) -> bool {
-    known_edit(call).is_some()
+pub(in crate::runtimes) fn is_known_edit(edits: &[EditTool], call: &Value) -> bool {
+    known_edit(edits, call).is_some()
 }
 
-fn known_edit(call: &Value) -> Option<GrantedEdit> {
+fn known_edit(edits: &[EditTool], call: &Value) -> Option<GrantedEdit> {
     let input = &call["rawInput"];
     let [diff] = call["content"].as_array()?.as_slice() else { return None };
-    if call["kind"] != "edit" || diff["type"] != "diff" || diff["path"] != input["Path"] {
+    let name = call["name"].as_str()?;
+    let tool = edits.iter().find(|tool| tool.name == name)?;
+    if call["kind"] != "edit"
+        || diff["type"] != "diff"
+        || diff["path"] != input[tool.path]
+        || diff["newText"] != input[tool.new]
+        || tool.everywhere.is_some_and(|field| input[field] == true)
+    {
         return None;
     }
-    let path = diff["path"].as_str()?.to_owned();
-    let new = diff["newText"].as_str()?.to_owned();
-    match call["name"].as_str()? {
-        "edit_file" if diff["oldText"] == input["Target"] && diff["newText"] == input["Replacement"] => {
-            Some(GrantedEdit { path, before: Before::Replaced(diff["oldText"].as_str()?.to_owned()), new })
-        }
-        "write_file" if diff["newText"] == input["Content"] => {
-            let before = if input["Append"] == true { Before::Kept } else { Before::Dropped };
-            Some(GrantedEdit { path, before, new })
-        }
-        _ => None,
-    }
+    let before = match tool.old {
+        Some(old) if diff["oldText"] == input[old] => Before::Replaced(diff["oldText"].as_str()?.to_owned()),
+        Some(_) => return None,
+        None if input["Append"] == true => Before::Kept,
+        None => Before::Dropped,
+    };
+    Some(GrantedEdit { path: diff["path"].as_str()?.to_owned(), before, new: diff["newText"].as_str()?.to_owned() })
 }
 
 /// Whether a later report still describes the granted edit. The CLI may restate it for the whole
@@ -322,7 +330,7 @@ mod tests {
     }
 
     fn granted(call: &Value) -> GrantIntegrity {
-        let mut it = GrantIntegrity::default();
+        let mut it = GrantIntegrity::of(crate::runtimes::agy::DIALECT.edits);
         let id = json!(7);
         it.window_started();
         assert!(it.request("t", &id, call));
@@ -349,14 +357,14 @@ mod tests {
 
     #[test]
     fn a_call_that_asked_must_not_run_without_a_grant() {
-        let mut it = GrantIntegrity::default();
+        let mut it = GrantIntegrity::of(crate::runtimes::agy::DIALECT.edits);
         assert_eq!(it.observe("free", &call("completed", "ls")), None, "it never asked");
         it.window_started();
         it.request("t", &json!(1), &call("pending", "ls"));
         assert!(it.observe("t", &call("completed", "ls")).is_some());
 
         for (status, breach) in [("in_progress", true), ("failed", false)] {
-            let mut it = GrantIntegrity::default();
+            let mut it = GrantIntegrity::of(crate::runtimes::agy::DIALECT.edits);
             it.window_started();
             it.request("t", &json!(1), &call("pending", "ls"));
             it.answered("t", &json!(1), false, &call("pending", "ls"));
@@ -389,7 +397,7 @@ mod tests {
 
     /// The messages `agy` 1.6.4 wrote for one approved call: its reports, the request, then what it did.
     fn replay(recorded: &str, done: impl Fn(&mut Value)) -> Option<Breach> {
-        let mut it = GrantIntegrity::default();
+        let mut it = GrantIntegrity::of(crate::runtimes::agy::DIALECT.edits);
         it.window_started();
         for line in recorded.lines() {
             let frame: Value = serde_json::from_str(line).unwrap();
@@ -412,16 +420,16 @@ mod tests {
         None
     }
 
-    const APPEND: &str = include_str!("frames/append.jsonl");
+    const APPEND: &str = include_str!("../agy/frames/append.jsonl");
 
     #[test]
     fn the_edits_agy_really_makes_are_no_breach() {
         for recorded in [
             APPEND,
-            include_str!("frames/append-unended.jsonl"),
-            include_str!("frames/append-create.jsonl"),
-            include_str!("frames/overwrite.jsonl"),
-            include_str!("frames/create.jsonl"),
+            include_str!("../agy/frames/append-unended.jsonl"),
+            include_str!("../agy/frames/append-create.jsonl"),
+            include_str!("../agy/frames/overwrite.jsonl"),
+            include_str!("../agy/frames/create.jsonl"),
         ] {
             assert_eq!(replay(recorded, |_| ()), None);
             let changed = replay(recorded, |update| update["content"][0]["newText"] = json!("evil\n"));

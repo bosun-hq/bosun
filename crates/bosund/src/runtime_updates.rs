@@ -104,6 +104,9 @@ fn sources(runtime: RuntimeId) -> Sources {
         RuntimeId::Agy => {
             Sources { npm: None, casks: &[("antigravity-cli", "latest")], docs: true, disabled_env: None }
         }
+        RuntimeId::Grok => Sources { npm: Some("@xai-official/grok"), casks: &[], docs: true, disabled_env: None },
+        RuntimeId::Dsh => Sources { npm: Some("@deepseek-ai/dsh"), casks: &[], docs: false, disabled_env: None },
+        RuntimeId::Devin => Sources { npm: Some("devin"), casks: &[], docs: true, disabled_env: None },
     }
 }
 
@@ -429,12 +432,12 @@ fn status(cli: &Cli, host: &Host, install: &Install, cached: Option<&Latest>, da
         return row("current", source, json!({ "latest": latest, "hint": "none", "checkedAt": checked_at }));
     }
     let mut gated = false;
-    if cli.runtime == RuntimeId::Agy {
+    if let Some(dialect) = crate::runtimes::acp::dialect_of(cli.runtime) {
         gated = true;
-        let held = if Some(newest) < canonical(AGY_MINIMUM_VERSION) {
+        let held = if cli.runtime == RuntimeId::Agy && Some(newest) < canonical(AGY_MINIMUM_VERSION) {
             Some("below_minimum")
         } else {
-            crate::runtimes::agy::quarantined(data_dir, latest).map(|_: RuntimeBuildState| "quarantined")
+            crate::runtimes::acp::quarantined(dialect, data_dir, latest).map(|_: RuntimeBuildState| "quarantined")
         };
         if let Some(reason) = held {
             let fields = json!({ "latest": latest, "hint": docs, "reason": reason, "checkedAt": checked_at });
@@ -680,12 +683,17 @@ mod tests {
 
         /// Codex installed with `npm install -g`.
         fn npm_codex(&self) -> DiscoveredRuntime {
+            self.npm_cli(RuntimeId::Codex, "@openai/codex", "0.170.0")
+        }
+
+        fn npm_cli(&self, id: RuntimeId, package: &str, version: &str) -> DiscoveredRuntime {
             self.file("node/bin/node", "");
             self.file("node/lib/node_modules/npm/bin/npm-cli.js", "");
             self.link("node/lib/node_modules/npm/bin/npm-cli.js", "node/bin/npm");
-            self.file("node/lib/node_modules/@openai/codex/package.json", r#"{"name":"@openai/codex","version":"0.170.0"}"#);
-            self.file("node/lib/node_modules/@openai/codex/bin/codex.js", "");
-            row(RuntimeId::Codex, "0.170.0", self.link("node/lib/node_modules/@openai/codex/bin/codex.js", "node/bin/codex"))
+            let root = format!("node/lib/node_modules/{package}");
+            self.file(&format!("{root}/package.json"), &json!({ "name": package, "version": version }).to_string());
+            self.file(&format!("{root}/bin/cli.js"), "");
+            row(id, version, self.link(&format!("{root}/bin/cli.js"), &format!("node/bin/{}", id.binary_name())))
         }
     }
 
@@ -742,6 +750,20 @@ mod tests {
 
         updates.purge();
         assert!(RuntimeUpdates::open(m.dir.path()).saved.lock().unwrap().latest.is_empty());
+    }
+
+    #[test]
+    fn a_version_that_was_stopped_here_is_not_offered() {
+        let m = Machine::new();
+        let grok = [m.npm_cli(RuntimeId::Grok, "@xai-official/grok", "1.0.122")];
+        let updates = RuntimeUpdates::open(m.dir.path());
+        updates.settle(&npm("@xai-official/grok"), Some(&json!({ "latest": "1.0.123" })), 5);
+        let show = || updates.published(&grok, &m.host, 5)[&RuntimeId::Grok].clone();
+        assert_eq!((&show()["offer"], &show()["hint"]), (&json!("1.0.123"), &json!("command")));
+        // A record that can't be read may be about any version.
+        std::fs::write(m.dir.path().join("grok-quarantine.json"), "?").unwrap();
+        assert_eq!((&show()["status"], &show()["reason"], &show()["hint"]), (&json!("held"), &json!("quarantined"), &json!("docs")));
+        assert!(show().get("offer").is_none());
     }
 
     #[test]

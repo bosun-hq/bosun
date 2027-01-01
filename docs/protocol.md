@@ -101,7 +101,7 @@ absent or unknown value means `merge`.
 
 `profile` is present only on a thread that runs under a native-mediated
 execution profile (§5.3): the closed object
-`{ "id": "dsh_native_default" | "agy_native_default" | "cursor_native_default" | "opencode_native_default" | "grok_native_default" | "kiro_native_default" | "pi_native_default" | "muse_native_default" | "fx_native_default", "runtimeEpoch": n }`. It is valid only
+`{ "id": "dsh_native_default" | "agy_native_default" | "cursor_native_default" | "opencode_native_default" | "grok_native_default" | "kiro_native_default" | "pi_native_default" | "muse_native_default" | "fx_native_default" | "devin_native_default", "runtimeEpoch": n }`. It is valid only
 when `id` is the profile of the header's `runtime` and `runtimeEpoch`
 equals the header's `runtimeEpoch` (absent counts as 0). The writer sets
 it in the write that creates the thread, switches it to a runtime that
@@ -2637,7 +2637,9 @@ runtime: `dsh_native_default` for `dsh` (§10.4), `agy_native_default` for
 `agy` (§10.5), `cursor_native_default` for `cursor`,
 `opencode_native_default` for `opencode`, `grok_native_default` for `grok`,
 `kiro_native_default` for `kiro`, `pi_native_default` for `pi`,
-`muse_native_default` for `muse`, and `fx_native_default` for `fx`. A further profile
+`muse_native_default` for `muse`, `fx_native_default` for `fx`, and
+`devin_native_default` for `devin`. At the Rust writer §10.6 applies to
+`grok`, `dsh` and `devin`. A further profile
 requires a named amendment of this contract and its own signed
 authorization. The profile section states which decisions the runtime
 makes without Bosun, what Bosun mediates, and what is unknown. A
@@ -2660,7 +2662,8 @@ conveys capability only, never authorization.
   current client-device signature bound to that request. Only `once` is
   offered. An unbindable or unsupported request is cancelled without
   granting permission. Remembered scopes, `full_access` and, for every
-  runtime but `agy`, `auto_edit` are not offered.
+  runtime but `agy` (and those of §10.6 at the Rust writer), `auto_edit` are
+  not offered.
 - A profile never satisfies a mode or ceiling that requires Bosun
   mediation. A `read_only` ceiling refuses it; a wider ceiling does not
   imply it.
@@ -5227,6 +5230,9 @@ every command.
 | `codex` | cask `codex` | `latest` | Homebrew | `brew upgrade --cask codex` |
 | `codex` | application bundle | none | no | none |
 | `dsh` | application bundle | none | no | none |
+| `grok` | npm `@xai-official/grok` | `latest` | npm | `npm install --global @xai-official/grok@<offer>` |
+| `dsh` | npm `@deepseek-ai/dsh` | `latest` | npm | `npm install --global @deepseek-ai/dsh@<offer>` |
+| `devin` | npm `devin` | `latest` | npm | `npm install --global devin@<offer>` |
 | `agy` | native | none | no | none |
 | `agy` | cask `antigravity-cli` | `latest` | Homebrew | none (gated, cannot name a version) |
 
@@ -6214,7 +6220,8 @@ bosund gives each agent session it runs an MCP server named `bosun`:
 - **Codex:** the per-session MCP configuration of `codex app-server`.
 - **DSH:** ACP `mcpServers`.
 - **agy:** none. agy sessions get no Bosun MCP attachments (`mcpServers`
-  is empty) and are not offered these tools; agy is never a parent.
+  is empty) and are not offered these tools; agy is never a parent. The
+  Rust writer does the same for Grok, DSH and Devin (§10.6).
 
 **A runtime with no verified per-session MCP path is not offered these tools** (fail closed).
 
@@ -8162,6 +8169,36 @@ filesystem, command or network confinement for it.
   project content go to agy's model and search services, including the
   non-Google models agy offers.
 
+### 10.6 Grok, DSH and Devin at the Rust writer
+
+The Rust writer runs `grok`, `dsh` and `devin` with the same ACP driver as
+Antigravity. §10.5 applies to them with their own name in place of `agy`, in the
+profile, in notice codes (`grok_action_not_asked`) and in `native.provider`, and
+with these differences. §10.4 describes DSH at the TypeScript writer.
+
+| | `grok` | `dsh` | `devin` |
+| --- | --- | --- | --- |
+| Command | `grok agent --no-leader stdio` | `dsh acp --patch <file>` | `devin acp` |
+| Checked with | 1.0.122 | 0.4.0-rc.2 | 3000.18.13, signed out only |
+| Native mode | none; `session/new` turns its automatic modes off | none | `accept-edits` |
+| Signed in | `initialize` offers a saved sign-in or a key | a stored key or `DEEPSEEK_API_KEY`; otherwise `unknown` | `session/new` lists models |
+| Tokens of a turn | `_meta.usage` of the prompt result | its own session log | `cognition.ai/*` counts of each `usage_update` |
+
+- **Versions.** There is no minimum version. A version is stopped only by a
+  quarantine record (§10.5).
+- **DSH log.** DSH reports no tokens over ACP. After a prompt the writer reads
+  what the turn added to
+  `<DSH home>/sessions/*/<session id>/session.v4.jsonl` (or its `.zstd` form)
+  and keeps only the token counts and the model. Tokens of a DSH subagent are in
+  the log of another session and are not counted.
+- **DSH uploads.** The patch file turns off the upload of session logs to
+  DeepSeek, and `DSH_TELEMETRY_DISABLED=1` is set.
+- **Devin.** It reports each model request twice. The writer counts it once, and
+  includes the requests of its subagents.
+- **Credentials.** The writer reads no credential file. For DSH it looks only at
+  whether the file exists.
+- **Quota.** None of the three reports one, so their rows have no `limits`.
+
 ## 11. Identity, device list and keys
 
 BOS-201, BOS-203, BOS-204. Implemented by `@bosun/identity` (`packages/identity`). Every object below follows §2: `v`, `t`, closed field set (any other field is `invalid`), base64url without padding, compact JSON on the wire, the relay stores and forwards the exact text. Errors are reported with the codes in quotes.
@@ -8341,7 +8378,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
   is installed and not signed out, the operator has not disabled the
   profile, and its reported version is supported and not quarantined
   (§10.5); and `["<id>_native_default"]` on each of `cursor`, `opencode`,
-  `grok`, `kiro`, `pi`, `muse`, and `fx` while installed, not signed out,
+  `grok`, `kiro`, `pi`, `muse`, `fx`, and `devin` while installed, not signed out,
   healthy, and enabled by the operator. A reader keeps only profile ids
   it knows for that runtime. A client offers a runtime on a machine only
   when the latest verified inventory lists it as installed and usable; a
@@ -8593,6 +8630,7 @@ rules apply.
 - **Rows and coverage.** Hour rows use `hour` in place of `day`. Use the same bounds as the validated `extended` section, or the original dates when `extended` is absent. Both arrays are required. Without valid `extended`, accept only an empty `hours` array and day rows covered by the original history. Model attribution is unknown for absent rows, even in a fresh covered bucket. `hoursIncomplete` and the 30-minute staleness threshold continue to flag incomplete or stale coverage. Observed rows remain available.
 - **Attribution and privacy.** Use the model observed with provider usage. The writer normalizes it to lowercase through the local usage normalizer, removing recognized provider wrappers and deployment, context and date suffixes. Do not infer a model from the currently selected default. Publish only public first-party model families using the forms below. Omit unknown, custom and fine-tuned IDs and retain their usage in the original totals. These rules exclude arbitrary model labels, user-defined fine-tune names and organizational identifiers. Readers treat IDs as untrusted display text.
   - Claude matches `claude-(opus|sonnet|haiku|fable|mythos)-[0-9]{1,4}(-[0-9]{1,4}){0,2}`.
+  - The agents without an account row match `<maker>-` and lowercase parts joined by single `.`, `_` or `-`: `gemini`, `claude` and `gpt` for `agy`; `grok` for `grok`; `deepseek` for `dsh`; `swe`, `gemini`, `claude`, `gpt`, `grok`, `deepseek`, `kimi` and `glm` for `devin`.
   - Codex matches `gpt-[0-9]{1,4}(\.[0-9]{1,4}){0,2}(-(codex(-(mini|spark|max))?|mini|nano|pro|astra|sol|terra|luna))?`, `o[0-9]{1,4}(-(mini|pro))?`, or `codex-mini`. Each form matches the entire ID.
   - Some Codex rollouts identify the provider as `custom` even when the recorded model is public. For that literal header value, require a thread ID and both creator user and workspace IDs. Without a provider override, accept only an unmodified model ID that exactly matches a public Codex catalog entry. Never derive it from a normalized pricing key, a gateway path or a deployment alias. A published label identifies the reported model only and conveys no evidence about the upstream provider.
 - **Counts and accounts.** The writer deduplicates provider usage across native history, imports and live observations. Use the same aliases as the original rows, with at most 16 per runtime. When account rows are folded, sum their model observations under `account: null` per `(bucket,runtime,model)`. `foldedAccounts` applies to both projections. A non-null model account must be listed for that runtime. Counts are nonnegative safe integers and `input + output` must be positive. Inclusive `input` counts each cache read and write once, and `cacheRead + cacheWrite <= input`. Missing cache splits contribute no cache count. Output includes reasoning when the provider counts it.
@@ -8602,6 +8640,15 @@ rules apply.
 - **Cost by token type.** `costByType` is optional and splits the row's `costUsd` into `input` (uncached), `cacheRead`, `cacheWrite` and `output`, from the same request prices, each rounded to six decimals. All four numbers are required, finite and from 0 to 10¹², and together differ from `costUsd` by at most 10⁻⁵. The writer leaves the field out when `costUsd` is `null`, and when it does not know the parts of all of the cost. A reader drops an invalid value and keeps the row. Without the field a reader can split `costUsd` by the list prices, and shows cost that it cannot split as such. Older readers ignore the field.
 - **Envelope budget.** First choose the original quota and history projection with the existing full, folded, original-only and omission fallback above, with model rows excluded from that calculation. If there is valid history, compute model buckets against that projection, including account folding and the original-only date restriction when applicable. Try the capped breakdown. If it cannot fit, keep as many ordered day rows as fit after reserving space for the hour rows. If the hour rows alone exceed the remaining room, keep the longest fitting hour prefix and no day rows. Omit the field if neither array can carry a row. This precedes adding the optional MCP catalog. At a conservative 96 ASCII bytes per ID, a compact day row without `costUsd` is at most 299 bytes and an hour row 304 bytes, including 16-digit counts and the longest account alias. `costUsd` adds at most 31 bytes and `costByType` at most 160. Including separators and field wrappers, the capped addition is below 620 KiB of plaintext. If the envelope does not fit, the writer first leaves out every `costByType`. A 1 MiB envelope permits about 768 KiB of plaintext after base64url and the header reserve, so the writer measures the remaining budget against the actual base projection.
 - **Conformance.** Verify at-boundary and over-boundary subset sums, cache reads and writes counted once, zero cache writes when Codex reports none, fold-by-model, the deterministic row cap and budget cutoff, preservation of valid history after malformed model data, old-reader and mixed-version behavior, rotation replacement, and shares with unattributed tokens.
+
+**Agents without an account row.** The optional `usage.native` and
+`usage.more` have the shape of `usage`, with empty `accounts`, the same
+`history.at` and `history.through`, and `extended` exactly when `usage` has it.
+They hold the turns that Bosun ran itself. `native` holds `agy`. `more` holds
+`grok`, `dsh` and `devin`: a reader drops a whole part that names a runtime it
+does not know, so a runtime added later must not share a part with one that
+readers know already. A reader adds the rows of each part to those of `usage`,
+and ignores a part that names `claude`, `codex` or a runtime it has read already.
 
 **Fast-mode premium (#792).** A daily or hourly usage row may include
 `fastExtraUsd`, the API-equivalent extra cost of observed fast-mode usage in

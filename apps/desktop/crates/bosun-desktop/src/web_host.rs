@@ -1670,7 +1670,7 @@ fn try_parse_runtime_id(raw: &str) -> Option<RuntimeId> {
         "claude" | "claude code" => Some(RuntimeId::Claude),
         "codex" => Some(RuntimeId::Codex),
         "agy" | "antigravity" => Some(RuntimeId::Agy),
-        _ => None,
+        name => RuntimeId::ALL.into_iter().find(|runtime| runtime.as_str() == name),
     }
 }
 

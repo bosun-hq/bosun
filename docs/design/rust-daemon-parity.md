@@ -61,7 +61,8 @@
 | 原生继续从终端开始的 Claude Code 会话 | 已有，实测 | 用真实的 Claude Code 2.1.358 和本地假 API 测过：终端、`-p`、工具、压缩、中断和分支的会话，模型收到的消息与直接 `--resume` 原会话相同，原文件不变。TypeScript 版会拒绝这些真实文件，只能用文字历史继续。这几种会话仍然只能用文字历史继续：倒回后没有再发消息就关闭的，有些在工具运行中被强制结束的，以及含有未知记录类型的。原会话的任务清单不会带过来。10 分钟内改动过的会话，或者电脑上还有 Claude Code 在运行时，也不能原生继续 |
 | 子代理结果里的图片 | 已有 | |
 | Antigravity：回合结束后才到的工具更新、单独的思考 token 数、`agyQuestions` 设置 | 已有 | 与 TypeScript 版一样，还没有任何版本列入可以转发提问的名单，所以目前不会出现提问卡片 |
-| Cursor、DSH、fx、Grok、Kiro、Muse、OpenCode、Pi | 缺少 | TypeScript 版里也是隐藏的 |
+| Grok、DSH、Devin | 已有，部分实测 | 与 Antigravity 共用一套 ACP 驱动。Grok 1.0.122 和 DSH 0.4.0-rc.2 用真实的程序和本地模拟模型测过；Devin 3000.18.13 只测过未登录时的启动。三家都没有用真实账号测过。TypeScript 版的 Grok 和 DSH 仍是隐藏的，没有 Devin |
+| Cursor、fx、Kiro、Muse、OpenCode、Pi | 缺少 | TypeScript 版里也是隐藏的 |
 
 ## 会话记录和账号同步
 

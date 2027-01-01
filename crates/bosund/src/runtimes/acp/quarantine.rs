@@ -1,4 +1,4 @@
-//! Antigravity versions this machine stopped after a breach (`adapters/managed-acp/quarantine.ts`).
+//! Versions of ACP CLIs that this machine stopped after a breach (`adapters/managed-acp/quarantine.ts`).
 //! The file and its format are the TypeScript daemon's. A record stops only the version it names.
 
 use serde::{Deserialize, Serialize};
@@ -7,13 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use super::integrity::Breach;
-use super::AGY_MINIMUM_VERSION;
+use super::dialect::Dialect;
 use crate::protocol::RuntimeBuildState;
 use crate::thread_ops::{FailureClass, RunFailure};
 
 /// Raised when a release changes how it checks the CLI.
 const MEDIATION_REVISION: u32 = 2;
-const FILE: &str = "agy-quarantine.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Shape {
@@ -53,8 +52,8 @@ fn read(file: &Path) -> Result<Vec<Record>, ()> {
     }
 }
 
-pub(super) fn stop(data_dir: &Path, version: &str, breach: &Breach) {
-    let file = data_dir.join(FILE);
+pub(in crate::runtimes) fn stop(d: &Dialect, data_dir: &Path, version: &str, breach: &Breach) {
+    let file = data_dir.join(d.quarantine_file());
     let record = Record {
         version: version.to_owned(),
         revision: MEDIATION_REVISION,
@@ -67,9 +66,9 @@ pub(super) fn stop(data_dir: &Path, version: &str, breach: &Breach) {
 }
 
 /// Whether this process stopped `version`, in this thread or another.
-pub(super) fn stopped(data_dir: &Path, version: &str) -> bool {
+pub(in crate::runtimes) fn stopped(d: &Dialect, data_dir: &Path, version: &str) -> bool {
     let held = held().lock().unwrap_or_else(|e| e.into_inner());
-    held.get(&data_dir.join(FILE)).is_some_and(|records| records.iter().any(|r| r.version == version))
+    held.get(&data_dir.join(d.quarantine_file())).is_some_and(|records| records.iter().any(|r| r.version == version))
 }
 
 fn save(file: &Path, held: &[Record]) {
@@ -84,33 +83,29 @@ fn save(file: &Path, held: &[Record]) {
         std::fs::rename(&staging, file).map_err(|_| ())
     });
     if saved.is_err() {
-        tracing::warn!("agy quarantine record save failed");
+        tracing::warn!(file = %file.display(), "quarantine record save failed");
     }
 }
 
 /// Why `version` can't run on this machine, if it can't.
-pub(super) fn gate(data_dir: Option<&Path>, version: Option<&str>) -> Option<RunFailure> {
-    let refuse = |message| Some(RunFailure::generic(FailureClass::RuntimeUnavailable, false, message));
-    let Some(version) = version.filter(|v| super::is_canonical_version(v)) else {
-        return refuse("Antigravity did not report a version Bosun can check".to_owned());
-    };
-    if !super::agy_version_is_supported(version) {
-        return refuse(format!(
-            "Antigravity {version} is older than {AGY_MINIMUM_VERSION}, the oldest version Bosun supports"
-        ));
+pub(in crate::runtimes) fn gate(d: &Dialect, data_dir: Option<&Path>, version: Option<&str>) -> Option<RunFailure> {
+    let refuse = |message: String| Some(RunFailure::generic(FailureClass::RuntimeUnavailable, false, format!("{} {message}", d.name())));
+    if let Some(reason) = (d.refuses)(version) {
+        return refuse(reason);
     }
-    match state(data_dir?, version)? {
+    let version = version?;
+    match state(d, data_dir?, version)? {
         RuntimeBuildState::QuarantineUnsaved => {
-            refuse(format!("Antigravity {version} is stopped on this writer, and the stop could not be saved"))
+            refuse(format!("{version} is stopped on this writer, and the stop could not be saved"))
         }
         _ => refuse(format!(
-            "Antigravity {version} is stopped on this writer because it reported an action that did not match Bosun's answer to its request"
+            "{version} is stopped on this writer because it reported an action that did not match Bosun's answer to its request"
         )),
     }
 }
 
-pub(super) fn state(data_dir: &Path, version: &str) -> Option<RuntimeBuildState> {
-    let file = data_dir.join(FILE);
+pub(in crate::runtimes) fn state(d: &Dialect, data_dir: &Path, version: &str) -> Option<RuntimeBuildState> {
+    let file = data_dir.join(d.quarantine_file());
     let held = held().lock().unwrap_or_else(|e| e.into_inner());
     let here = held.get(&file).map_or(&[][..], Vec::as_slice);
     let names = |records: &[Record]| records.iter().any(|r| r.version == version && !r.superseded());
@@ -126,17 +121,20 @@ pub(super) fn state(data_dir: &Path, version: &str) -> Option<RuntimeBuildState>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtimes::agy::DIALECT as AGY;
     use serde_json::json;
+
+    const FILE: &str = "agy-quarantine.json";
 
     #[test]
     fn a_stopped_version_stays_stopped_and_others_run() {
         let dir = tempfile::tempdir().unwrap();
-        let message = |v: Option<&str>| gate(Some(dir.path()), v).map(|f| f.message);
+        let message = |v: Option<&str>| gate(&AGY, Some(dir.path()), v).map(|f| f.message);
         assert_eq!(message(Some("1.5.25")), None);
         assert_eq!(message(None).unwrap(), "Antigravity did not report a version Bosun can check");
         assert!(message(Some("1.5.24")).unwrap().contains("older than 1.5.25"));
 
-        stop(dir.path(), "1.5.25", &Breach { name: "run_command".into(), kind: "execute".into() });
+        stop(&AGY, dir.path(), "1.5.25", &Breach { name: "run_command".into(), kind: "execute".into() });
         assert!(message(Some("1.5.25")).unwrap().contains("did not match Bosun's answer"));
         assert_eq!(message(Some("1.5.26")), None);
 
@@ -146,7 +144,7 @@ mod tests {
         std::fs::write(&file, json!([earlier("1.6.4", "write_file"), earlier("1.6.5", "edit_file")]).to_string()).unwrap();
         assert_eq!(message(Some("1.6.4")), None);
         assert!(message(Some("1.6.5")).is_some());
-        stop(dir.path(), "1.6.4", &Breach { name: "write_file".into(), kind: "edit".into() });
+        stop(&AGY, dir.path(), "1.6.4", &Breach { name: "write_file".into(), kind: "edit".into() });
         held().lock().unwrap().clear();
         assert!(message(Some("1.6.4")).is_some());
         assert_eq!(read(&file).unwrap().len(), 4, "earlier records are kept");

@@ -14,6 +14,7 @@ export const PROFILE_IDS = [
   "pi_native_default",
   "muse_native_default",
   "fx_native_default",
+  "devin_native_default",
 ] as const;
 export type ProfileId = typeof PROFILE_IDS[number];
 
@@ -28,6 +29,7 @@ export const PROFILE_RUNTIMES: Readonly<Record<ProfileId, string>> = {
   pi_native_default: "pi",
   muse_native_default: "muse",
   fx_native_default: "fx",
+  devin_native_default: "devin",
 };
 
 /**
@@ -45,10 +47,13 @@ export const IMPLEMENTED_PROFILES: readonly ProfileId[] = [
   "pi_native_default",
   "muse_native_default",
   "fx_native_default",
+  "devin_native_default",
 ];
 
 /** Profiles a subtask can run under (§§8.4, 8.6). */
-export const CHILD_PROFILES: readonly ProfileId[] = ["dsh_native_default", "agy_native_default"];
+export const CHILD_PROFILES: readonly ProfileId[] = [
+  "dsh_native_default", "agy_native_default", "grok_native_default", "devin_native_default",
+];
 
 /** At most this many profile ids in a list: one per profile runtime, with room for later ones. */
 export const MAX_PROFILE_LIST = 16;

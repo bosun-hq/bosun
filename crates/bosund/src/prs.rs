@@ -327,7 +327,7 @@ impl MachinePreferencesStore {
             match runtime {
                 RuntimeId::Claude => guard.claude_api_key_override = Some(available),
                 RuntimeId::Codex => guard.codex_api_key_override = Some(available),
-                RuntimeId::Agy => {}
+                RuntimeId::Agy | RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => {}
             }
         }
     }
@@ -428,7 +428,7 @@ impl MachinePreferencesStore {
         let entry = match runtime {
             RuntimeId::Claude => &mut prefs.runtime_billing.claude,
             RuntimeId::Codex => &mut prefs.runtime_billing.codex,
-            RuntimeId::Agy => return Ok(()),
+            RuntimeId::Agy | RuntimeId::Grok | RuntimeId::Dsh | RuntimeId::Devin => return Ok(()),
         };
         *entry = RuntimeBillingEntry { mode: RuntimeBillingMode::Auto, revision: entry.revision + 1, confirmed: false };
         persist_private_json(&self.path, &prefs)?;

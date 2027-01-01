@@ -46,6 +46,7 @@ import {
   type WebPushEnvironment,
   type ProjectHome,
   github,
+  VISIBLE_RUNTIMES,
 } from "@bosun/client-core";
 import {
   CommandPalette,
@@ -1911,7 +1912,7 @@ function BosunShell({
     const usageAvailableRuntimes: RuntimeLabel[] =
       usageBaseSnap && usageBaseSnap.activeRuntimes.length > 0
         ? usageBaseSnap.activeRuntimes
-        : (["Claude Code", "Codex", "Antigravity"] as RuntimeLabel[]);
+        : VISIBLE_RUNTIMES.map(runtime => runtime.label);
 
     return withThreadActions(
       <div className="bosun-desktop-app" data-testid="bosun-app-shell">

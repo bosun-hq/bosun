@@ -4,7 +4,7 @@ import type { CostByType } from "./usage-pricing.ts";
 import { LIMIT_WINDOWS, type RuntimeLimitSummary } from "./runtime-inventory.ts";
 
 export const USAGE_QUOTA_RUNTIMES = ["claude", "codex"] as const;
-export const USAGE_RUNTIMES = [...USAGE_QUOTA_RUNTIMES, "agy", "opencode", "grok"] as const;
+export const USAGE_RUNTIMES = [...USAGE_QUOTA_RUNTIMES, "agy", "opencode", "grok", "dsh", "devin"] as const;
 export type UsageRuntime = typeof USAGE_RUNTIMES[number];
 export const USAGE_DAYS = 14;
 export const USAGE_EXTENDED_DAYS = 90;
@@ -90,17 +90,23 @@ export interface UsageSummary {
 }
 
 const CODEX_MODEL_ID = /^(gpt-[0-9]{1,4}(\.[0-9]{1,4}){0,2}(-(codex(-(mini|spark|max))?|mini|nano|pro|astra|sol|terra|luna))?|o[0-9]{1,4}(-(mini|pro))?|codex-mini|codex-auto-review)$/;
-const AGY_MODEL_ID = /^(?:gemini|claude|gpt)-[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
+/** The public model names that these agents run. */
+const MODEL_ID: Partial<Record<UsageRuntime, RegExp>> = {
+  agy: /^(?:gemini|claude|gpt)-[a-z0-9]+(?:[._-][a-z0-9]+)*$/,
+  grok: /^grok-[a-z0-9]+(?:[._-][a-z0-9]+)*$/,
+  dsh: /^deepseek-[a-z0-9]+(?:[._-][a-z0-9]+)*$/,
+  devin: /^(?:swe|gemini|claude|gpt|grok|deepseek|kimi|glm)-[a-z0-9]+(?:[._-][a-z0-9]+)*$/,
+};
 
 export function isUsageModelId(runtime: UsageRuntime, value: unknown): value is string {
   if (typeof value !== "string" || value.length > 96) return false;
   if (runtime === "claude") return isPublicClaudeModelId(value);
   // Custom deployments can contain private names. Native history may publish
   // only recognized public catalog labels. Other models still count in totals.
-  if (runtime === "agy") return AGY_MODEL_ID.test(value);
+  const publicNames = MODEL_ID[runtime];
+  if (publicNames) return publicNames.test(value);
   if (runtime === "opencode") return ["deepseek-v4.1-flash-free", "minimaxai/minimax-m3.1-flash",
     "muse-ember-1.1-free"].includes(value);
-  if (runtime === "grok") return value === "grok-4.7-build";
   const match = CODEX_MODEL_ID.exec(value);
   return match?.[0] === value;
 }
@@ -284,14 +290,21 @@ function readModelBuckets<Key extends "day" | "hour", Start extends string | num
 /** Call after discovery signature, key, role and sequence verification. */
 export function readUsageSummary(value: unknown, publishedAt: number): UsageSummary | null {
   const report = readReport(value, publishedAt);
-  const native = object(value)?.native;
-  if (!report?.history || !native) return report;
+  // A reader that does not know a runtime drops the whole part, so the runtimes added later have a part of their own.
+  for (const part of ["native", "more"]) if (report) addPart(report, object(value)?.[part], publishedAt);
+  return report;
+}
+
+/** Adds the rows of a part without quota runtimes to the report, or nothing if the part does not fit to it. */
+function addPart(report: UsageSummary, native: unknown, publishedAt: number): void {
+  if (!report.history || !native) return;
   const extra = readReport(native, publishedAt);
   if (!extra?.history || extra.accounts.length || extra.history.at !== report.history.at ||
-      extra.history.through !== report.history.through || !!extra.extended !== !!report.extended) return report;
+      extra.history.through !== report.history.through || !!extra.extended !== !!report.extended) return;
   const legacy = (row: { runtime: UsageRuntime }) => USAGE_QUOTA_RUNTIMES.some(rt => rt === row.runtime);
   const buckets = (part: UsageSummary) => [part.history?.days, part.extended?.days, part.extended?.hours, part.calendar?.days];
-  if (buckets(extra).some(rows => rows?.some(legacy)) || buckets(report).some(rows => rows?.some(row => !legacy(row)))) return report;
+  const there = new Set(buckets(report).flatMap(rows => rows?.map(row => row.runtime) ?? []));
+  if (buckets(extra).some(rows => rows?.some(row => legacy(row) || there.has(row.runtime)))) return;
   report.history.days.push(...extra.history.days);
   if (report.extended && extra.extended) {
     report.extended.days.push(...extra.extended.days);
@@ -318,7 +331,6 @@ export function readUsageSummary(value: unknown, publishedAt: number): UsageSumm
       };
     }
   }
-  return report;
 }
 
 function readReport(value: unknown, publishedAt: number): UsageSummary | null {
