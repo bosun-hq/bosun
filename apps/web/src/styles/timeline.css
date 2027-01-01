@@ -60,11 +60,7 @@ button.msg-chip--artifact:hover { background: var(--fill); }
 .work-run[data-live] .work-run__sentence { color: var(--body); }
 .work-run[data-thinking] .work-run__sentence { color: var(--title); }
 .work-run[data-thinking] .work-run__clock { color: var(--description); font-size: 14px; line-height: 20px; }
-.working { flex-shrink: 0; width: 16px; height: 16px; padding: 2px; display: grid; grid-template-columns: repeat(2, 4px); gap: 4px; }
-.working > i { width: 4px; height: 4px; border-radius: 50%; background: var(--thinking-hot); animation: work-pulse 1400ms ease-in-out infinite; }
-.working > i:nth-child(2) { animation-delay: 175ms; }
-.working > i:nth-child(4) { animation-delay: 350ms; }
-.working > i:nth-child(3) { animation-delay: 525ms; }
+.working { display: inline-flex; flex-shrink: 0; color: var(--thinking-hot); }
 .work-run__lead { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 14px; height: 20px; }
 .work-run__thinking { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; color: var(--description); font-size: 12px; line-height: 16px; }
 .work-run__ok { display: flex; color: var(--success-fg); }
@@ -193,7 +189,7 @@ button.work-line[aria-expanded="true"]:not([data-thought]) { background: var(--f
 @keyframes work-spin { to { transform: rotate(360deg); } }
 @keyframes work-swap { from { opacity: 0; transform: translateY(8px); } }
 @media (prefers-reduced-motion: reduce) {
-  .thinking-dot, .working > i, .pic, .pic img, .work-run__sentence, .work-state svg, .work-opened, .work-detail, .work-ticker { animation: none !important; }
+  .thinking-dot, .pic, .pic img, .work-run__sentence, .work-state svg, .work-opened, .work-detail, .work-ticker { animation: none !important; }
   .work-chevron { transition: none; }
 }
 

@@ -4,7 +4,7 @@ import {
   type BosunDataSource, type Machine, type MachineTools, type ManagedPermissionRule,
 } from "@bosun/client-core";
 import { ChoiceSelect } from "../components/FormControls.tsx";
-import { Button, ErrorLine } from "../components/kit.tsx";
+import { Button, ErrorLine, Waiting } from "../components/kit.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { reachable, Row, Section } from "./parts.tsx";
 import { machinesInUse } from "../state/machine-roster.ts";
@@ -88,7 +88,7 @@ export function PermissionsPage({ source }: { source: BosunDataSource }) {
         return (
           <Section key={machine.id} title={machine.name}>
             {!rules && (!reachable(machine) ? <p className="set-note">机器离线，暂时无法读取规则。</p>
-              : !failed ? <p className="set-note">正在读取…</p>
+              : !failed ? <p className="set-note"><Waiting>正在读取…</Waiting></p>
               : (
                 <div className="set-failed">
                   <ErrorLine testId={`permission-error:${machine.id}`}>无法读取规则。</ErrorLine>

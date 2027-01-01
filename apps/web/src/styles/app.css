@@ -10616,15 +10616,6 @@ pre.bosun-server-preview__frame {
   }
 }
 
-@keyframes bosun-skeleton-shimmer {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(100%);
-  }
-}
-
 .bosun-boot-skeleton {
   min-height: 100%;
   width: 100%;
@@ -10638,216 +10629,14 @@ pre.bosun-server-preview__frame {
   border-radius: 6px;
   background: var(--fill);
   flex-shrink: 0;
+  animation: skeleton-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
-.bosun-skeleton::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(90deg, transparent, var(--skeleton-sheen), transparent);
-  animation: bosun-skeleton-shimmer 1.5s var(--ease-out) infinite;
-}
-
-.bosun-sk-pill { border-radius: 999px; }
-.bosun-sk-field { border-radius: 8px; }
-.bosun-sk-dot { width: 16px; height: 16px; border-radius: 5px; }
-.bosun-sk-avatar { width: 24px; height: 24px; border-radius: 999px; }
-.bosun-sk-h25 { height: 10px; }
-.bosun-sk-h3 { height: 12px; }
-.bosun-sk-h35 { height: 14px; }
-.bosun-sk-h4 { height: 16px; }
-.bosun-sk-h5 { height: 20px; }
-.bosun-sk-h6 { height: 24px; }
-.bosun-sk-h7 { height: 28px; }
-.bosun-sk-h8 { height: 32px; }
-.bosun-sk-h10 { height: 40px; }
-.bosun-sk-h12 { height: 52px; border-radius: 16px; }
-.bosun-sk-w7 { width: 28px; }
-.bosun-sk-w16 { width: 64px; }
-.bosun-sk-w24 { width: 96px; }
-.bosun-sk-w32 { width: 128px; }
-.bosun-sk-w40 { width: 160px; }
-.bosun-sk-w48 { width: 200px; }
-.bosun-sk-w60 { width: 60%; }
-.bosun-sk-w68 { width: 68%; }
-.bosun-sk-w80 { width: 80%; }
-.bosun-sk-wfull { width: 100%; }
-
-.bosun-boot-skeleton--auth {
-  min-height: 100%;
-  min-height: 100dvh;
-  width: 100%;
-  overflow-y: auto;
-}
 
 .bosun-boot-skeleton__slow--left {
   align-items: flex-start;
   text-align: left;
   padding-inline: 0;
-}
-
-.bosun-boot-skeleton--desktop {
-  display: flex;
-  height: 100%;
-  overflow: hidden;
-}
-
-.bosun-boot-skeleton__sidebar {
-  width: 280px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 16px 14px;
-  background: var(--bg-medium);
-  border-right: 1px solid var(--hairline);
-}
-
-.bosun-boot-skeleton__sidebar-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 2px 4px;
-}
-
-.bosun-boot-skeleton__sidebar-actions {
-  padding: 2px 0;
-}
-
-.bosun-boot-skeleton__sidebar-list {
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding-top: 6px;
-}
-
-.bosun-boot-skeleton__sidebar-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px;
-}
-
-.bosun-boot-skeleton__sidebar-lines {
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.bosun-boot-skeleton__sidebar-foot {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--hairline);
-}
-
-.bosun-boot-skeleton__main {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 0 12px 12px 0;
-  background: var(--bg-medium);
-}
-
-.bosun-boot-skeleton__topbar {
-  height: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 14px;
-}
-
-.bosun-boot-skeleton__topbar-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.bosun-boot-skeleton__canvas {
-  flex: 1 1 auto;
-  min-height: 0;
-  border-radius: 20px;
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 28px 32px 20px;
-}
-
-.bosun-boot-skeleton__thread {
-  width: 100%;
-  max-width: 680px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.bosun-boot-skeleton__card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 16px;
-  border-radius: 14px;
-  border: 1px solid var(--hairline);
-  background: var(--bg);
-}
-
-.bosun-boot-skeleton__composer {
-  width: 100%;
-  max-width: 680px;
-  margin: 0 auto;
-}
-
-.bosun-boot-skeleton__mobile-shell {
-  min-height: 100%;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: var(--safe-top) 0 var(--safe-bottom);
-}
-
-.bosun-boot-skeleton__mobile-head {
-  height: 52px;
-  padding: 0 16px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  border-bottom: 1px solid var(--hairline);
-}
-
-.bosun-boot-skeleton__mobile-list {
-  flex: 1 1 auto;
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.bosun-boot-skeleton__mobile-row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  border-radius: 14px;
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-}
-
-.bosun-boot-skeleton__mobile-dock {
-  display: flex;
-  align-items: center;
-  justify-content: space-around;
-  margin: 0 16px 12px;
-  padding: 8px 12px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--hairline);
 }
 
 .bosun-boot-skeleton__slow {
@@ -10861,10 +10650,10 @@ pre.bosun-server-preview__frame {
   color: var(--description);
 }
 
-.bosun-boot-skeleton__slow--bar {
-  flex-direction: row;
-  justify-content: space-between;
-  padding: 8px 14px 0;
+.bosun-boot-skeleton__slow > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .bosun-boot-skeleton__slow-actions {
@@ -10874,8 +10663,7 @@ pre.bosun-server-preview__frame {
 }
 
 /* ---- Shared Sign-In Screen (`SignInScreen.tsx` & `SignInPoster.tsx`) ---- */
-.bosun-signin,
-.bosun-boot-skeleton--auth {
+.bosun-signin {
   /* The poster is ink-on-dark in both themes; these are the dark theme's own surface and text
      values, named locally so the poster does not flip with the page. */
   --poster-bg: #1d1d1c;
@@ -10895,8 +10683,7 @@ pre.bosun-server-preview__frame {
   overflow-y: auto;
 }
 
-:root[data-theme="dark"] .bosun-signin,
-:root[data-theme="dark"] .bosun-boot-skeleton--auth {
+:root[data-theme="dark"] .bosun-signin {
   --poster-bg: #161616;
   --poster-border: var(--hairline);
   --poster-eye: #161616;
@@ -11874,30 +11661,9 @@ pre.bosun-server-preview__frame {
 }
 
 /* Session-check skeleton reuses the sign-in shell so the two never drift apart. */
-.bosun-boot-skeleton--auth .bosun-poster {
-  min-height: 320px;
-}
-
-.bosun-boot-skeleton__auth-col {
-  width: 100%;
-  max-width: 400px;
-  display: flex;
-  flex-direction: column;
-  gap: 28px;
-}
-
-.bosun-boot-skeleton__auth-heading,
-.bosun-boot-skeleton__auth-form {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 12px;
-}
-
 /* Narrow windows and phones: the poster becomes a full-bleed band and the form a sheet over it. */
 @media (max-width: 899px) {
-  .bosun-signin,
-  .bosun-boot-skeleton--auth {
+  .bosun-signin {
     background: var(--poster-bg);
   }
 
@@ -12025,7 +11791,7 @@ pre.bosun-server-preview__frame {
 @media (prefers-reduced-motion: reduce) {
   .bosun-spin,
   .bosun-boot-skeleton,
-  .bosun-skeleton::after {
+  .bosun-skeleton {
     animation: none;
   }
 

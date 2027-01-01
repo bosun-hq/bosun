@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useRef } from "react";
 import { Pause, Play } from "lucide-react";
 import { BosunMark } from "./Primitives.tsx";
 
@@ -11,6 +11,30 @@ import { BosunMark } from "./Primitives.tsx";
  * morph, which WKWebView supports; CSS `d:` does not work there). With reduced motion, or when
  * paused, everything rests in its finished state.
  */
+
+/** When the sign-in page came up, and when it was last taken away. */
+let entrance = { from: 0, left: -Infinity };
+/** A page that comes up this soon after the last one takes its place. */
+const TAKES_PLACE_MS = 250;
+
+/**
+ * For the root of the sign-in page and of the page before it, while the session is checked. They look the same, and
+ * the second goes on with the motion of the first instead of starting it again.
+ */
+export function useOneEntrance() {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const now = performance.now();
+    if (now - entrance.left > TAKES_PLACE_MS) entrance.from = now;
+    const elapsed = now - entrance.from;
+    if (elapsed > 0) {
+      for (const motion of ref.current?.getAnimations?.({ subtree: true }) ?? []) motion.currentTime = elapsed;
+      ref.current?.querySelectorAll("svg").forEach(svg => svg.setCurrentTime?.(elapsed / 1000));
+    }
+    return () => void (entrance.left = performance.now());
+  }, []);
+  return ref;
+}
 
 interface FlagSpec {
   id: string;
@@ -81,10 +105,13 @@ export function SignInPoster({
   reducedMotion,
   paused,
   onTogglePaused,
+  testId = "signin-workflow-visual",
 }: {
   reducedMotion: boolean;
   paused: boolean;
-  onTogglePaused: () => void;
+  /** Left out while the page cannot be used yet. */
+  onTogglePaused?: () => void;
+  testId?: string;
 }) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const still = reducedMotion || paused;
@@ -105,7 +132,7 @@ export function SignInPoster({
   return (
     <aside
       className="bosun-poster"
-      data-testid="signin-workflow-visual"
+      data-testid={testId}
       data-reduced-motion={reducedMotion ? "true" : "false"}
       data-paused={paused ? "true" : "false"}
     >
@@ -222,6 +249,7 @@ export function SignInPoster({
               aria-pressed={paused}
               aria-label={pauseLabel}
               title={pauseLabel}
+              disabled={!onTogglePaused}
               onClick={onTogglePaused}
             >
               {still ? (

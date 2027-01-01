@@ -104,6 +104,8 @@ it("shows the first message while the thread is created, and until the thread ha
   submit("修登录");
   expect(await screen.findByTestId("sending-message")).toHaveTextContent("修登录");
   expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在创建会话");
+  // The line says it. A second note under the message would say the same.
+  expect(screen.queryByText("正在发送…")).not.toBeInTheDocument();
   await act(async () => create.reject(new Error("断开了")));
   expect(screen.queryByTestId("sending-message")).not.toBeInTheDocument();
   expect(composer().value).toBe("修登录");

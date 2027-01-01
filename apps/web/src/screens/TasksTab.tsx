@@ -142,7 +142,7 @@ export function TasksTab({
   const body = tool ? (
     <ProjectToolPanel tool={tool} source={loose} onOpenThread={onOpenThread} />
   ) : loading !== "idle" ? (
-    <SkeletonRows testId="task-board-loading" label={loading === "slow" ? "仍在读取任务…" : "正在读取任务"} />
+    <SkeletonRows testId="task-board-loading" slow={loading === "slow"} label={loading === "slow" ? "仍在读取任务…" : "正在读取任务"} />
   ) : (
     <>
       <TaskList

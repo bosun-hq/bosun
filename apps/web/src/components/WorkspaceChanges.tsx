@@ -10,7 +10,7 @@ import {
   type WorkspaceFileDiff,
 } from "@bosun/client-core";
 import { DiffView, type DiffLayout } from "./DiffView.tsx";
-import { ActionButton } from "./kit.tsx";
+import { ActionButton, Waiting } from "./kit.tsx";
 
 const KIND_LABEL: Record<WorkspaceChange["kind"], string> = { add: "新增", update: "修改", delete: "删除" };
 
@@ -48,7 +48,7 @@ export function FileDiff({ source, threadId, file, base, layout, openerOf }: Sho
   const ask = useCallback((): Promise<WorkspaceFileDiff> => source.workspaceDiff!(threadId, file, base), [source, threadId, file, base]);
   const { value: diff, error } = useAnswer(ask, true);
   if (error) return <div role="alert">{error}</div>;
-  if (!diff) return <div>正在读取…</div>;
+  if (!diff) return <div role="status"><Waiting>正在读取…</Waiting></div>;
   if (diff.binary) return <div>这是二进制文件，不显示内容。</div>;
   if (diff.lines.length === 0) return <div>没有可显示的文字改动。</div>;
   return (
@@ -91,7 +91,7 @@ export function WorkspaceChangesSection({ source, thread, ...shown }: Shown & { 
       ) : error ? (
         <div role="alert">{error}</div>
       ) : !changes ? (
-        <div>正在读取…</div>
+        <div role="status"><Waiting>正在读取…</Waiting></div>
       ) : !changes.git ? (
         <div>这个文件夹没有使用 Git，看不到命令写入的文件。</div>
       ) : (

@@ -8,6 +8,7 @@ import {
 } from "@bosun/client-core";
 import { buildStaticPage } from "../artifact/static-page.ts";
 import { usePreferences } from "../state/preferences.tsx";
+import { Waiting } from "./kit.tsx";
 
 const REFRESH_MS = 5_000;
 
@@ -109,7 +110,7 @@ export function ServerPage({ machine, server, read: { page, error } }: ServerPag
       {error ? (
         <p role="alert" className="bosun-server-preview__note" style={{ color: "var(--danger)" }}>{error}</p>
       ) : !page ? (
-        <p role="status" className="bosun-server-preview__note">正在读取…</p>
+        <p role="status" className="bosun-server-preview__note"><Waiting>正在读取…</Waiting></p>
       ) : (
         <>
           {page.status >= 400 && <p className="bosun-server-preview__note">这个服务返回了错误 {page.status}。</p>}

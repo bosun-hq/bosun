@@ -328,7 +328,7 @@ export function ArtifactPreviewPane({
         ) : loading ? (
           <div className="bosun-artifact-pane__empty" data-testid="artifact-preview-loading">
             <div className="bosun-artifact-pane__empty-icon">
-              <RefreshCw size={18} strokeWidth={1.8} className="bosun-spin" />
+              <Spinner size={20} />
             </div>
             <div className="bosun-artifact-pane__empty-title">正在加载并校验产物…</div>
             <div className="bosun-artifact-pane__empty-desc">正在解密并验证 SHA-256 完整性。</div>

@@ -25,7 +25,9 @@ button[aria-busy="true"] > .kit-spinner ~ svg { display: none; }
 button[aria-busy="true"]:disabled { opacity: 1; }
 /* A button that works keeps its color: only one that cannot be used is gray. */
 .btn--primary[aria-busy="true"]:disabled { background: var(--primary); color: var(--primary-foreground); }
-.kit-spinner { display: inline-flex; vertical-align: middle; flex-shrink: 0; animation: bosun-spin-anim 800ms linear infinite; }
+.kit-spinner { display: inline-flex; vertical-align: middle; flex-shrink: 0; animation: bosun-spin-anim 1s linear infinite; }
+.kit-waiting { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+@media (prefers-reduced-motion: reduce) { .kit-spinner { animation: none; } }
 .kit-text-btn { flex-shrink: 0; height: 28px; padding: 0 8px; border-radius: 999px; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--title); }
 .kit-text-btn:hover { background: var(--fill-weak); }
 .kit-text-btn:active { background: var(--fill); }

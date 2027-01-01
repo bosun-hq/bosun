@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Loader2, X } from "lucide-react";
+import { X } from "lucide-react";
 import { accountErrorText, localMachineErrorText, type DesktopBridgeDataSource, type PendingAccount } from "@bosun/client-core";
 import { useKeyHandover, type HandoverState } from "../state/key-handover.ts";
 import { EarlierSignInDialog } from "./EarlierSignIn.tsx";
-import { ActionButton } from "./kit.tsx";
+import { ActionButton, Spinner } from "./kit.tsx";
 
 export interface AccountHandover {
   account: PendingAccount;
@@ -140,7 +140,7 @@ export function AccountHandoverDialog({
           </p>
         ) : (
           <p role="status" className="bosun-account-dialog__wait" data-testid="account-handover-state">
-            <Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />
+            <Spinner size={14} />
             <span>{code ? "在你的另一台设备上点允许" : accountHandoverSummary(state)}</span>
           </p>
         )}

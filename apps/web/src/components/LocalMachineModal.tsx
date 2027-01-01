@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Check, CircleAlert, Laptop, Loader2 } from "lucide-react";
+import { Check, CircleAlert, Laptop } from "lucide-react";
 import {
   LOCAL_MACHINE_ERROR_FALLBACK,
   localMachineErrorText,
@@ -8,7 +8,7 @@ import {
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { handleWindowDragDoubleClick, handleWindowDragMouseDown, isMacDesktopBridge } from "./DesktopChrome.tsx";
-import { ActionButton, Bullets, Button, Modal } from "./kit.tsx";
+import { ActionButton, Bullets, Button, Modal, Spinner } from "./kit.tsx";
 
 /** Runs one answer at a time and keeps its error, for the first question and for Settings. */
 export function useLocalMachineAnswer(connected: boolean, onAnswer: (allow: boolean) => Promise<void>) {
@@ -64,7 +64,7 @@ export function LocalMachineSteps({ step }: { step: LocalMachineStep | undefined
               {state === "done" ? (
                 <Check size={14} strokeWidth={2} />
               ) : state === "current" ? (
-                <Loader2 size={14} strokeWidth={2} className="bosun-spin" />
+                <Spinner size={14} />
               ) : (
                 <span className="bosun-local-step__dot" />
               )}

@@ -11,7 +11,7 @@ import { MessageLinksContext, type MessageLinks } from "../markdown/context.ts";
 import { isApple, isShortcut, shortcutHint } from "../state/shortcuts.ts";
 import { forgetPicture, keptPicture, usePicture } from "../state/pictures.ts";
 import { Icon } from "./Icon.tsx";
-import { ActionButton, Button, Spinner } from "./kit.tsx";
+import { ActionButton, Button, Spinner, Waiting } from "./kit.tsx";
 import { Lightbox } from "./Lightbox.tsx";
 import { MarkdownBody } from "./MarkdownBody.tsx";
 import type { PanelViewProps } from "./panel-views.tsx";
@@ -376,7 +376,7 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
           </div>
         )}
         <div className="files-panel__rows">
-          {(files.status === "loading" || files.status === "idle") && <p className="files-panel__status" role="status">正在加载文件…</p>}
+          {(files.status === "loading" || files.status === "idle") && <p className="files-panel__status" role="status"><Waiting>正在读取文件…</Waiting></p>}
           {files.status === "error" && (
             <div className="files-panel__status" role="alert">
               <p>{files.error?.message ?? "文件列表加载失败"}</p>
@@ -408,7 +408,7 @@ export function FilePanel({ source, snapshot, tab }: PanelViewProps<"files">) {
                 </button>
                 {reading && (
                   <div className="files-panel__status" style={{ paddingLeft: indent.paddingLeft + 14 }} role={reading.error ? "alert" : "status"}>
-                    <p>{reading.error?.message ?? "正在加载…"}</p>
+                    <p>{reading.error?.message ?? <Waiting>正在读取…</Waiting>}</p>
                     {reading.error?.retryable && <Button compact label="重试" onClick={() => files.retryDirectory(node.path)} />}
                   </div>
                 )}

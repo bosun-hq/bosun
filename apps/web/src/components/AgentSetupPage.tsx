@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
 import {
   localMachineErrorText,
   visibleMachineRuntimes,
@@ -7,7 +6,7 @@ import {
 } from "@bosun/client-core";
 import { handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
 import { RuntimeRows } from "../settings/RuntimesPage.tsx";
-import { ActionButton } from "./kit.tsx";
+import { ActionButton, Spinner } from "./kit.tsx";
 
 /** Coming back from a terminal looks again, but not on every click into the window. */
 const FOCUS_REFRESH_MS = 5_000;
@@ -66,7 +65,7 @@ export function AgentSetupPage({ source, onDone }: { source: BosunDataSource; on
           </div>
         ) : (
           <p role="status" className="bosun-agent-setup__wait" data-testid="agent-setup-waiting">
-            <Loader2 size={15} strokeWidth={2} className="bosun-spin" aria-hidden="true" />
+            <Spinner size={15} />
             正在查找这台电脑上的智能体…
           </p>
         )}

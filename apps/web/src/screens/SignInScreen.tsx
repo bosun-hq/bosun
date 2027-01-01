@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   CircleAlert,
   ExternalLink,
-  Loader2,
   Moon,
   RefreshCw,
   Smartphone,
@@ -60,11 +59,11 @@ import {
   type WebLocalStore,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
-import { ActionButton, Bullets, Button, Modal } from "../components/kit.tsx";
+import { ActionButton, Bullets, Button, Modal, Spinner } from "../components/kit.tsx";
 import { EarlierSignInDialog } from "../components/EarlierSignIn.tsx";
 import { AccountSwitchDialog } from "../components/AccountSwitchDialog.tsx";
 import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
-import { SignInPoster } from "../components/SignInPoster.tsx";
+import { SignInPoster, useOneEntrance } from "../components/SignInPoster.tsx";
 import { mobileShell } from "../mobile/shell.ts";
 import { useKeyHandover } from "../state/key-handover.ts";
 import { HandoverCode } from "../components/AccountHandover.tsx";
@@ -246,7 +245,7 @@ function sanitizeOtpInput(raw: string): string {
   return raw.normalize("NFKC").replace(/\D+/g, "").slice(0, 6);
 }
 
-function readReducedMotionPreference(): boolean {
+export function readReducedMotionPreference(): boolean {
   return (
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&
@@ -350,6 +349,7 @@ export function SignInScreen({
     if (busy || step !== "email") setStarted(true);
   }, [busy, step]);
   const [startingLocal, setStartingLocal] = useState(false);
+  const pageRef = useOneEntrance();
   const [workflowPaused, setWorkflowPaused] = useState(false);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotionPreference());
 
@@ -1537,7 +1537,7 @@ export function SignInScreen({
   );
 
   return (
-    <div data-testid="signin-screen" className="bosun-signin" data-step={step}>
+    <div ref={pageRef} data-testid="signin-screen" className="bosun-signin" data-step={step}>
       <div className="bosun-signin__shell" data-testid="signin-main" data-layout="poster-left">
         <SignInPoster
           reducedMotion={reducedMotion}
@@ -1915,7 +1915,7 @@ export function SignInScreen({
                       ) : handover === "expired" ? (
                         <CircleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
                       ) : (
-                        <Loader2 size={18} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
+                        <Spinner size={18} />
                       )}
                       <div className="bosun-signin__device-text">
                         <span className="bosun-signin__device-title">
