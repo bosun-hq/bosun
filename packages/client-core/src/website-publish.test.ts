@@ -3,7 +3,7 @@ import { ProtocolError } from "@bosun/protocol";
 import { openSitePage, DesktopBridgeDataSource, publishFlows, stale, versionKey, type ArtifactItem, type PublishPreview, type WebsitePublishPort } from "./index.ts";
 
 const item = (version = 1): ArtifactItem => ({ kind: "artifact", id: "art_1", title: "站点", artifactKind: "site", version, bytes: 1, mime: "application/zip", state: "active", ts: 1 });
-const preview: PublishPreview = { id: "here.now", destination: "here.now · 个人站点", access: "public_link", files: [{ path: "index.html", size: 3, contentType: "text/html; charset=utf-8" }], skipped: [], digest: "d1" };
+const preview: PublishPreview = { id: "here.now", destination: "here.now · 个人站点", account: "own", access: "public_link", files: [{ path: "index.html", size: 3, contentType: "text/html; charset=utf-8" }], skipped: [], digest: "d1" };
 
 function port(over: Partial<WebsitePublishPort> = {}) {
   const calls: string[] = [];
@@ -14,6 +14,7 @@ function port(over: Partial<WebsitePublishPort> = {}) {
     preview: async () => { calls.push("preview"); return preview; },
     publish: async (_thread, _item, digest) => { calls.push(`publish ${digest}`); return "https://calm-sun.here.now/"; },
     clearUnknownCreate: async digest => { calls.push(`clear ${digest}`); },
+    withdraw: async digest => { calls.push(`withdraw ${digest}`); },
     ...over,
   };
   return { value, calls };
@@ -56,9 +57,48 @@ test("each failure says what comes next, and never the text of an error", async 
   await flow.clearUnknownCreate(item());
   expect([calls, flow.flow().step]).toEqual([["preview", "clear d1", "preview"], "confirm"]);
 
+});
+
+test("no key of one's own is no failure, and each reason before the preview has its own words", async () => {
   const without = publishFlows(port({ configured: async () => false }).value, "thr_1", "art_1");
   await without.start(item());
-  expect(without.flow().step).toBe("setup");
+  expect(without.flow().step).toBe("confirm");
+
+  const before = async (code: string) => {
+    const flow = publishFlows(port({ preview: async () => { throw new ProtocolError(code, ""); } }).value, "thr_1", "art_1");
+    await flow.start(item());
+    const now = flow.flow();
+    if (now.step !== "failed") throw new Error(now.step);
+    return now;
+  };
+  const failures = await Promise.all(["service_unavailable", "signed_out", "device_refused", "settings_unread", "offline", "rate_limited", "service_failed"].map(before));
+  expect(failures.map(failure => failure.next)).toEqual(["service", "service", "service", "service", "repreview", "repreview", "repreview"]);
+  expect(new Set(failures.map(failure => failure.message)).size).toBe(failures.length);
+});
+
+test("a site in the account of Bosun can be taken down, and one in the person's own cannot be from here", async () => {
+  const hosted = { ...preview, account: "bosun" as const, url: "https://calm-sun.here.now/" };
+  let fail = true;
+  const { value, calls } = port({ preview: async () => hosted, withdraw: async digest => {
+    if (fail) throw new ProtocolError("offline", "");
+    calls.push(`withdraw ${digest}`);
+  } });
+  const flow = publishFlows(value, "thr_1", "art_1");
+  await flow.start(item());
+  // It was published before, so there is nothing to confirm.
+  expect(flow.flow()).toMatchObject({ step: "published", url: hosted.url });
+  await flow.withdraw();
+  expect(flow.flow()).toMatchObject({ step: "published", problem: expect.stringContaining("网络") });
+  fail = false;
+  await flow.withdraw();
+  expect([calls, flow.flow().step]).toEqual([["withdraw d1"], "withdrawn"]);
+
+  const own = port();
+  const other = publishFlows(own.value, "thr_1", "art_1");
+  await other.start(item());
+  await other.confirm(item());
+  await other.withdraw();
+  expect([own.calls, other.flow().step]).toEqual([["preview", "publish d1"], "published"]);
 });
 
 test("the desktop app does the work, and only where it says that it can", async () => {

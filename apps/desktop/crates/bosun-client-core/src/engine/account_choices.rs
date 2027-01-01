@@ -73,6 +73,19 @@ fn website(value: Option<&Value>) -> (bool, Option<String>) {
     }
 }
 
+/// The account's own key for here.now, which pages that go out by themselves use too. An error when nobody can say yet
+/// whether there is one.
+pub(super) fn website_key(d: &EngineData) -> Result<Option<String>, ()> {
+    // It is set once every setting of the account was read.
+    let (Some(list), Some(_)) = (d.device_list.as_ref(), &d.state.settings.website) else { return Err(()) };
+    match d.account_choices.value(list, WEBSITE) {
+        None if d.device_profiles.has_unread() => Err(()),
+        // A newer version wrote it.
+        Some(value) if !value.is_null() && value["v"] != 1 => Err(()),
+        value => Ok(website(value).1),
+    }
+}
+
 /// Puts the choices where the interface reads them.
 pub(super) fn show(d: &mut EngineData) {
     d.state.settings.usage_limit = d.device_list.as_ref().map(|list| d.account_choices.view(list));

@@ -325,7 +325,8 @@ uploads if another application uses multipart uploads in the same bucket.
 
 Set `BOSUN_API_HERENOW_KEY_FILE` to a mounted file with a here.now API key (`BOSUN_API_HERENOW_KEY` is also accepted) to give
 the HTML pages of agents a public address in that here.now account. It is on for every account of the service that did not turn it
-off or set a key of its own, and it needs `S3_BUCKET`. `/v0/capabilities` then has `websites: true`. The key never leaves the
+off or set a key of its own, and it needs `S3_BUCKET`. The desktop app also uses it when a person publishes a page by hand
+without a key of their own, even when they turned automatic publishing off. `/v0/capabilities` then has `websites: true`. The key never leaves the
 service, and the files go from the machines straight to here.now. The log has `website_published`, `website_deleted` and
 `website_failed` with the account and the name of the site. An account can publish 20 times in a minute. The reverse proxy should
 allow `POST` requests up to 1 MiB at `/v0/websites`, `/v0/websites/finalize` and `/v0/websites/delete`.

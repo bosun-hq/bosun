@@ -22,6 +22,7 @@ mod secret_answer;
 pub mod state;
 mod user_s3;
 mod website_publish;
+mod website_service;
 pub use website_publish::{PublishFile, PublishPreview, PublishProgress};
 
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.

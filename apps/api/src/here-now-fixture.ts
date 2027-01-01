@@ -12,7 +12,8 @@ export function fakeHereNow() {
     if (url.pathname.startsWith("/upload/")) {
       const bytes = await request.bytes();
       const hash = url.pathname.slice("/upload/".length);
-      if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== hash) return new Response(null, { status: 400 });
+      // A client may leave the hash out. Then the link names the file.
+      if (/^[0-9a-f]{64}$/.test(hash) && new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== hash) return new Response(null, { status: 400 });
       stored.set(hash, new TextDecoder().decode(bytes));
       return new Response(null);
     }
@@ -29,15 +30,15 @@ export function fakeHereNow() {
       const { next } = known!;
       if (!next || next.version !== body.versionId || next.files.some(file => !stored.has(file.hash))) return Response.json({ error: "missing" }, { status: 400 });
       known!.live = new Map(next.files.map(file => [file.path, stored.get(file.hash)!]));
-      return Response.json({ success: true, siteUrl: siteUrl(slug!), currentVersionId: next.version });
+      return Response.json({ success: true, siteUrl: siteUrl(slug!), currentVersionId: next.version, publishStatus: { state: "live" } });
     }
     const name = slug ?? `calm-sun-${++count}`;
-    const files = body.files as Upload[];
     const version = `ver_${++count}`;
+    const files = (body.files as Upload[]).map(file => ({ ...file, hash: file.hash ?? `${version}/${file.path}` }));
     sites.set(name, { live: known?.live ?? new Map(), next: { version, files } });
     return Response.json({ slug: name, siteUrl: siteUrl(name), upload: {
-      versionId: version, finalizeUrl: "", skipped: files.filter(file => stored.has(file.hash)).map(file => file.path),
-      uploads: files.filter(file => !stored.has(file.hash)).map(file => ({ path: file.path, url: `${server.url.origin}/upload/${file.hash}`, headers: {} })),
+      versionId: version, finalizeUrl: `${server.url.origin}/api/v1/publish/${name}/finalize`, skipped: files.filter(file => stored.has(file.hash)).map(file => file.path),
+      uploads: files.filter(file => !stored.has(file.hash)).map(file => ({ path: file.path, method: "PUT", url: `${server.url.origin}/upload/${file.hash}`, headers: {} })),
     } });
   } });
   return { origin: server.url.origin, sites, calls, state, stop: () => server.stop(true) };

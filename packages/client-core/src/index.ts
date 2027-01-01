@@ -97,7 +97,7 @@ export * from "./models/workspace-chip.ts";
 export * from "./desktop-bridge.ts";
 export * from "./s3-storage.ts";
 export {
-  credentialFormatOk, failureOf, phaseLabel, pressAction, PUBLISH_ACCESS_TEXT, PUBLISH_SIDE_EFFECT_TEXT, publishFlows, publishOffered,
+  credentialFormatOk, failureOf, phaseLabel, pressAction, PUBLISH_ACCESS_TEXT, publishFlows, publishOffered, publishSideEffect,
   stale, totals, versionKey, type PublishController, type PublishFlow, type PublishPreview, type PublishProgress, type WebsitePublishPort,
 } from "./models/website-publish.ts";
 export * from "./editors.ts";

@@ -1632,6 +1632,8 @@ With a `key` in the setting, the writer calls here.now itself. Otherwise it asks
 
 A failure never stops the artifact. The record then has no `website`, and the agent is told to use a publishing tool of its own if it has one. Deleting the artifact or its thread deletes the site; the writer tries again until here.now has done it. A site made with the account's own key stays when that key was removed first.
 
+**By hand.** A person can also publish one version from a client, whatever `auto` says. The desktop app does this. It uses the `key` of the setting, then a key that only this computer keeps, and otherwise the same requests to the account service, signed as the client device. It asks the service only when it has read all settings of the account and there is no key, and it never changes to another account because a key was refused. Before anything is sent the person sees whose account it is, that anyone with the address can open the page, and the list of files. The preview asks the service for nothing but `/v0/capabilities`; a service without `websites: true` there, or one that answers without JSON, has no websites. The confirmation counts for one account, device, version, file list and key or service. A repeated try names the same `site`, and a lost answer to `finalize` is followed by the same `finalize`, so there is never a second public page. The record of the artifact does not change. A site that went out this way through the service stays when the artifact is deleted; the client that published it can delete it.
+
 ## 4. Frames (ephemeral)
 
 ```json

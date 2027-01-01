@@ -16,11 +16,12 @@ function port(over: Partial<WebsitePublishPort> = {}): WebsitePublishPort {
     saveCredential: vi.fn(async () => {}),
     deleteCredential: vi.fn(async () => {}),
     preview: vi.fn(async () => ({
-      id: "here.now", destination: "here.now · 个人站点", access: "public_link" as const, digest: "d1", skipped: [".env.js"],
+      id: "here.now", destination: "here.now · 个人站点", account: "own" as const, access: "public_link" as const, digest: "d1", skipped: [".env.js"],
       files: [{ path: "index.html", size: 1200, contentType: "text/html; charset=utf-8" }, { path: "app.js", size: 300, contentType: "text/javascript; charset=utf-8" }],
     })),
     publish: vi.fn(async () => "https://calm-sun.here.now/"),
     clearUnknownCreate: vi.fn(async () => {}),
+    withdraw: vi.fn(async () => {}),
     ...over,
   };
 }
@@ -73,10 +74,51 @@ describe("发布网站", () => {
     expect(websites.preview).toHaveBeenCalledTimes(2);
   });
 
-  it("leads to the settings without a key, and to here.now when nobody knows", async () => {
-    const settings = vi.fn();
-    const { unmount } = render(pane(port({ configured: async () => false }), {}, { onOpenPublishSettings: settings }));
+  it("needs no key of one's own, names the account of Bosun, and can take the site down", async () => {
+    const mine = port();
+    const websites = port({ configured: async () => false, preview: vi.fn(async (thread, artifact) => ({
+      ...await mine.preview(thread, artifact), account: "bosun" as const, destination: "here.now · Bosun 的账户",
+    })) });
+    render(pane(websites));
     fireEvent.click(screen.getByTestId("artifact-publish"));
+    await screen.findByTestId("publish-confirm");
+    expect(screen.getByTestId("publish-destination").textContent).toBe("here.now · Bosun 的账户");
+    expect(screen.queryByTestId("publish-open-settings")).toBeNull();
+    expect(websites.publish).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("publish-confirm"));
+    fireEvent.click(await screen.findByTestId("publish-withdraw"));
+    await screen.findByTestId("publish-withdrawn");
+    expect(websites.withdraw).toHaveBeenCalledWith("d1");
+  });
+
+  it("says when the service has no websites, with another try first and a key only as a choice", async () => {
+    const settings = vi.fn();
+    let ready = false;
+    const mine = port();
+    const websites = port({ preview: vi.fn(async (thread, artifact) => {
+      if (!ready) throw new ProtocolError("service_unavailable", "");
+      return mine.preview(thread, artifact);
+    }) });
+    render(pane(websites, {}, { onOpenPublishSettings: settings }));
+    fireEvent.click(screen.getByTestId("artifact-publish"));
+    const again = await screen.findByTestId("publish-try-again");
+    expect(screen.getByTestId("publish-error").textContent).toContain("和你的密钥无关");
+    ready = true;
+    fireEvent.click(again);
+    await screen.findByTestId("publish-confirm");
+    fireEvent.click(screen.getByTestId("publish-cancel"));
+    ready = false;
+    fireEvent.click(screen.getByTestId("artifact-publish"));
+    fireEvent.click(await screen.findByTestId("publish-open-settings"));
+    expect(settings).toHaveBeenCalledTimes(1);
+  });
+
+  it("leads to the settings when the key is refused, and to here.now when nobody knows", async () => {
+    const settings = vi.fn();
+    const refused = port({ publish: async () => { throw new ProtocolError("credentials_rejected", ""); } });
+    const { unmount } = render(pane(refused, {}, { onOpenPublishSettings: settings }));
+    fireEvent.click(screen.getByTestId("artifact-publish"));
+    fireEvent.click(await screen.findByTestId("publish-confirm"));
     fireEvent.click(await screen.findByTestId("publish-open-settings"));
     expect(settings).toHaveBeenCalledTimes(1);
     unmount();
@@ -123,14 +165,17 @@ describe("发布网站", () => {
     fireEvent.click(screen.getByTestId("publish-key-save"));
     await waitFor(() => expect(screen.getByTestId("publish-key-status").textContent).toBe("已配置"));
     expect(setWebsiteChoice).toHaveBeenLastCalledWith({ key: "synthetic-local-test-key" });
-    expect(websites.saveCredential).toHaveBeenCalledOnce();
+    // The account keeps it now. The older one of this computer is gone, so it cannot come back later.
+    expect(websites.saveCredential).not.toHaveBeenCalled();
+    expect(websites.deleteCredential).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByTestId("publish-auto"));
     await waitFor(() => expect(setWebsiteChoice).toHaveBeenLastCalledWith({ auto: false }));
     rerender(<PublishPage port={websites} source={source} />);
     expect(screen.getByTestId("publish-auto").getAttribute("aria-checked")).toBe("false");
     fireEvent.click(screen.getByTestId("publish-key-delete"));
+    expect(screen.getByTestId("publish-key-delete-dialog").textContent).toContain("之后自动和手动发布都用 Bosun 的 here.now 账户");
     fireEvent.click(screen.getByTestId("publish-key-delete-confirm"));
-    await waitFor(() => expect(screen.getByTestId("publish-key-status").textContent).toBe("未配置"));
+    await waitFor(() => expect(screen.getByTestId("publish-key-status").textContent).toBe("使用 Bosun 的账户"));
     expect(setWebsiteChoice).toHaveBeenLastCalledWith({ key: null });
   });
 
