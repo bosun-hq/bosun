@@ -351,6 +351,7 @@ async fn changes_to_the_same_line_conflict_and_leave_the_branch_alone() {
         stages.iter().filter(|stage| **stage == Stage::Merged).count() == 2 && stages.contains(&Stage::Conflict)
     }).await;
     let (loser, winner) = if s.stage(&tasks[0]) == Stage::Conflict { (&tasks[0], &tasks[1]) } else { (&tasks[1], &tasks[0]) };
+    s.reaches(loser, Stage::Conflict).await;
     assert_eq!(s.card(loser)["integration"]["conflicts"], json!(["file"]));
     let line = fs::read_to_string(s.child_tree(winner).join("file")).unwrap();
     assert_eq!(fs::read_to_string(s.tree().join("file")).unwrap(), line);

@@ -5558,9 +5558,12 @@ for Codex the Responses API of OpenAI.
   then as a bearer token, and the address for Codex as given, then with
   `/v1`, and keeps what works. On failure nothing is saved, and the reason
   is one of `gateway_unreachable`, `gateway_refused_key`,
-  `gateway_refused_request` (often a wrong model name),
-  `gateway_incompatible` and `gateway_busy`. No text of the server is
-  passed on. With `test: true` nothing is saved on success either.
+  `gateway_refused_request` (a wrong model name, or a model that the server
+  does not offer over this API),
+  `gateway_incompatible` and `gateway_busy`. If the server answered, the
+  rejection of `custom` and `models` carries `detail`: `HTTP` and the status,
+  then the error message of the server, at most 300 characters, with every
+  part of the key of 8 characters or more taken out. With `test: true` nothing is saved on success either.
 - The address, key and models are kept together in `claude-sign-in.json` or
   `codex-sign-in.json`, mode 0600. Codex reads the key from a second private
   file, `codex-gateway-key-*`, and keeps its own sign-in. Signing the machine

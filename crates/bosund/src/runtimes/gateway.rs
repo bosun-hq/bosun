@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tracing::info;
 
 use crate::engine::EngineShared;
 use crate::protocol::{RuntimeId, RuntimeModel};
@@ -46,6 +47,28 @@ pub(crate) const NO_LIST: &str = "gateway_no_models";
 pub(crate) const KEY_REFUSED: &str = "key_refused";
 /// They could not be asked, or did not say.
 pub(crate) const KEY_UNCHECKED: &str = "key_unchecked";
+
+/// Why a sign-in was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) reason: &'static str,
+    /// The status and the words of the gateway, without the key.
+    pub(crate) detail: Option<String>,
+}
+
+impl From<&'static str> for Refusal {
+    fn from(reason: &'static str) -> Self {
+        Self { reason, detail: None }
+    }
+}
+
+impl Refusal {
+    fn of(reason: &'static str, answer: &Answer, key: &str) -> Self {
+        // The words stay out of the log, which people pass on.
+        info!(status = answer.status, reason, "a gateway refused a request");
+        Self { reason, detail: Some(quote(answer, key)) }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Gateway {
@@ -124,7 +147,7 @@ impl Gateway {
     /// Asks the gateway at `url` which models it has. `path` is where the list is, if it is not at `/v1/models`.
     pub(crate) async fn list_models(
         runtime: RuntimeId, url: &str, path: Option<&str>, key: &SecretBytes,
-    ) -> Result<Vec<String>, &'static str> {
+    ) -> Result<Vec<String>, Refusal> {
         let url = Self::address(runtime, url).ok_or(INVALID)?;
         let list = list_url(&url, path.unwrap_or_default()).ok_or(INVALID_PATH)?;
         let key = String::from_utf8_lossy(key.as_bytes());
@@ -142,7 +165,7 @@ impl Gateway {
             401 | 403 => Err(REFUSED_KEY),
             402 | 429 | 500.. => Err(BUSY),
             _ => Err(NO_LIST),
-        }
+        }.map_err(|reason| Refusal::of(reason, &answer, &key))
     }
 
     pub(crate) fn default_model(&self) -> &str {
@@ -175,7 +198,7 @@ impl Gateway {
 
     /// Sends one short message with the first model, the way the runtime would. Returns the gateway with
     /// the address and the header that worked.
-    pub(crate) async fn test(&self, runtime: RuntimeId, key: &SecretBytes) -> Result<Self, &'static str> {
+    pub(crate) async fn test(&self, runtime: RuntimeId, key: &SecretBytes) -> Result<Self, Refusal> {
         let second = match runtime {
             // Some gateways take the key only as a token.
             RuntimeId::Claude => Self { bearer: true, ..self.clone() },
@@ -183,7 +206,7 @@ impl Gateway {
             _ => Self { url: format!("{}/v1", self.url), ..self.clone() },
         };
         let first = self.ask(runtime, key).await;
-        let again = match (&first, runtime) {
+        let again = match (first.as_ref().map_err(|refusal| refusal.reason), runtime) {
             (Err(REFUSED_KEY), RuntimeId::Claude) => true,
             (Err(INCOMPATIBLE), RuntimeId::Codex) => !self.url.ends_with("/v1"),
             _ => false,
@@ -194,7 +217,7 @@ impl Gateway {
         second.ask(runtime, key).await.map(|()| second)
     }
 
-    async fn ask(&self, runtime: RuntimeId, key: &SecretBytes) -> Result<(), &'static str> {
+    async fn ask(&self, runtime: RuntimeId, key: &SecretBytes) -> Result<(), Refusal> {
         let key = String::from_utf8_lossy(key.as_bytes());
         let model = self.default_model();
         let (path, mark, headers, body, env) = match runtime {
@@ -219,7 +242,7 @@ impl Gateway {
             ),
         };
         let answer = send(&format!("{}{path}", self.url), &headers, Some(&body), &env, MAX_ANSWER_BYTES).await.ok_or(UNREACHABLE)?;
-        judge(&answer, mark)
+        judge(&answer, mark).map_err(|reason| Refusal::of(reason, &answer, &key))
     }
 }
 
@@ -330,7 +353,56 @@ struct Answer {
     body: String,
 }
 
-/// What an answer says about the gateway. None of its words reach a person, because they could quote the key.
+const MAX_QUOTE_CHARS: usize = 300;
+
+/// The status of a refusal, and the message in it if there is one.
+fn quote(answer: &Answer, key: &str) -> String {
+    let status = format!("HTTP {}", answer.status);
+    let message = message_in(&answer.body).unwrap_or_default();
+    // Long enough to cut only what is not shown.
+    let start: String = message.chars().take(4 * MAX_QUOTE_CHARS).collect();
+    let clean = without_key(&start, key).split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    let short: String = clean.chars().take(MAX_QUOTE_CHARS).collect();
+    match (short.is_empty(), short.len() < clean.len()) {
+        (true, _) => status,
+        (false, false) => format!("{status}: {short}"),
+        (false, true) => format!("{status}: {short}…"),
+    }
+}
+
+/// The error of an answer, or of an event in a stream.
+fn message_in(body: &str) -> Option<String> {
+    let parts = std::iter::once(body).chain(body.lines().filter_map(|line| line.strip_prefix("data:")));
+    let told = parts.filter_map(|part| serde_json::from_str::<Value>(part).ok()).find_map(|told| {
+        ["/error/message", "/response/error/message", "/message", "/detail", "/error", "/errors/0/message"]
+            .into_iter()
+            .find_map(|at| told.pointer(at)?.as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned))
+    });
+    told.or_else(|| (!body.trim_start().starts_with(['<', '{', '[']) && !body.contains("data:")).then(|| body.to_owned()))
+}
+
+/// Takes out each part of `key` of some length, because a server may quote only a part of it.
+fn without_key(text: &str, key: &str) -> String {
+    const PART: usize = 8;
+    let bytes = text.as_bytes();
+    let mut secret = vec![false; bytes.len()];
+    for part in key.as_bytes().windows(PART.min(key.len()).max(1)) {
+        for (at, _) in bytes.windows(part.len()).enumerate().filter(|(_, here)| *here == part) {
+            secret[at..at + part.len()].fill(true);
+        }
+    }
+    let mut clean = String::new();
+    for (at, c) in text.char_indices() {
+        if !secret[at] {
+            clean.push(c);
+        } else if at == 0 || !secret[at - 1] {
+            clean.push_str("***");
+        }
+    }
+    clean
+}
+
+/// What an answer says about the gateway.
 fn judge(answer: &Answer, mark: &str) -> Result<(), &'static str> {
     match answer.status {
         200 if answer.body.contains(mark) => Ok(()),
@@ -485,6 +557,28 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_refusal_quotes_the_server_without_the_key() {
+        let key = "sk-test-0123456789";
+        let quoted = |status, body: &str| quote(&Answer { status, body: body.to_owned() }, key);
+        for (body, expected) in [
+            (r#"{"error":{"type":"x","message":"max_tokens is\n too low"}}"#, "HTTP 400: max_tokens is too low"),
+            (r#"{"error":"no model"}"#, "HTTP 400: no model"),
+            (r#"{"error":{"message":"Model \"m\" uses openai protocol"}}"#, r#"HTTP 400: Model "m" uses openai protocol"#),
+            (r#"{"detail":"bad key sk-test-0123456789, or Bearer sk-test-0123456789."}"#, "HTTP 400: bad key ***, or Bearer ***."),
+            (r#"{"message":"密钥 sk-test-01...23456789 无效"}"#, "HTTP 400: 密钥 ***...*** 无效"),
+            ("event: error\ndata: {\"error\":{\"message\":\"overloaded\"}}\n", "HTTP 400: overloaded"),
+            ("upstream failed", "HTTP 400: upstream failed"),
+            ("<html>sk-test-0123456789</html>", "HTTP 400"),
+            (r#"{"key":"sk-test-0123456789"}"#, "HTTP 400"),
+            ("", "HTTP 400"),
+        ] {
+            assert_eq!(quoted(400, body), expected, "{body}");
+        }
+        let long = quoted(422, &"字".repeat(5_000));
+        assert_eq!(long, format!("HTTP 422: {}…", "字".repeat(MAX_QUOTE_CHARS)));
+    }
+
     /// Answers each request with what `answer` makes of it, and returns the address.
     pub(crate) async fn server(answer: fn(&str) -> (u16, &'static str)) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -575,7 +669,7 @@ pub(crate) mod tests {
         let key = SecretBytes::new(b"sk-test".to_vec());
         let list = |runtime, url: String, path: Option<&'static str>| {
             let key = &key;
-            async move { Gateway::list_models(runtime, &url, path, key).await }
+            async move { Gateway::list_models(runtime, &url, path, key).await.map_err(|refusal| refusal.reason) }
         };
         let url = server(|request| {
             let bearer = request.contains("Authorization: Bearer sk-test\r\n");
@@ -620,8 +714,8 @@ pub(crate) mod tests {
         }
         // It speaks Chat Completions only.
         let other = server(|request| if request.contains("/chat/completions") { (200, "") } else { (404, "") }).await;
-        assert_eq!(gateway(RuntimeId::Codex, &other).unwrap().test(RuntimeId::Codex, &key).await, Err(INCOMPATIBLE));
+        assert_eq!(gateway(RuntimeId::Codex, &other).unwrap().test(RuntimeId::Codex, &key).await.unwrap_err().reason, INCOMPATIBLE);
         let gone = gateway(RuntimeId::Codex, "http://127.0.0.1:1").unwrap();
-        assert_eq!(gone.test(RuntimeId::Codex, &key).await, Err(UNREACHABLE));
+        assert_eq!(gone.test(RuntimeId::Codex, &key).await, Err(UNREACHABLE.into()));
     }
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bosun_client_core::{
-    ClientAction, ClientEngine, LiveEngineConfig, MemoryCredentialStore, TimelineItemView,
+    ClientAction, ClientEngine, EngineError, LiveEngineConfig, LocalStoreError, MemoryCredentialStore, TimelineItemView,
 };
 use bosun_crypto::from_b64u_fixed;
 use bosun_protocol::{DeviceRole, device_from_secrets};
@@ -26,15 +26,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         let (dir, text) = line.split_once(' ').ok_or("expected a directory and a text")?;
-        let engine = ClientEngine::new_live(LiveEngineConfig {
+        let credentials = credentials.entry(dir.to_owned()).or_default();
+        let open = || ClientEngine::new_live(LiveEngineConfig {
             data_dir: Some(dir.into()),
-            credentials: credentials.entry(dir.to_owned()).or_default().clone(),
+            credentials: credentials.clone(),
             relay_url: relay_url.clone(),
             account_id: Some(account.clone()),
             email: Some("view@bosun.test".into()),
             device_identity: Some(device.clone()),
             ..Default::default()
-        })?;
+        });
+        let mut opened = open();
+        // The engine before this one closes its store a moment after it is dropped.
+        for _ in 0..500 {
+            if !matches!(opened, Err(EngineError::Store(LocalStoreError::Busy))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            opened = open();
+        }
+        let engine = opened?;
         engine.dispatch(ClientAction::ConnectLiveRelay { relay_url: relay_url.clone() }).await?;
         let mut shown = false;
         for _ in 0..400 {
@@ -57,7 +68,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&engine.all_thread_details()[thread])?);
         engine.disconnect_relay();
         drop(engine);
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     Ok(())
 }
