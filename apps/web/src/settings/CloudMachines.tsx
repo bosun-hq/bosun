@@ -85,6 +85,7 @@ export function SandboxPanel({ source, sandboxes: { port, list, show }, onOpen }
         <Bullets lines={[
           "由 Berth 提供。Berth 是一个自托管的应用和沙箱平台，运行在管理员自己的服务器上",
           "代码、会话和智能体登录保存在它自己的数据盘上，休眠后也会保留",
+          "休眠后再唤醒，会自动换成最新的镜像，数据不变",
           "服务器的管理员可以读取里面的内容",
         ]} />
       </div>

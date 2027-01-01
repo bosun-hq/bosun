@@ -13,6 +13,8 @@ export function fakeBerth(allowedAccounts: string[] = [], settings: Record<strin
   const sandboxes = new Map<string, FakeSandbox>();
   const calls: { method: string; path: string; body?: Record<string, any> }[] = [];
   const state: {
+    /** What the templates run now, and an image that no sandbox starts with. */
+    image: string; broken?: string;
     config: unknown; down?: boolean; refuse?: { on: string; status: number; code: string };
     /** What a demo installation gives to everybody, whatever they asked for. */
     demo?: boolean;
@@ -20,7 +22,7 @@ export function fakeBerth(allowedAccounts: string[] = [], settings: Record<strin
     hold?: Promise<void>;
   } = {
     config: { enabled: true, connections: { main: { url: origin, org, project, allowedAccounts, ...settings } } },
-    exec: () => 0,
+    image: "bosun:1", exec: () => 0,
   };
   const fail = (status: number, code: string) => Response.json({ error: { code, message: "no" } }, { status });
   let made = 0;
@@ -52,7 +54,7 @@ export function fakeBerth(allowedAccounts: string[] = [], settings: Record<strin
     if (step === "create") {
       await state.hold;
       const sandbox: FakeSandbox = {
-        ...body, id: `sbx_${++made}`, status: "running",
+        image: state.image, ...body, id: `sbx_${++made}`, status: "running",
         ...(state.demo && { memory_mb: 256, storage_mode: "workspace", lifecycle_mode: "ephemeral" }),
       };
       sandboxes.set(sandbox.id, sandbox);
@@ -63,9 +65,14 @@ export function fakeBerth(allowedAccounts: string[] = [], settings: Record<strin
     switch (step) {
       case "GET": return Response.json(sandbox);
       case "DELETE": sandboxes.delete(id!); return new Response(null, { status: 204 });
+      case "PATCH":
+        if (sandbox.status !== "stopped") return fail(409, "conflict");
+        sandbox.image = body.image ?? state.image;
+        return Response.json(sandbox);
       case "start": case "stop": {
         const to = step === "start" ? "running" : "stopped";
         if (sandbox.status === to) return fail(409, "conflict");
+        if (to === "running" && state.broken && sandbox.image === state.broken) return fail(502, "start_failed");
         sandbox.status = to;
         return Response.json(sandbox);
       }

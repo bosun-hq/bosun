@@ -12,6 +12,7 @@ export interface BerthConnection {
 export interface BerthSandbox {
   id: string;
   status: string;
+  image?: string;
   memory_mb: number;
   storage_mode?: string;
   lifecycle_mode?: string;
@@ -85,6 +86,25 @@ export class Berth {
   }
   async get(id: string): Promise<BerthSandbox> { return this.sandbox("get", await this.call("get", "GET", `/${id}`, undefined, 10_000)); }
   async start(id: string): Promise<BerthSandbox> { return this.sandbox("start", await this.call("start", "POST", `/${id}/start`, undefined, 300_000)); }
+  /**
+   * Starts a sleeping sandbox with the image that its template has now. The disk stays. Without the newer image, or when the
+   * sandbox does not start with it, it runs with the one it had.
+   */
+  async wake(id: string, template: string): Promise<BerthSandbox> {
+    const change = (body: object) => this.call("image", "PATCH", `/${id}`, body);
+    const { image, status } = await this.get(id);
+    let changed = false;
+    if (status === "stopped") {
+      try { changed = this.sandbox("image", await change({ template })).image !== image; }
+      catch (error) { if (!(error instanceof BerthError)) throw error; }
+    }
+    try { return await this.start(id); }
+    catch (error) {
+      if (!changed || !image || !(error instanceof BerthError) || error.status === 409 || error.status === 0) throw error;
+      await change({ image });
+      return await this.start(id);
+    }
+  }
   async stop(id: string): Promise<BerthSandbox> { return this.sandbox("stop", await this.call("stop", "POST", `/${id}/stop`, undefined, 90_000)); }
   async keepAwake(id: string, seconds: number): Promise<void> { await this.call("keep_awake", "PATCH", `/${id}/timeout`, { idle_timeout_seconds: seconds }); }
   /** A sandbox that is gone already counts as deleted. */

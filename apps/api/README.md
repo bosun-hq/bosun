@@ -358,6 +358,8 @@ The service can make machines in Berth sandboxes for accounts that you name ([pr
 
 A change of the Config works within 15 seconds and needs no restart. Members of the Berth organization can read it, so it holds no secrets. A token is sent only to the address that is stored next to it, whatever the Config says. `maxMachines` counts all accounts of the connection together. Bosun and both agents need about 700 MB when idle, so give each machine at least 2048 MB.
 
+A sandbox gets a newer image, with a newer Bosun and agent, when it is put to sleep and woken. Nothing is changed while it runs.
+
 An account that is taken off the list no longer sees its machines. They are put to sleep within a few minutes and keep their disk. Without `cloudMachines` or the connection they are hidden too, and Berth stops each after an hour, because nobody renews it. Do not change the `org` or `project` of a connection that has machines.
 
 The log has `cloud_machine_created`, `cloud_machine_started`, `cloud_machine_stopped`, `cloud_machine_deleted`, `cloud_machine_failed` and `cloud_config`, without tokens, tickets or what the sandbox printed. The reverse proxy should allow `POST` requests at `/v0/cloud-machines` and `/v0/machine-sign-in/ticket`.

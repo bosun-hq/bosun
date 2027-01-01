@@ -175,6 +175,31 @@ for (const [kind, open] of [["SQLite", sqlite], ...(testPostgresUrl ? [["Postgre
       expect(await send(BOB, { op: "create", agent: "claude" })).toEqual({ status: 409, body: { code: "full" } });
     });
 
+    test("wakes a machine with the newest image, and with its old one when that does not start", async () => {
+      const berth = fakeBerth([ALICE]);
+      const { cloud, send, state } = await service(berth);
+      berth.state.exec = joins(() => cloud);
+      await send(ALICE, { op: "create", agent: "codex" });
+      await until(async () => (await state()).state === "running");
+      const sandbox = berth.sandboxes.get("sbx_1")!;
+      const nap = async () => {
+        await send(ALICE, { op: "stop", agent: "codex" });
+        await until(async () => sandbox.status === "stopped" && (await state()).state === "sleeping");
+        await send(ALICE, { op: "start", agent: "codex" });
+        await until(async () => sandbox.status === "running" && (await state()).state === "running");
+        expect((await state()).error).toBeUndefined();
+      };
+      berth.state.image = "bosun:2";
+      await nap();
+      expect(sandbox.image).toBe("bosun:2");
+      berth.state.image = berth.state.broken = "bosun:3";
+      await nap();
+      expect(sandbox.image).toBe("bosun:2");
+      // A Berth that can't change images still wakes it.
+      berth.state.refuse = { on: "PATCH", status: 404, code: "not_found" };
+      await nap();
+      expect(sandbox.image).toBe("bosun:2");
+    });
     test("upkeep renews machines, and puts those to sleep that lost the permission", async () => {
       const berth = fakeBerth([ALICE, BOB]);
       const { cloud, send, state, disabled, store, start } = await service(berth);

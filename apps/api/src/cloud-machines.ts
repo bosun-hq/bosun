@@ -189,7 +189,7 @@ export class CloudMachines {
     this.changing.set(row.id, to);
     this.services.background((async () => {
       try {
-        await (to === "starting" ? this.berth(connection).start(sandbox) : this.berth(connection).stop(sandbox));
+        await (to === "starting" ? this.berth(connection).wake(sandbox, TEMPLATES[row.agent]) : this.berth(connection).stop(sandbox));
         this.log(to === "starting" ? "cloud_machine_started" : "cloud_machine_stopped", row);
       } catch (error) {
         // It can be there already, when Berth stopped it by itself or another device was faster.
