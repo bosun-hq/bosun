@@ -245,7 +245,7 @@ The **macOS release candidate** run uploads the app for Apple Silicon with the R
 
 The same tag publishes `bosun-api` and `bosun-relay` as `vMAJOR.MINOR.PATCH-rc.N` if its commit is on `main`. See [Publish the images](../deploy/relay/README.md#publish-the-images).
 
-Pull requests do not run it, because it takes about 30 minutes. After a change to the packaging, start **macOS release candidate** by hand on the branch from the Actions page.
+Pull requests do not run it, because it takes 30 to 45 minutes. After a change to the packaging, start **macOS release candidate** by hand on the branch from the Actions page.
 
 ## Tag release candidates
 

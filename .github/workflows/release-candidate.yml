@@ -6,7 +6,7 @@ name: macOS release candidate
 on:
   push:
     tags: ["rc/*"]
-  # Takes about 30 minutes, so pull requests do not run it. Start it by hand to check a change to the packaging.
+  # Takes 30 to 45 minutes, so pull requests do not run it. Start it by hand to check a change to the packaging.
   workflow_dispatch:
 
 permissions:
@@ -53,7 +53,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist/daemon dist/upload
           # As in sign-macos-release.yml: the daemon keeps one core busy for most of its build.
-          nice -n 19 bun scripts/package-desktop-gpui.ts --compile-only --target macos > "$RUNNER_TEMP/desktop.log" 2>&1 &
+          bun scripts/package-desktop-gpui.ts --compile-only --target macos > "$RUNNER_TEMP/desktop.log" 2>&1 &
           desktop=$!
           BOSUN_BUILD_COMMIT="$(git rev-parse HEAD)" \
             bun scripts/build-bosund.ts darwin-arm64 dist/daemon/bosun-darwin-arm64
