@@ -97,12 +97,12 @@ export function RuntimeRows({ source, machine, onOpenUsage, missingOpen = false 
           ))}
         </Section>
       ) : <>
-        <div>
+        <div className="set-runtimes__list">
           {rows.map(rt => (
             <div key={rt.id} className="set-runtime" data-testid={`settings-runtime-row:${rt.id}`}>
               <RuntimeRow source={source} machine={machine} runtime={rt} now={now} open={open === rt.id}
                 onToggle={() => setOpen(open === rt.id ? undefined : rt.id)} />
-              {open === rt.id && <RuntimeDetail source={source} machine={machine} runtime={rt} now={now} onOpenUsage={onOpenUsage} />}
+              {open === rt.id && <RuntimeDetail source={source} machine={machine} runtime={rt} now={now} onOpenUsage={onOpenUsage} inList />}
             </div>
           ))}
           {rows.length === 0 && (
@@ -188,8 +188,10 @@ function RuntimeRow({ source, machine, runtime: rt, now, open, onToggle }: {
 }
 
 /** Everything about one agent: its state and quota, how to sign it in, what it is allowed to do, and its updates. */
-export function RuntimeDetail({ source: data, machine, runtime: rt, now, onOpenUsage }: {
+export function RuntimeDetail({ source: data, machine, runtime: rt, now, onOpenUsage, inList = false }: {
   source: BosunDataSource; machine: Machine; runtime: RuntimeSummary; now: number; onOpenUsage: (() => void) | undefined;
+  /** The row above already names the agent. */
+  inList?: boolean;
 }) {
   const { label, colorVar, experimental } = runtimeMeta(rt.id);
   const { signIn, settingsSignIn, docs, profile } = runtimeSetup(rt.id);
@@ -200,16 +202,19 @@ export function RuntimeDetail({ source: data, machine, runtime: rt, now, onOpenU
   const privacy = ([["会话日志上传", rt.privacy?.sessionLogUpload], ["遥测", rt.privacy?.telemetry]] as const)
     .flatMap(([name, on]) => on === undefined ? [] : `${name}${on ? "已开启" : "已关闭"}`).join("，");
   const source = rt.update?.source;
+  const action = update?.command ? <CopyButton label="复制更新命令" text={update.command.text} />
+    : update?.newer && update.docs && <Button label="更新说明" compact onClick={() => openDocs(update.docs!)} />;
   return (
-    <div className="set-runtime-detail" data-testid={`runtime-detail:${rt.id}`}>
-      <div className="set-runtime-detail__head">
-        <RuntimeTile runtime={label} size={36} />
-        <h3>{label}</h3>
-        {rt.version && <code>{rt.version}</code>}
-        {experimental && <small>实验性</small>}
-        {update?.command ? <CopyButton label="复制更新命令" text={update.command.text} />
-          : update?.newer && update.docs && <Button label="更新说明" compact onClick={() => openDocs(update.docs!)} />}
-      </div>
+    <div className="set-runtime-detail" data-in-list={inList || undefined} data-testid={`runtime-detail:${rt.id}`}>
+      {inList ? action && <div>{action}</div> : (
+        <div className="set-runtime-detail__head">
+          <RuntimeTile runtime={label} size={36} />
+          <h3>{label}</h3>
+          {rt.version && <code>{rt.version}</code>}
+          {experimental && <small>实验性</small>}
+          {action}
+        </div>
+      )}
       <Section title="状态">
         <p>{[machine.disabledRuntimes?.includes(rt.id) && "已停用", reachable(machine) ? signedIn(rt) : `机器离线，上次${signedIn(rt)}`, rt.accountCount !== null && `${rt.accountCount} 个账号`]
           .filter(Boolean).join(" · ")}</p>
