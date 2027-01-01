@@ -10632,21 +10632,6 @@ pre.bosun-server-preview__frame {
   animation: skeleton-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
-.bosun-sk-h3 { height: 12px; }
-.bosun-sk-h35 { height: 14px; }
-.bosun-sk-h7 { height: 28px; }
-.bosun-sk-h12 { height: 52px; border-radius: 16px; }
-.bosun-sk-w16 { width: 64px; }
-.bosun-sk-w32 { width: 128px; }
-.bosun-sk-w80 { width: 80%; }
-.bosun-sk-wfull { width: 100%; }
-
-.bosun-boot-skeleton--auth {
-  min-height: 100%;
-  min-height: 100dvh;
-  width: 100%;
-  overflow-y: auto;
-}
 
 .bosun-boot-skeleton__slow--left {
   align-items: flex-start;
@@ -10678,8 +10663,7 @@ pre.bosun-server-preview__frame {
 }
 
 /* ---- Shared Sign-In Screen (`SignInScreen.tsx` & `SignInPoster.tsx`) ---- */
-.bosun-signin,
-.bosun-boot-skeleton--auth {
+.bosun-signin {
   /* The poster is ink-on-dark in both themes; these are the dark theme's own surface and text
      values, named locally so the poster does not flip with the page. */
   --poster-bg: #1d1d1c;
@@ -10699,8 +10683,7 @@ pre.bosun-server-preview__frame {
   overflow-y: auto;
 }
 
-:root[data-theme="dark"] .bosun-signin,
-:root[data-theme="dark"] .bosun-boot-skeleton--auth {
+:root[data-theme="dark"] .bosun-signin {
   --poster-bg: #161616;
   --poster-border: var(--hairline);
   --poster-eye: #161616;
@@ -11678,30 +11661,9 @@ pre.bosun-server-preview__frame {
 }
 
 /* Session-check skeleton reuses the sign-in shell so the two never drift apart. */
-.bosun-boot-skeleton--auth .bosun-poster {
-  min-height: 320px;
-}
-
-.bosun-boot-skeleton__auth-col {
-  width: 100%;
-  max-width: 400px;
-  display: flex;
-  flex-direction: column;
-  gap: 28px;
-}
-
-.bosun-boot-skeleton__auth-heading,
-.bosun-boot-skeleton__auth-form {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 12px;
-}
-
 /* Narrow windows and phones: the poster becomes a full-bleed band and the form a sheet over it. */
 @media (max-width: 899px) {
-  .bosun-signin,
-  .bosun-boot-skeleton--auth {
+  .bosun-signin {
     background: var(--poster-bg);
   }
 

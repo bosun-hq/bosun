@@ -63,7 +63,7 @@ import { ActionButton, Bullets, Button, Modal, Spinner } from "../components/kit
 import { EarlierSignInDialog } from "../components/EarlierSignIn.tsx";
 import { AccountSwitchDialog } from "../components/AccountSwitchDialog.tsx";
 import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
-import { SignInPoster } from "../components/SignInPoster.tsx";
+import { SignInPoster, useOneEntrance } from "../components/SignInPoster.tsx";
 import { mobileShell } from "../mobile/shell.ts";
 import { useKeyHandover } from "../state/key-handover.ts";
 import { HandoverCode } from "../components/AccountHandover.tsx";
@@ -245,7 +245,7 @@ function sanitizeOtpInput(raw: string): string {
   return raw.normalize("NFKC").replace(/\D+/g, "").slice(0, 6);
 }
 
-function readReducedMotionPreference(): boolean {
+export function readReducedMotionPreference(): boolean {
   return (
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&
@@ -349,6 +349,7 @@ export function SignInScreen({
     if (busy || step !== "email") setStarted(true);
   }, [busy, step]);
   const [startingLocal, setStartingLocal] = useState(false);
+  const pageRef = useOneEntrance();
   const [workflowPaused, setWorkflowPaused] = useState(false);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotionPreference());
 
@@ -1536,7 +1537,7 @@ export function SignInScreen({
   );
 
   return (
-    <div data-testid="signin-screen" className="bosun-signin" data-step={step}>
+    <div ref={pageRef} data-testid="signin-screen" className="bosun-signin" data-step={step}>
       <div className="bosun-signin__shell" data-testid="signin-main" data-layout="poster-left">
         <SignInPoster
           reducedMotion={reducedMotion}

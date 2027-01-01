@@ -1,10 +1,46 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, type ReactNode } from "react";
 import { isMacDesktopBridge } from "./DesktopChrome.tsx";
 import { Spinner } from "./kit.tsx";
 import { SkeletonRow, ThreadSkeletonBody } from "./Loading.tsx";
-import { BosunMark } from "./Primitives.tsx";
+import { readReducedMotionPreference } from "../screens/SignInScreen.tsx";
+import { SignInPoster, useOneEntrance } from "./SignInPoster.tsx";
 
 const ROWS = [["68%", "44%"], ["82%", "36%"], ["56%", "48%"], ["74%", "40%"], ["62%", "32%"], ["78%", "46%"]] as const;
+
+/** The sign-in page before it can be used: all that is the same for everyone, with the field and the server still to come. */
+function SignInFrame({ children }: { children: ReactNode }) {
+  const ref = useOneEntrance();
+  return (
+    <div ref={ref} className="bosun-signin bosun-boot-skeleton--auth" data-testid="auth-checking" data-layout="poster-left" aria-busy="true">
+      <div className="bosun-signin__shell">
+        <SignInPoster testId="auth-checking-workflow" reducedMotion={readReducedMotionPreference()} paused={false} />
+        <div className="bosun-signin__pane">
+          <header className="bosun-signin__header" />
+          <main className="bosun-signin__main">
+            <section className="bosun-signin__col">
+              <div className="bosun-signin__heading-group">
+                <h1 className="bosun-signin__title">登录 Bosun</h1>
+                <p className="bosun-signin__subtitle">登录后，会话和审批会同步到你的其他设备。</p>
+              </div>
+              <div className="bosun-signin__methods">
+                <div className="bosun-signin__form" aria-hidden="true">
+                  <span className="bosun-signin__label">邮箱</span>
+                  <div className="bosun-signin__email-box boot-field"><i /><i /></div>
+                </div>
+                <p className="bosun-signin__note">第一次登录会自动创建账号，无需密码。</p>
+                {children}
+              </div>
+            </section>
+          </main>
+          <footer className="bosun-signin__footer" aria-hidden="true">
+            <div className="bosun-signin__server-line boot-server"><i /></div>
+          </footer>
+        </div>
+      </div>
+      <span className="sr-only" role="status">正在检查登录状态</span>
+    </div>
+  );
+}
 
 /**
  * What the app shows until the kept session is checked: the frame of the page that follows, in the page's own
@@ -49,43 +85,9 @@ export function SessionCheckSkeleton({
 
   if (variant === "auth") {
     return (
-      <div
-        className="bosun-boot-skeleton bosun-boot-skeleton--auth"
-        data-testid="auth-checking"
-        data-layout="poster-left"
-        aria-busy="true"
-      >
-        <div className="bosun-signin__shell">
-          <aside className="bosun-poster" data-testid="auth-checking-workflow" aria-hidden="true">
-            <div className="bosun-poster__top">
-              <div className="bosun-poster__wordmark">
-                <BosunMark size={22} />
-                <span>Bosun</span>
-              </div>
-            </div>
-          </aside>
-
-          <div className="bosun-signin__pane">
-            <header className="bosun-signin__header" aria-hidden="true" />
-            <main className="bosun-signin__main">
-              <div className="bosun-boot-skeleton__auth-col">
-                <div className="bosun-boot-skeleton__auth-heading" aria-hidden="true">
-                  <div className="bosun-skeleton bosun-sk-h7 bosun-sk-w32" />
-                  <div className="bosun-skeleton bosun-sk-h35 bosun-sk-w80" />
-                </div>
-                <div className="bosun-boot-skeleton__auth-form" aria-hidden="true">
-                  <div className="bosun-skeleton bosun-sk-h3 bosun-sk-w16" />
-                  <div className="bosun-skeleton bosun-sk-h12 bosun-sk-wfull" />
-                </div>
-                {slow({ waiting: "正在恢复会话…", stalled: "会话验证耗时较长，可重试或直接登录", signIn: "前往登录", className: "bosun-boot-skeleton__slow--left" })}
-              </div>
-            </main>
-          </div>
-        </div>
-        <span className="sr-only" role="status">
-          正在检查登录状态
-        </span>
-      </div>
+      <SignInFrame>
+        {slow({ waiting: "正在恢复会话…", stalled: "会话验证耗时较长，可重试或直接登录", signIn: "前往登录", className: "bosun-boot-skeleton__slow--left" })}
+      </SignInFrame>
     );
   }
 

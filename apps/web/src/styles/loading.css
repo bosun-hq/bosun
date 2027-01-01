@@ -39,7 +39,13 @@
 .boot-dock i { width: 20px; height: 20px; border-radius: 6px; background: var(--fill); }
 .boot-dock i:last-child { width: 28px; height: 6px; border-radius: 999px; }
 
+.boot-field { justify-content: space-between; }
+.boot-field > i, .boot-server > i { display: block; height: 8px; width: 128px; border-radius: 999px; background: var(--fill); animation: skeleton-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+.boot-field > i:last-child { width: 88px; height: 40px; }
+.boot-server { align-items: center; }
+.boot-server > i { width: 176px; }
+
 .load-failure { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 8px; }
 .load-failure > p { margin: 0; font-size: 12px; line-height: 16px; color: var(--danger); }
 @keyframes skeleton-pulse { 50% { opacity: 0.5; } }
-@media (prefers-reduced-motion: reduce) { .skeleton-row, .skeleton-lines, .thread-skeleton__sent, .thread-skeleton { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .skeleton-row, .skeleton-lines, .thread-skeleton__sent, .thread-skeleton, .boot-field > i, .boot-server > i { animation: none; } }
