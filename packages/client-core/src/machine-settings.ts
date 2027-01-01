@@ -11,6 +11,7 @@ import {
   readTerminalPolicy,
   readWorkspaceCleanup,
   TERMINAL_POLICY_SET,
+  RUNTIME_SIGN_IN,
   type PermissionCaps,
 } from "@bosun/protocol";
 import { withUsageAllowed } from "./models/usage-history.ts";
@@ -21,13 +22,32 @@ import { rejectionText } from "./models/daemon-text.ts";
 
 /** A change names what the user sees now, so the machine has to get it within a minute. This leaves room for a clock that is off. */
 export const MACHINE_CHANGE_TTL_MS = 30_000;
+/** A machine starts the CLI for a sign-in, and may ask its login shell for a key first. */
+export const RUNTIME_SIGN_IN_TIMEOUT_MS = 60_000;
+
+/** `subscription` is for Claude Code, whose own sign-in stays while it uses a key. Codex has to sign in to ChatGPT again. */
+export type RuntimeSignIn = { method: "api_key"; key: string } | { method: "environment" | "chatgpt" | "subscription" };
+export interface RuntimeSignInCode { url: string; code: string; expiresAt: number }
+
+/** Without the key, which each client seals to the machine in its own way. */
+export const runtimeSignInCommand = (runtime: RuntimeId, { method }: RuntimeSignIn) =>
+  ({ op: RUNTIME_SIGN_IN, runtime, method, expiresAt: Date.now() + RUNTIME_SIGN_IN_TIMEOUT_MS });
+
+export function readRuntimeSignInCode(answer: Readonly<Record<string, unknown>>): RuntimeSignInCode | undefined {
+  if (answer.signIn === undefined) return undefined;
+  const { url, code, expiresAt } = (answer.signIn ?? {}) as Record<string, unknown>;
+  if (typeof url !== "string" || !url.startsWith("https://") || typeof code !== "string" || !code || typeof expiresAt !== "number") {
+    throw new ProtocolError("invalid", rejectionText("sign_in_failed"));
+  }
+  return { url, code, expiresAt };
+}
 
 /** What a machine says about its own settings. */
 export type MachineReport = Pick<Machine,
   | "taskPolicy" | "ownTaskDecision" | "supportsTaskPolicyReset" | "developmentPorts" | "usageConsent" | "usageImport"
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
   | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
-  | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "mcpServers" | "modeCaps"
+  | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "supportsRuntimeSignIn" | "mcpServers" | "modeCaps"
   | "runsSubtasks" | "runsSubtaskProfiles" | "mergesStages" | "terminalInstance" | "terminalPolicy" | "sshHost" | "homeDirectory" | "leftAccount">;
 
 const SSH_HOST = /^(?:[a-z\d_][a-z\d_.-]*@)?[a-z\d_][a-z\d_.-]*$/i;
@@ -74,6 +94,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(inventory.attachmentRead === true && { supportsAttachmentRead: true }),
     ...(inventory.threadDeletion === true && { supportsThreadDeletion: true }),
     ...(inventory.threadFork === true && { supportsFork: true }),
+    ...(inventory.runtimeSignIn === true && { supportsRuntimeSignIn: true }),
     ...(inventory.taskOrchestrationV1 === true && { runsSubtasks: true }),
     ...(inventory.taskIntegration === true && { mergesStages: true }),
     ...(inventory.taskProfileChildren === true && { runsSubtaskProfiles: true }),

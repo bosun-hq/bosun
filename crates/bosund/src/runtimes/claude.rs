@@ -65,8 +65,8 @@ fn claude_config_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| user_home().join(".claude"))
 }
 
-/// The key that the operator gave this daemon. Claude Code gets it only after a person chose to pay with it.
-pub(crate) fn api_key() -> Option<String> {
+/// The key in the environment of this daemon. Claude Code gets it only after a person chose to pay with it.
+pub(crate) fn environment_key() -> Option<String> {
     std::env::var("ANTHROPIC_API_KEY").ok().filter(|key| !key.trim().is_empty())
 }
 
@@ -2253,9 +2253,9 @@ impl ClaudeAdapter {
         }
         let args = build_claude_args_with_extras(&config, &extras, interaction_ctx.is_some());
         let mut env = claude_launch_env_with_extra(&extras.extra_env);
-        if self.chosen_billing().is_some_and(|(_, mode)| mode == RuntimeBillingMode::ApiKey) {
-            env.extend(api_key().map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
-        }
+        let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
+        let key = gate.and_then(|gate| gate.prefs.claude_key_in_use());
+        env.extend(key.map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
         // Without this the text of a file can arrive all at once, after the model has written it. A gateway may refuse it.
         if !uses_gateway(&self.config_dir, &config.cwd) {
             env.insert("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING".to_owned(), "1".to_owned());

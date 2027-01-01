@@ -300,7 +300,7 @@ export function SettingsTab({
         onBack={() => onNavigate({ kind: "machine", machineId: subpage.machineId })}>
         {machine && runtime ? <>
           <p className="settings-note">{RUNTIME_CREDENTIAL_STATEMENT}</p>
-          <RuntimeDetail machine={machine} runtime={runtime} now={Date.now()} onOpenUsage={onOpenUsage} />
+          <RuntimeDetail source={source} machine={machine} runtime={runtime} now={Date.now()} onOpenUsage={onOpenUsage} />
         </> : <p className="settings-page__missing">此运行时暂不可用</p>}
       </SettingsPage>
     );

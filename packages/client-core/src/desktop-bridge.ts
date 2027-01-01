@@ -41,7 +41,7 @@ import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { CommandRejection } from "./command-rejection.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
-import { MachineChanges, reachableMachine, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, runtimeSignInCommand, type MachineChange, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import {
   artifactDeleteCommand,
@@ -3461,6 +3461,13 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
 
   setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
     return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  /** The app itself seals the key to the machine. */
+  async signInRuntime(machineId: MachineId, runtime: RuntimeId, how: RuntimeSignIn): Promise<RuntimeSignInCode | undefined> {
+    return readRuntimeSignInCode(await this.changeMachine(machineId, {
+      ...runtimeSignInCommand(runtime, how), ...(how.method === "api_key" && { key: how.key }),
+    }));
   }
 
   renameMachine(machineId: MachineId, name: string): Promise<void> {

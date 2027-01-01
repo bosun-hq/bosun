@@ -21,6 +21,8 @@ export interface RuntimeModel {
   fast?: boolean;
 }
 
+/** What a runtime with an API key says about its login. Codex keeps `unknown`, since it has no subscription then. */
+const API_KEY_LOGIN: Partial<Record<typeof RUNTIME_IDS[number], RuntimeSummary["login"]>> = { codex: "unknown", claude: "logged_in" };
 const NO_RESET_MAX_AGE_MS = 15 * 60_000;
 
 export interface RuntimeLimitSummary {
@@ -67,7 +69,7 @@ export interface RuntimeSummary {
   id: typeof RUNTIME_IDS[number];
   version: string | null;
   login: "logged_in" | "logged_out" | "unknown";
-  /** Explicit Codex API-key sign-in. Grants no subscription, billing permission or quota. */
+  /** Runs with an API key. Grants no subscription, billing permission or quota. */
   apiKeyAuth?: true;
   /** A transient probe failure. Never a credential or permission to use the runtime. */
   loginProbeFailed?: true;
@@ -244,7 +246,7 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
       ...(quotaGroups && quotaGroups.length > 0 && { quotaGroups }),
       ...(quotaError && { quotaError }),
       ...(row.quotaNone === true && login !== "logged_out" && { quotaNone: true as const }),
-      ...(id === "codex" && row.login === "unknown" && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
+      ...(row.login === API_KEY_LOGIN[id] && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
       // Codex says `unknown` too before anybody signed in. The others only say it when the machine could not find out,
       // and not all of them say so in a field of its own.
       ...(row.login === "unknown" && (id !== "codex" || (row.apiKeyAuth !== true && row.loginProbeFailed === true)) &&

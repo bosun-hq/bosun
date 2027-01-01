@@ -319,6 +319,25 @@ result u1 ok
     }
 }
 
+#[tokio::test]
+async fn a_process_gets_the_saved_key_until_the_subscription_is_back() {
+    let f = Fixture::new("exit 0", None).await;
+    let prefs = Arc::new(crate::prs::MachinePreferencesStore::open(f.dir.path()).unwrap());
+    f.adapter.set_billing_gate(Arc::new(BillingGate {
+        prefs: Arc::clone(&prefs),
+        events: Arc::new(crate::store::EventStore::open_in_memory().unwrap()),
+        thread: "thr".into(),
+        runtime: RuntimeId::Claude,
+    }));
+    let config = f.adapter.state.lock().await.config.clone().unwrap();
+    let key = || f.adapter.launch(&config).unwrap().env.get("ANTHROPIC_API_KEY").cloned();
+    assert_eq!(key(), None);
+    prefs.save_claude_key(Some(crate::secrets::SecretBytes::new(b"sk-ant-test".to_vec()))).unwrap();
+    assert_eq!(key().as_deref(), Some("sk-ant-test"));
+    prefs.save_claude_key(None).unwrap();
+    assert_eq!(key(), None);
+}
+
 /// `$steered` is the second message. The first result names the first message, as the CLI does.
 const STEERED: &str = r#"
 id() { printf '%s' "$1" | sed 's/.*"uuid":"\([^"]*\)".*/\1/'; }

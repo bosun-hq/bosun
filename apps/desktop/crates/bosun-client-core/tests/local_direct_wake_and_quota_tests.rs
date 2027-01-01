@@ -61,6 +61,7 @@ struct MockLocalDaemonState {
     wake_jobs: HashMap<String, WakeJobView>,
     next_wake_num: u64,
     received_ops: Vec<String>,
+    sign_in: Option<Value>,
     disc_seq: u64,
     claude_remaining: f64,
     cleanup_after: String,
@@ -83,6 +84,7 @@ impl MockLocalDaemonState {
             wake_jobs: HashMap::new(),
             next_wake_num: 1,
             received_ops: Vec::new(),
+            sign_in: None,
             disc_seq: 1,
             claude_remaining: 0.42,
             cleanup_after: "2h".into(),
@@ -427,6 +429,9 @@ fn spawn_mock_local_relay(
                                     .expect("daemon verifies and decrypts client command");
                                 let op = body["op"].as_str().unwrap_or("").to_owned();
                                 guard.received_ops.push(op.clone());
+                                if op == "runtime_sign_in" {
+                                    guard.sign_in = Some(body.clone());
+                                }
                                 let account_id = guard.account.clone().unwrap();
                                 let machine_id = guard.daemon.device.clone();
                                 let mut extra_disc: Option<Value> = None;
@@ -536,6 +541,12 @@ fn spawn_mock_local_relay(
                                             "reason": "applied",
                                         })
                                     }
+                                    "runtime_sign_in" => json!({
+                                        "op": "command_result",
+                                        "replyTo": env.id,
+                                        "outcome": "accepted",
+                                        "disposition": "applied",
+                                    }),
                                     "machine_usage_consent_set" if body["ifRevision"] == 4 => json!({
                                         "op": "command_result",
                                         "replyTo": env.id,
@@ -1141,6 +1152,25 @@ async fn local_use_needs_no_account_and_the_next_launch_returns_to_it() {
         .await
         .unwrap();
     assert!(daemon.lock().unwrap().received_ops.iter().any(|op| op == "machine_usage_consent_set"));
+
+    // The key leaves the app only sealed to the machine.
+    let sign_in = ClientAction::ChangeMachine {
+        machine_id: device.clone(),
+        command: json!({ "op": "runtime_sign_in", "runtime": "codex", "method": "api_key", "key": "sk-test", "expiresAt": 1 }),
+    };
+    assert!(!format!("{sign_in:?}").contains("sk-test"));
+    engine.dispatch(sign_in).await.unwrap();
+    {
+        let daemon = daemon.lock().unwrap();
+        let command = daemon.sign_in.clone().unwrap();
+        assert!(!command.to_string().contains("sk-test"));
+        let sealed = bosun_crypto::from_b64u(command["sealed"].as_str().unwrap()).unwrap();
+        let opened = bosun_crypto::open_sealed_box(&daemon.daemon.box_secret, &sealed).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&opened).unwrap(),
+            json!({ "request": device, "bind": "runtime_sign_in", "value": "sk-test" })
+        );
+    }
 
     assert!(!engine.state().settings.agent_setup_done);
     engine.dispatch(ClientAction::FinishAgentSetup).await.unwrap();

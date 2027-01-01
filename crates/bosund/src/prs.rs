@@ -32,6 +32,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 // ---------------------------------------------------------------------------
 
 pub const MACHINE_PREFS_FILE: &str = "machine-prefs.json";
+pub(crate) const CLAUDE_KEY_FILE: &str = "claude-api-key";
 pub const RUNTIME_BILLING_SET: &str = "runtime_billing_set";
 pub const RUNTIME_UPDATE_CHECKS_SET: &str = "runtime_update_checks_set";
 pub const MACHINE_DIRECT_SET: &str = "machine_direct_set";
@@ -133,6 +134,12 @@ impl Default for RuntimeBillingEntry {
     }
 }
 
+impl RuntimeBillingEntry {
+    fn is_chosen(&self) -> bool {
+        (self.revision > 0 || self.confirmed) && self.mode != RuntimeBillingMode::Auto
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeBillingPrefs {
@@ -195,6 +202,8 @@ const fn default_prefs_version() -> u32 {
 #[derive(Debug, Default)]
 struct MachinePreferencesInner {
     prefs: MachinePreferencesFile,
+    /// What Claude Code is signed in with from the settings. Claude Code has no place of its own for it.
+    claude_key: Option<crate::secrets::SecretBytes>,
     claude_api_key_override: Option<bool>,
     codex_api_key_override: Option<bool>,
 }
@@ -222,10 +231,17 @@ impl MachinePreferencesStore {
             Err(err) if err.kind() == ErrorKind::NotFound => MachinePreferencesFile::default(),
             Err(err) => return Err(err),
         };
+        // A key that can't be read is an error: without it the subscription would pay.
+        let claude_key = match fs::read(bosun_home.join(CLAUDE_KEY_FILE)) {
+            Ok(key) => Some(crate::secrets::SecretBytes::new(key)),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
         Ok(Self {
             path,
             inner: Mutex::new(MachinePreferencesInner {
                 prefs,
+                claude_key,
                 claude_api_key_override: None,
                 codex_api_key_override: None,
             }),
@@ -277,7 +293,7 @@ impl MachinePreferencesStore {
             "codex" => &guard.prefs.runtime_billing.codex,
             _ => return None,
         };
-        Some(entry.mode).filter(|mode| (entry.revision > 0 || entry.confirmed) && *mode != RuntimeBillingMode::Auto)
+        entry.is_chosen().then_some(entry.mode)
     }
 
     pub fn billing_mode(&self, runtime: &str) -> Option<RuntimeBillingMode> {
@@ -289,6 +305,61 @@ impl MachinePreferencesStore {
         }
     }
 
+    /// Keeps the key for Claude Code in a private file, or deletes it. Only `claude` processes get it.
+    pub(crate) fn save_claude_key(&self, key: Option<crate::secrets::SecretBytes>) -> io::Result<()> {
+        let path = self.path.with_file_name(CLAUDE_KEY_FILE);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &key {
+            Some(key) => write_private(&path, key.as_bytes())?,
+            None => match fs::remove_file(&path) {
+                Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+                _ => {}
+            },
+        }
+        guard.claude_key = key;
+        Ok(())
+    }
+
+    fn saved_claude_key(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.claude_key.as_ref().map(|key| String::from_utf8_lossy(key.as_bytes()).into_owned())
+    }
+
+    /// The key that `claude` processes get: the saved one, or that of this daemon's environment if a person
+    /// chose to pay with a key. None while the subscription pays.
+    pub(crate) fn claude_key_in_use(&self) -> Option<String> {
+        match self.chosen_billing("claude") {
+            Some(RuntimeBillingMode::ApiKey) => {
+                self.saved_claude_key().or_else(crate::runtimes::claude::environment_key)
+            }
+            Some(_) => None,
+            None => self.saved_claude_key(),
+        }
+    }
+
+    pub(crate) fn has_claude_key(&self) -> bool {
+        self.saved_claude_key().is_some() || crate::runtimes::claude::environment_key().is_some()
+    }
+
+    /// Takes back what a person chose to pay `runtime` with, because they signed it in another way since.
+    pub(crate) fn let_sign_in_decide(&self, runtime: crate::protocol::RuntimeId) -> io::Result<()> {
+        use crate::protocol::RuntimeId;
+        if self.chosen_billing(runtime.as_str()).is_none() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prefs = guard.prefs.clone();
+        let entry = match runtime {
+            RuntimeId::Claude => &mut prefs.runtime_billing.claude,
+            RuntimeId::Codex => &mut prefs.runtime_billing.codex,
+            RuntimeId::Agy => return Ok(()),
+        };
+        *entry = RuntimeBillingEntry { mode: RuntimeBillingMode::Auto, revision: entry.revision + 1, confirmed: false };
+        persist_private_json(&self.path, &prefs)?;
+        guard.prefs = prefs;
+        Ok(())
+    }
+
     /// Produces exact JSON accepted by `@bosun/protocol` `readRuntimeBilling`.
     pub fn runtime_billing_snapshot_json(&self) -> Value {
         let guard = match self.inner.lock() {
@@ -297,7 +368,7 @@ impl MachinePreferencesStore {
         };
         let claude_key = guard
             .claude_api_key_override
-            .unwrap_or_else(|| non_empty_env("ANTHROPIC_API_KEY"));
+            .unwrap_or_else(|| guard.claude_key.is_some() || non_empty_env("ANTHROPIC_API_KEY"));
         let codex_key = guard
             .codex_api_key_override
             .unwrap_or(false); // Codex takes no key from its environment.
@@ -306,7 +377,9 @@ impl MachinePreferencesStore {
         json!({
             "v": 1,
             "claude": {
-                "mode": claude.mode.wire_snapshot_str(claude_key),
+                // Only a saved key is a sign-in. One in the environment is not used unless a person chose it.
+                "mode": if claude.is_chosen() { claude.mode } else { RuntimeBillingMode::Auto }
+                    .wire_snapshot_str(guard.claude_key.is_some()),
                 "revision": claude.revision,
                 "apiKeyAvailable": claude_key,
             },
@@ -378,7 +451,9 @@ impl MachinePreferencesStore {
             current.revision
         } else {
             let available = match runtime {
-                "claude" => guard.claude_api_key_override.unwrap_or_else(|| non_empty_env("ANTHROPIC_API_KEY")),
+                "claude" => guard
+                    .claude_api_key_override
+                    .unwrap_or_else(|| guard.claude_key.is_some() || non_empty_env("ANTHROPIC_API_KEY")),
                 _ => guard.codex_api_key_override.unwrap_or(false),
             };
             if mode == RuntimeBillingMode::ApiKey && !available {
@@ -494,6 +569,11 @@ pub(crate) fn persist_private_json<T: Serialize>(path: &Path, data: &T) -> io::R
     }
     let bytes = serde_json::to_vec_pretty(data)
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+    write_private(path, &bytes)
+}
+
+/// Replaces a file that only the owner can read, all at once.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -506,7 +586,7 @@ pub(crate) fn persist_private_json<T: Serialize>(path: &Path, data: &T) -> io::R
     #[cfg(unix)]
     opts.mode(0o600);
     let mut file = opts.open(&tmp)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     #[cfg(unix)]
@@ -1610,6 +1690,35 @@ fn json_byte_len(v: &Value) -> usize {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_saved_claude_key_pays_until_the_subscription_is_back() {
+        use crate::secrets::SecretBytes;
+        let dir = TempDir::new().unwrap();
+        let store = MachinePreferencesStore::open(dir.path()).unwrap();
+        let billing = |store: &MachinePreferencesStore| store.runtime_billing_snapshot_json()["claude"]["mode"].clone();
+        assert_eq!((store.claude_key_in_use(), billing(&store)), (None, json!("subscription")));
+
+        store.save_claude_key(Some(SecretBytes::new(b"sk-ant-test".to_vec()))).unwrap();
+        let file = dir.path().join(CLAUDE_KEY_FILE);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let reopened = MachinePreferencesStore::open(dir.path()).unwrap();
+        for store in [&store, &reopened] {
+            assert_eq!((store.claude_key_in_use().as_deref(), billing(store)), (Some("sk-ant-test"), json!("api_key")));
+        }
+
+        // A person who chose the subscription does not pay with the key, until they sign in with it again.
+        store.handle_runtime_billing_set(&json!({ "op": RUNTIME_BILLING_SET, "runtime": "claude",
+            "mode": "subscription", "ifRevision": 0, "expiresAt": 2_000 }), 1_000).unwrap();
+        assert_eq!((store.claude_key_in_use(), billing(&store)), (None, json!("subscription")));
+        store.let_sign_in_decide(crate::protocol::RuntimeId::Claude).unwrap();
+        assert_eq!(store.claude_key_in_use().as_deref(), Some("sk-ant-test"));
+
+        store.save_claude_key(None).unwrap();
+        store.save_claude_key(None).unwrap();
+        assert!(!file.exists());
+        assert_eq!((store.claude_key_in_use(), billing(&store)), (None, json!("subscription")));
+    }
 
     #[test]
     fn test_machine_prefs_persistence_mode_and_snapshots() {

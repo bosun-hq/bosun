@@ -29,6 +29,8 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   too_large: "内容太长，请缩短后重试。",
   unsupported: "这台机器暂时不支持这个操作，请先更新那台机器上的 Bosun。",
   unsupported_op: "这台机器暂时不支持这个操作，请先更新那台机器上的 Bosun。",
+  sign_in_failed: "没能登录，请重试。如果还是不行，请在那台机器的终端里登录。",
+  no_environment_key: "在这台机器的环境变量里没有找到 API 密钥。请检查终端的配置文件，或者直接填写密钥。",
   // Someone or something else was first
   stale: "这个请求已经处理过或过期了，请查看最新内容。",
   stale_run: "当前没有正在运行的回复，请直接发送或加入队列。",

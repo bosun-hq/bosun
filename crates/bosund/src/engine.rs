@@ -669,6 +669,7 @@ pub async fn start_daemon(
         usage_scan_gate: Arc::new(tokio::sync::Mutex::new(())),
         usage_scan_due: Default::default(),
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
+        sign_in_command: Default::default(),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
         runtime_watch: Default::default(),
@@ -1637,6 +1638,7 @@ pub(crate) struct EngineShared {
     pub(crate) usage_scan_gate: Arc<tokio::sync::Mutex<()>>,
     usage_scan_due: std::sync::atomic::AtomicBool,
     pub(crate) agy_probe_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) sign_in_command: crate::runtimes::sign_in_command::SignInCommand,
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
     pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
     scratch_streams: ScratchStreams,
@@ -1807,8 +1809,14 @@ impl EngineShared {
             &crate::runtimes::sign_in::codex_auth_file(),
             self.permissions.path().parent(),
         );
+        if runtime.id == RuntimeId::Claude && runtime.installed && self.machine_prefs.claude_key_in_use().is_some() {
+            // The CLI itself does not know the key before it gets it with a process.
+            runtime.summary.login = LoginState::LoggedIn;
+            runtime.summary.api_key_auth = Some(true);
+            runtime.summary.account_count = Some(1);
+        }
         let key = runtime.summary.api_key_auth == Some(true)
-            || (runtime.id == RuntimeId::Claude && crate::runtimes::claude::api_key().is_some());
+            || (runtime.id == RuntimeId::Claude && self.machine_prefs.has_claude_key());
         self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
     }
 
@@ -7777,7 +7785,8 @@ impl EngineSession {
             if self.runtime_probe_override.is_none() {
                 shared.apply_sign_in(rt);
             }
-            if usage_allowed {
+            // A key has no plan. The numbers known are those of a subscription that it does not use.
+            if usage_allowed && rt.summary.api_key_auth != Some(true) {
                 let active_acct = active_accounts_snapshot.get(&rt.id).map(String::as_str);
                 if let Ok(Some(cached)) = shared.usage_store.load_quota(rt.id) {
                     if !cached.quota_groups.is_empty() {
@@ -10962,14 +10971,13 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
     }) else {
         return Answer::Failed(QuotaErrorReason::Failed);
     };
-    let claude_usage_allowed = shared
-        .config
-        .lock()
-        .unwrap()
-        .is_usage_allowed(RuntimeId::Claude);
+    let key = shared.machine_prefs.claude_key_in_use();
+    let usage_allowed = shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Claude);
+    // The CLI would tell the quota of the subscription, which the key does not use.
+    let claude_usage_allowed = usage_allowed && key.is_none();
     let mut changed = false;
     let mut models_saved = false;
-    let mut answer = Answer::NoQuota;
+    let mut answer = if usage_allowed && key.is_some() { Answer::NoPlan } else { Answer::NoQuota };
     // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
     // `models` in the same Claude CLI process, saving a full redundant CLI startup!
     if claude_usage_allowed {
@@ -11044,7 +11052,7 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
         }
     }
     if !models_saved {
-        if let Some(models) = probe_claude_models(&bin, CLAUDE_PROBE_TIMEOUT_SECS).await {
+        if let Some(models) = probe_claude_models(&bin, key, CLAUDE_PROBE_TIMEOUT_SECS).await {
             if !models.is_empty()
                 && shared
                     .usage_store
@@ -11557,6 +11565,7 @@ fn build_discovery_inventory_with_extras(
         "taskRefCopies": true,
         "taskIntegration": crate::task_integration::git_can_merge(),
         "threadFork": true,
+        "runtimeSignIn": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
         "taskPolicyPeerReset": true,
@@ -13663,6 +13672,11 @@ pub(crate) mod tests {
         assert_eq!(rbs["outcome"], "accepted");
         assert_eq!(rbs["disposition"], "applied");
         assert_eq!(rbs.as_object().unwrap().len(), 6);
+
+        // Only Codex signs in with ChatGPT.
+        let sign_in = json!({ "op": "runtime_sign_in", "runtime": "claude", "method": "chatgpt", "expiresAt": exp_30s });
+        let refused = call_client_cmd(&mut client, &bundle, &daemon, "cmd_rsi_1", sign_in).await;
+        assert_eq!((&refused["outcome"], &refused["reason"]), (&json!("rejected"), &json!("invalid")));
 
         // 6. runtime_update_checks_set (STRICT closed 6-key reply)
         let ruc = call_client_cmd(

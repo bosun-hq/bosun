@@ -105,6 +105,11 @@
 .set-quota > div { display: flex; flex-direction: column; gap: 6px; }
 .set-quota__track { height: 4px; border-radius: 999px; overflow: hidden; background: var(--fill); }
 .set-quota__track span { display: block; height: 100%; border-radius: inherit; }
+.set-sign-in { align-self: stretch; display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px; }
+.set-sign-in > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.set-sign-in > .set-sign-in__code { flex-direction: column; padding: 12px; border: 1px solid var(--hairline); border-radius: 12px; }
+.set-sign-in__code code { font-family: var(--font-mono); font-size: 20px; line-height: 28px; color: var(--title); user-select: text; }
+.set-sign-in__code > div { display: flex; flex-wrap: wrap; gap: 8px; }
 .set-command { align-self: stretch; display: flex; flex-direction: column; gap: 4px; padding-top: 12px; }
 .set-command > div { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); }
 .set-command code { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 14px; line-height: 20px; color: var(--body); user-select: text; overflow-wrap: anywhere; }

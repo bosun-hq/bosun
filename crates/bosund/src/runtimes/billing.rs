@@ -207,5 +207,11 @@ mod tests {
         refused(gate.admit(subscription("a")));
         events.clear_native_session("thr").unwrap();
         gate.admit(subscription("a")).unwrap();
+
+        // A new sign-in takes the choice back, so the conversation goes on with whoever pays now.
+        prefs.let_sign_in_decide(RuntimeId::Codex).unwrap();
+        assert_eq!(gate.chosen(), None);
+        assert!(matches!(gate.admit(Some(Payer { mode: RuntimeBillingMode::ApiKey, account: None })),
+            Err(AdapterError::SessionLost(..))));
     }
 }

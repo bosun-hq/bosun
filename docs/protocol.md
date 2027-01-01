@@ -1756,6 +1756,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `machine_remove` | `machine`, `expiresAt` | Authorizes revocation of that machine at the signing client's local enrollment controller (§5.13). Local client op, sensitive. |
 | `terminal_policy_set` | `mode` (`account`\|`disabled`), `ifRevision`, `expiresAt` | Saves the selected machine's terminal preference (§5.12). Client op, sensitive. |
 | `runtime_billing_set` | `runtime`, `mode`, `ifRevision`, `expiresAt` | Saves the selected machine's runtime billing preference (§5.14). Client op, sensitive. |
+| `runtime_sign_in` | `runtime`, `method`, `expiresAt`, `sealed` (with `api_key` only) | Signs Codex or Claude Code in on the machine (§5.19). Client op, sensitive. |
 | `runtime_update_checks_set` | `enabled`, `ifRevision`, `expiresAt` | Turns the selected machine's runtime CLI update checks on or off (§5.16). Client op, sensitive. |
 | `codex_reset_credit_details` | `account`, `expiresAt` | Reads the selected machine's current Codex reset-credit details (§5.15). Client op, sensitive. |
 | `read_ref` | `ref`, optional `range: [first,last]` | Reads an authorized reference at its source. The private result and access checks are in §5.5.1. |
@@ -1802,7 +1803,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `thread_link`, `thread_brief_set`, `project_ticket_set`, `project_ticket_close`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_integrate`, `task_stages_set`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `thread_link`, `thread_brief_set`, `project_ticket_set`, `project_ticket_close`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_integrate`, `task_stages_set`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_sign_in`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -2973,6 +2974,7 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
 - `terminal_policy_set` returns `accepted: applied` on a saved preference (§5.12). Its rejections are `expired`, `stale_revision`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op`, `unavailable` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, a transient pause with no result or acknowledgment (§5.1);
 - `runtime_update_checks_set` returns `accepted: applied` on a saved setting (§5.16), with no extra field. Its rejections are `invalid`, `expired`, `stale_revision`, `unavailable`, `not_client`, `missing_checkpoint`, `wrong_account`, `fork`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment;
 - `runtime_billing_set` returns `accepted: applied` on a saved runtime preference (§5.14). Its rejections are `expired`, `stale_revision`, `busy`, `unavailable`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment.
+- `runtime_sign_in` returns `accepted: applied` once the sign-in is saved (§5.19), with `signIn` for `chatgpt`. Its rejections are `invalid`, `expired`, `runtime_unavailable`, `no_environment_key`, `sign_in_failed`, `missing_checkpoint`, `fork`, `not_client`, `unsupported_op` and `internal_error`.
 - `codex_reset_credit_details` returns `accepted: applied` with `codexResetCredits` (§5.15). Only that successful op carries the field. Its rejections are `expired`, `invalid`, `unsupported_op`, `not_client`, `unavailable`, `busy`, `internal_error` and the authenticated identity outcomes above. `list_behind` remains transient (§5.1).
 - other operation-specific reasons as enumerated by the contract for that operation.
 
@@ -4852,7 +4854,8 @@ route to that credential:
 
 - Claude Code accepts `ANTHROPIC_API_KEY` from the writer's local
   operator-configured launch environment or from the provider's effective
-  user-scope settings outside registered checkouts.
+  user-scope settings outside registered checkouts, or the key that a
+  client saved for it (§5.19).
 - Codex accepts `OPENAI_API_KEY` or `CODEX_API_KEY` from that local
   operator-configured launch environment or the API-key entry selected
   by Codex from the native auth store for the effective `CODEX_HOME`.
@@ -5475,6 +5478,46 @@ machine gets the decision with its context.
 A machine that deleted the main chat rejects `project_context` and `project_decision` with `deleted`. When no
 other machine has the chat, the decision is dropped, and the agent's call fails with `deleted`. A machine that
 only deleted what a move left behind still answers `movedTo`. A decision that nobody took is dropped after 7 days.
+
+### 5.19 Signing a runtime in from a client
+
+A writer that advertises `runtimeSignIn: true` (§11.5) lets an active
+client sign Codex and Claude Code in:
+`{ op: "runtime_sign_in", ckpt, runtime, method, expiresAt, sealed? }`.
+The body is closed. `expiresAt` is in the future and at most 120 seconds
+ahead. The op is a client op and sensitive (§11.2).
+
+| `method` | `runtime` | Effect |
+|---|---|---|
+| `api_key` | `codex`, `claude` | Uses the key in `sealed`. |
+| `environment` | `codex`, `claude` | Uses `OPENAI_API_KEY` or `CODEX_API_KEY` for Codex and `ANTHROPIC_API_KEY` for Claude Code, from the writer's environment or the login shell of its user. Read once. Without one the answer is `no_environment_key`. |
+| `chatgpt` | `codex` | Starts Codex's sign-in with a device code. |
+| `subscription` | `claude` | Deletes the saved key. Claude Code runs on its own sign-in again. |
+
+`sealed` is a sealed box to the machine's box key with the canonical JSON
+`{ request, bind, value }`: `request` is the machine's device ID, `bind` is
+`"runtime_sign_in"` and `value` is the key, 1 to 4096 printable ASCII
+characters without spaces. It keeps the key out of every journal that holds
+the opened command. A client keeps the command out of its outbox. The key
+appears in no record, log line, inventory or answer. A key that is set in
+the environment is never used without this command or a choice under §5.14.
+
+**Codex** keeps the key itself, as after `codex login --with-api-key`. This
+replaces its earlier sign-in, also for the person's own terminal.
+**Claude Code** has no command that takes a key, so the writer keeps it in
+`claude-api-key` under `BOSUN_HOME`, mode 0600, and passes it as
+`ANTHROPIC_API_KEY` to the `claude` processes it starts. The subscription
+sign-in of Claude Code stays. Signing the machine out of the account
+deletes the file.
+
+For `chatgpt` the accepted answer carries
+`signIn: { url, code, expiresAt }`, with an `https` URL. The person enters
+the code there. The sign-in counts once Codex reports it, and the next
+inventory shows it. A later sign-in ends one that still waits.
+
+A sign-in takes back an earlier choice under §5.14, so the sign-in decides
+who pays. Idle processes of the runtime end at once and running ones after
+their turn. Neither runtime checks a key before the first message.
 
 ## 6. Multi-writer thread state (`meta`)
 
@@ -8138,12 +8181,12 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree or carrying `continues`, `thread_delete`, `thread_move`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `development_ports_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree or carrying `continues`, `thread_delete`, `thread_move`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `development_ports_set`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_sign_in`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
   - `meta` (§6) and `acct` (§6.1): an active client.
-  - Commands: an active device, limited by the per-operation rules of §5.2. Client ops, including `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `secret_*`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview` and `github.previewPage`, come only from an active client. Task ops are machine to machine.
+  - Commands: an active device, limited by the per-operation rules of §5.2. Client ops, including `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `secret_*`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_sign_in`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview` and `github.previewPage`, come only from an active client. Task ops are machine to machine.
   - What happens on revocation is in §11.9.
 - **Relay.** `dev` appends: the relay applies the same verification (no secret is needed) and answers `{ "t": "dev_appended", account, seq }` or `{ "t": "rejected", account, seq, code, head }`. The append path rejects `recovery_rotate` with `recovery_rotate_only` (§11.10.1). `{ "v": 0, "t": "devs", "account", "after": 0 }` returns up to one page (200) of entries with `seq > after`, in order, then `{ "t": "devs_end", account, after, count, next, more, head: { seq, hash } | null }`. Under send backpressure a page ends early with `more: true`; the client asks again from `next`. After the page with `more: false` the relay forwards new `dev` and `disc` messages of that account to the socket. Clients never rely on the relay's check.
 
@@ -8244,11 +8287,16 @@ The parent machine picks the child thread with the **target as writer** (`thread
   its first scan marks the inventory with literal `true`. Clients can offer
   these CLIs immediately. First-run setup waits to save preferences until
   the machine publishes the complete list and omits the flag.
+- **`runtimeSignIn`.** Literal `true` says that the writer applies
+  `runtime_sign_in` (§5.19). Clients offer the sign-in only then.
 - **`runtimes[].apiKeyAuth`.** A healthy Codex row can carry literal
   `true` when the native account probe explicitly reports API-key auth.
   Its subscription login remains `unknown`. The hint makes the runtime
   selectable without exposing a key, attributing a subscription or changing
   billing policy. A missing or failed probe never supplies the hint.
+  A healthy Claude Code row carries it while the key of §5.19 is in use.
+  Its login is then `logged_in`, also without a subscription, and the row
+  has no quota.
 - **`runtimes[].profiles`.** An entry may carry `profiles`, the
   native-mediated execution profiles (§5.3) the writer executes for that
   runtime now: `["dsh_native_default"]` on the `dsh` row,

@@ -28,6 +28,7 @@ const ACCOUNT_FILES: &[&str] = &[
     "relay-token",
     "terminal-access.json",
     "s3-storage.json",
+    crate::prs::CLAUDE_KEY_FILE,
     "app-ready.json",
     "bosund.pid",
     "bosund.sock",
@@ -182,7 +183,7 @@ fn daemon_pid(paths: &BosunPaths) -> Option<u32> {
 
 /// Credentials of an account that a running daemon has left. The daemon keeps its own files.
 pub(crate) fn remove_account_credentials(paths: &BosunPaths) {
-    for name in ["relay-token", "terminal-access.json", "s3-storage.json"] {
+    for name in ["relay-token", "terminal-access.json", "s3-storage.json", crate::prs::CLAUDE_KEY_FILE] {
         if let Err(err) = remove_file(&paths.home.join(name)) {
             tracing::error!(name, error = %err, "failed to remove a credential of the account");
         }
