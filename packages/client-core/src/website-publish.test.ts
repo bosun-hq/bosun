@@ -89,6 +89,10 @@ test("a site in the account of Bosun can be taken down, and one in the person's 
   expect(flow.flow()).toMatchObject({ step: "published", url: hosted.url });
   await flow.withdraw();
   expect(flow.flow()).toMatchObject({ step: "published", problem: expect.stringContaining("网络") });
+  const unknown = publishFlows(port({ preview: async () => hosted, withdraw: async () => { throw new ProtocolError("site_unknown", ""); } }).value, "thr_1", "art_1");
+  await unknown.start(item());
+  await unknown.withdraw();
+  expect(unknown.flow()).toMatchObject({ step: "published", problem: expect.stringContaining("仍能打开") });
   fail = false;
   await flow.withdraw();
   expect([calls, flow.flow().step]).toEqual([["withdraw d1"], "withdrawn"]);
@@ -99,6 +103,22 @@ test("a site in the account of Bosun can be taken down, and one in the person's 
   await other.confirm(item());
   await other.withdraw();
   expect([own.calls, other.flow().step]).toEqual([["preview", "publish d1"], "published"]);
+});
+
+test("the site of an earlier version can be taken down beside the new one", async () => {
+  let fail = true;
+  const { value, calls } = port({ preview: async () => ({ ...preview, earlier: [{ digest: "d0", url: "https://old-sun.here.now/" }] }), withdraw: async digest => {
+    if (fail) throw new ProtocolError("offline", "");
+    calls.push(`withdraw ${digest}`);
+  } });
+  const flow = publishFlows(value, "thr_1", "art_1");
+  await flow.start(item(2));
+  expect(await flow.withdrawEarlier("d0")).toContain("网络");
+  expect(flow.flow()).toMatchObject({ step: "confirm", preview: { earlier: [{ digest: "d0" }] } });
+  fail = false;
+  expect(await flow.withdrawEarlier("d0")).toBeUndefined();
+  expect(flow.flow()).toMatchObject({ step: "confirm", preview: { digest: "d1", earlier: [] } });
+  expect(calls).toEqual(["withdraw d0"]);
 });
 
 test("the desktop app does the work, and only where it says that it can", async () => {

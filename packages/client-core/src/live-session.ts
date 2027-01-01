@@ -6384,12 +6384,13 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
       let previewHtml: string | undefined;
       let previewText: string | undefined;
+      let site: ArtifactSite | undefined;
       if (isSite) {
         const compiled = await compileStaticSiteBundle(plaintext, {
           ...(data.entry ? { entry: data.entry } : {}),
         });
         previewHtml = compiled.html;
-        rememberSite(this.artifactSites, artKey, { version: data.version, archive: plaintext, entry: compiled.entry });
+        site = { version: data.version, archive: plaintext, entry: compiled.entry };
       } else if (isHtml) {
         previewHtml = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
       } else {
@@ -6404,6 +6405,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       if (!latestItem || latestItem.state !== "active" || latestItem.version !== data.version) {
         return;
       }
+      // Only now: a late answer for an older version does not push out the files of the newer one.
+      if (site) rememberSite(this.artifactSites, artKey, site);
       if (previewHtml !== undefined) {
         latestItem.previewHtml = previewHtml;
       } else if (previewText !== undefined) {

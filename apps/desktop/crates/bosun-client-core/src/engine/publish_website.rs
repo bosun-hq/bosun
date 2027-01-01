@@ -138,6 +138,7 @@ impl ClientEngine {
             Publisher::Bosun(service) => (service.preview(artifact, meta.version, files, skipped), &service.here),
         };
         preview.url = here.published(&preview.digest).map_err(refused)?;
+        preview.earlier = here.earlier(&preview.artifact, &preview.digest).map_err(refused)?;
         Ok((preview, meta.title))
     }
 

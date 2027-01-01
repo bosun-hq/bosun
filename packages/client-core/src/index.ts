@@ -98,7 +98,7 @@ export * from "./desktop-bridge.ts";
 export * from "./s3-storage.ts";
 export {
   credentialFormatOk, failureOf, phaseLabel, pressAction, PUBLISH_ACCESS_TEXT, publishFlows, publishOffered, publishSideEffect,
-  stale, totals, versionKey, type PublishController, type PublishFlow, type PublishPreview, type PublishProgress, type WebsitePublishPort,
+  stale, totals, versionKey, type EarlierSite, type PublishController, type PublishFlow, type PublishPreview, type PublishProgress, type WebsitePublishPort,
 } from "./models/website-publish.ts";
 export * from "./editors.ts";
 export * from "./native-history-consent.ts";

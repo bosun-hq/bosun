@@ -37,6 +37,13 @@ pub struct PublishFile {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// A site of the same artifact in the account of Bosun: of another version, or from before the person had a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EarlierSite {
+    pub digest: String,
+    pub url: String,
+}
+
 /// What the person confirms before anything leaves this computer.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +61,12 @@ pub struct PublishPreview {
     /// The address, when exactly this is on the web already.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Still public, and only this app can take them down.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<EarlierSite>,
+    /// Names the artifact, whatever its version.
+    #[serde(skip)]
+    pub(crate) artifact: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -270,7 +283,38 @@ impl HereNow<'_> {
             files,
             skipped,
             url: None,
+            earlier: Vec::new(),
+            artifact: b64u(&sha256(json!([artifact[0], artifact[1]]).to_string().as_bytes())),
         }
+    }
+
+    /// The digests that `artifact` went to the account of Bosun under. Some of them may be gone.
+    fn hosted(&self, artifact: &str) -> Result<Vec<String>, Code> {
+        let Some(bytes) = self.vault.get_bytes(&self.slot(&format!("hosted:{artifact}"))).map_err(|_| "local_storage")? else { return Ok(Vec::new()) };
+        serde_json::from_slice(&bytes).map_err(|_| "local_storage")
+    }
+
+    /// Keeps `digest` findable after the artifact got a new version.
+    pub(crate) fn remember(&self, artifact: &str, digest: &str) -> Result<(), Code> {
+        let mut known = self.hosted(artifact)?;
+        if known.iter().any(|one| one == digest) {
+            return Ok(());
+        }
+        known.retain(|one| !matches!(self.state(one), Ok(None)));
+        known.push(digest.to_owned());
+        let bytes = serde_json::to_vec(&known).map_err(|_| "local_storage")?;
+        self.vault.set_bytes(&self.slot(&format!("hosted:{artifact}")), &bytes).map_err(|_| "local_storage")
+    }
+
+    /// What else of `artifact` is public in the account of Bosun.
+    pub fn earlier(&self, artifact: &str, digest: &str) -> Result<Vec<EarlierSite>, Code> {
+        let mut sites = Vec::new();
+        for one in self.hosted(artifact)?.into_iter().filter(|one| one != digest) {
+            if let Some(url) = self.published(&one)? {
+                sites.push(EarlierSite { digest: one, url });
+            }
+        }
+        Ok(sites)
     }
 
     /// The address of what was published under this digest.

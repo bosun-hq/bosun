@@ -1,7 +1,7 @@
 import React, { useState, useSyncExternalStore } from "react";
 import {
   formatBytes, phaseLabel, pressAction, PUBLISH_ACCESS_TEXT, publishFlows, publishSideEffect, stale, totals, versionKey,
-  type ArtifactItem, type PublishController, type PublishFlow, type PublishPreview, type ThreadId, type WebsitePublishPort,
+  type ArtifactItem, type EarlierSite, type PublishController, type PublishFlow, type PublishPreview, type ThreadId, type WebsitePublishPort,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 import { Button, CopyButton, Modal, Spinner } from "./kit.tsx";
@@ -64,6 +64,30 @@ function Files({ preview }: { preview: PublishPreview }) {
         </p>
       )}
       <p className="publish-note">{publishSideEffect(preview)}</p>
+    </>
+  );
+}
+
+/** Public pages of other versions in the account of Bosun. Nobody can take them down anywhere else. */
+function EarlierSites({ controller, sites }: { controller: PublishController; sites: EarlierSite[] }) {
+  const [busy, setBusy] = useState<string>();
+  const [problem, setProblem] = useState<string>();
+  const withdraw = async (digest: string) => {
+    setBusy(digest);
+    setProblem(undefined);
+    setProblem(await controller.withdrawEarlier(digest));
+    setBusy(undefined);
+  };
+  return (
+    <>
+      {sites.length > 0 && <p className="publish-note">这个产物以前发布的版本还在网上，在 Bosun 的 here.now 账户里：</p>}
+      {sites.map(({ digest, url }) => (
+        <div key={digest} className="publish-link" data-testid="publish-earlier">
+          <code className="publish-url">{url}</code>
+          <Button testId="publish-earlier-withdraw" label="撤下" busyLabel="正在撤下…" variant="tertiary" compact busy={busy === digest} disabled={busy !== undefined} onClick={() => void withdraw(digest)} />
+        </div>
+      ))}
+      {problem && <p className="publish-failure" role="alert" data-testid="publish-earlier-error"><Icon name="alert" size={14} />网站还在。{problem}</p>}
     </>
   );
 }
@@ -145,6 +169,9 @@ function PublishDialog({ controller, item, onClose, onOpenSettings }: {
             : "撤下或删除站点需要在 here.now 上操作。"}</p>
           {flow.problem && <p className="publish-failure" role="alert" data-testid="publish-withdraw-error"><Icon name="alert" size={14} />网站还在。{flow.problem}</p>}
         </>
+      )}
+      {(flow.step === "confirm" || flow.step === "published") && flow.preview.earlier && (
+        <EarlierSites controller={controller} sites={flow.preview.earlier} />
       )}
       {flow.step === "withdrawing" && <p className="publish-state" role="status"><Spinner size={14} />正在撤下网站…</p>}
       {flow.step === "withdrawn" && <p data-testid="publish-withdrawn">原来的链接不再打开这个网站。产物本身仍在 Bosun 里。</p>}

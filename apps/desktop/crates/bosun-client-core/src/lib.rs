@@ -23,7 +23,7 @@ pub mod state;
 mod user_s3;
 mod website_publish;
 mod website_service;
-pub use website_publish::{PublishFile, PublishPreview, PublishProgress};
+pub use website_publish::{EarlierSite, PublishFile, PublishPreview, PublishProgress};
 
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{

@@ -91,6 +91,20 @@ describe("发布网站", () => {
     expect(websites.withdraw).toHaveBeenCalledWith("d1");
   });
 
+  it("shows the public page of an earlier version and takes it down", async () => {
+    const mine = port();
+    const websites = port({ preview: vi.fn(async (thread, artifact) => ({
+      ...await mine.preview(thread, artifact), earlier: [{ digest: "d0", url: "https://old-sun.here.now/" }],
+    })) });
+    render(pane(websites));
+    fireEvent.click(screen.getByTestId("artifact-publish"));
+    expect((await screen.findByTestId("publish-earlier")).textContent).toContain("https://old-sun.here.now/");
+    fireEvent.click(screen.getByTestId("publish-earlier-withdraw"));
+    await waitFor(() => expect(screen.queryByTestId("publish-earlier")).toBeNull());
+    expect(websites.withdraw).toHaveBeenCalledWith("d0");
+    expect(screen.getByTestId("publish-confirm")).toBeTruthy();
+  });
+
   it("says when the service has no websites, with another try first and a key only as a choice", async () => {
     const settings = vi.fn();
     let ready = false;

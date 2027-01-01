@@ -380,6 +380,49 @@ describe("what a device shows after a restart", () => {
     await expect(load()).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("生成它的电脑上也没有这个文件了") });
   });
 
+  test("a late answer for an older version of a site does not take the files of the newer one away", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    /** One `index.html` in a ustar archive. */
+    const site = (html: string) => {
+      const file = new TextEncoder().encode(html);
+      const tar = new Uint8Array(2048);
+      const put = (at: number, text: string) => tar.set(new TextEncoder().encode(text), at);
+      put(0, "index.html"); put(100, "0000644\0"); put(124, `${file.length.toString(8).padStart(11, "0")}\0`); put(148, "        "); put(156, "0"); put(257, "ustar\x0000");
+      put(148, `${tar.subarray(0, 512).reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0")}\0 `);
+      tar.set(file, 512);
+      return { tar, sealed: sealBlob(tar) };
+    };
+    const sites = [site("<h1>one"), site("<h1>two")];
+    const record = (version: number) => {
+      const { tar, sealed: { reference: { size, ...kept } } } = sites[version - 1]!;
+      return {
+        item: "art_site", kind: "artifact" as const,
+        data: { artifact: "art_site", version, state: "active", title: "Site", artifactKind: "site", entry: "index.html", files: 1, bytes: size, sha256: b64u(sha256(tar)), ...kept, replies: false, updatedAt: Date.now() } as RecordBody["data"],
+      };
+    };
+    let answerFirst: (() => void) | undefined;
+    h.fetchStorage = async url => {
+      const [first, second] = sites.map(one => one.sealed);
+      const body = (sealed: typeof first) => new Response(new Uint8Array(sealed!.ciphertext));
+      if (!url.includes(first!.reference.blob)) return body(second);
+      return await new Promise(resolve => { answerFirst = () => resolve(body(first)); });
+    };
+    for (const one of sites) h.blobs.set(one.sealed.reference.blob, one.sealed.ciphertext);
+    h.append(record(1));
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => h.items(session).includes("art_site"));
+    const late = session.loadArtifactPreview(h.thread, "art_site");
+    await until(() => answerFirst !== undefined);
+    h.publish(record(2));
+    await until(() => session.thread(h.thread)!.items.some(item => item.id === "art_site" && (item as { version?: number }).version === 2));
+    await session.loadArtifactPreview(h.thread, "art_site");
+    expect(session.artifactSite(h.thread, "art_site")?.version).toBe(2);
+    answerFirst!();
+    await late;
+    expect(session.artifactSite(h.thread, "art_site")?.version).toBe(2);
+  });
+
   test("a load that the connection ends says so, also when it is back before the load has failed", async () => {
     const { h, session, load } = await unreadableMarkdown();
     let end!: () => void;

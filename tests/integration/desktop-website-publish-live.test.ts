@@ -94,8 +94,13 @@ async function setUp({ websites = true } = {}) {
   await openApp();
   daemon.start();
   await until(() => app.connection() === "connected" && app.websiteChoice() !== undefined, 15_000, "the settings of the account");
-  // Pages stay here by themselves. The person can still publish one.
-  await app.setWebsiteChoice({ auto: false });
+  // Pages stay here by themselves. The person can still publish one. Until the account key has arrived, a change is refused
+  // as `offline`.
+  for (const end = Date.now() + 15_000; ; await Bun.sleep(50)) {
+    const code = await codeOf(app.setWebsiteChoice({ auto: false }));
+    if (code === "ok") break;
+    if (code !== "offline" || Date.now() > end) throw new Error(`the choice was refused: ${code}`);
+  }
   const kept = join(daemon.home, "websites.json");
   await until(() => existsSync(kept) && JSON.parse(readFileSync(kept, "utf8")).choice.auto === false, 10_000, "the choice on the machine");
   thread = await daemon.createThread(daemon.fx.client);
@@ -145,6 +150,25 @@ describe.skipIf(!ready)("publishing by hand from the Mac app", () => {
     expect(flow.flow().step).toBe("withdrawn");
     expect(hereNow.sites.size).toBe(0);
     expect(answers.join()).not.toContain(SERVER_KEY);
+  }, 90_000);
+
+  test("the page of an earlier version can still be taken down, also with a key of one's own by now", async () => {
+    await setUp();
+    const item = await shown();
+    const { digest } = await port().preview(thread, item);
+    const url = await port().publish(thread, item, digest);
+    await push("<h1>2", "--id", item.id);
+    const second = await shown(2);
+    const flow = publishFlows(port(), thread, item.id);
+    await flow.start(second);
+    expect(flow.flow()).toMatchObject({ step: "confirm", preview: { account: "bosun", earlier: [{ digest, url }] } });
+    flow.reset();
+    await app.setWebsiteChoice({ key: ACCOUNT_KEY });
+    await flow.start(second);
+    expect(flow.flow()).toMatchObject({ step: "confirm", preview: { account: "own", earlier: [{ digest, url }] } });
+    expect(await flow.withdrawEarlier(digest)).toBeUndefined();
+    expect(hereNow.sites.size).toBe(0);
+    expect((await port().preview(thread, second)).earlier).toBeUndefined();
   }, 90_000);
 
   test("a service without websites says so, and works once it has them", async () => {

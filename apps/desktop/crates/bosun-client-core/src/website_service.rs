@@ -137,7 +137,7 @@ impl WebsiteService<'_> {
     pub async fn publish(
         &self, preview: &PublishPreview, title: &str, goes_on: impl Fn() -> bool, progress: impl Fn(PublishProgress),
     ) -> Result<String, Code> {
-        let PublishPreview { digest, files, .. } = preview;
+        let PublishPreview { digest, files, artifact, .. } = preview;
         let total = files.len();
         if let Some(url) = self.here.published(digest)? {
             return Ok(url);
@@ -155,6 +155,7 @@ impl WebsiteService<'_> {
                 go()?;
                 progress(PublishProgress { phase: "creating", uploaded: 0, total });
                 let (mut site, version, links) = self.prepare(files, title, known.as_ref().map(|site| site.hosted.as_str())).await?;
+                self.here.remember(artifact, digest)?;
                 keep(&site)?;
                 let there = total - links.len();
                 for (sent, (at, url)) in links.into_iter().enumerate() {
@@ -204,8 +205,13 @@ impl WebsiteService<'_> {
     pub async fn withdraw(&self, digest: &str) -> Result<(), Code> {
         let Some(State::Hosted(site)) = self.here.state(digest)? else { return Ok(()) };
         let (status, reply) = self.call(DELETE, &json!({ "site": site.hosted })).await?;
-        let gone = (status == 404 && reply["code"] == "not_found") || ((200..300).contains(&status) && reply.is_object());
-        if gone { self.here.forget(digest) } else { Err(refused(status, &reply)) }
+        match status {
+            200..=299 if reply.is_object() => self.here.forget(digest),
+            // A site that is gone answers as deleted. This one is a name from before the service changed its key, and the page
+            // can still be public.
+            404 if reply["code"] == "not_found" => Err("site_unknown"),
+            _ => Err(refused(status, &reply)),
+        }
     }
 }
 
@@ -345,9 +351,43 @@ mod tests {
         state.lock().unwrap().answers.push_back(Some((502, "{}".into())));
         assert_eq!(service.withdraw(&preview.digest).await, Err("service_failed"));
         assert!(service.here.published(&preview.digest).unwrap().is_some());
+        // Nor when the service does not know its name any more: that says nothing about the page.
+        state.lock().unwrap().answers.push_back(Some((404, r#"{"code":"not_found"}"#.into())));
+        assert_eq!(service.withdraw(&preview.digest).await, Err("site_unknown"));
+        assert!(service.here.published(&preview.digest).unwrap().is_some());
         state.lock().unwrap().answers.push_back(json_answer(json!({ "deleted": true })));
         assert_eq!(service.withdraw(&preview.digest).await, Ok(()));
         assert_eq!(service.here.published(&preview.digest), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_site_of_an_earlier_version_can_still_be_found_and_taken_down() {
+        let (origin, state) = server().await;
+        let vault = MemoryCredentialStore::new();
+        let service = service(&vault, &origin, "acc");
+        let (first, second) = (page(&service, 1), page(&service, 2));
+        let earlier = |preview: &PublishPreview| {
+            let sites = service.here.earlier(&preview.artifact, &preview.digest).unwrap();
+            sites.into_iter().map(|site| (site.digest, site.url)).collect::<Vec<_>>()
+        };
+        for (preview, name) in [(&first, "one"), (&second, "two")] {
+            state.lock().unwrap().answers.extend([
+                json_answer(json!({ "site": format!("{name}.mac"), "version": "v1", "uploads": [] })),
+                json_answer(json!({ "url": format!("https://{name}.here.now/") })),
+            ]);
+            service.publish(preview, "t", || true, |_| {}).await.unwrap();
+        }
+        assert_eq!(earlier(&second), [(first.digest.clone(), "https://one.here.now/".to_owned())]);
+        // Also with a key of one's own by now. Another artifact has nothing to do with it.
+        let own = service.here.preview("synthetic-local-test-key", ["thr", "art", "sha"], 2, second.files.clone(), vec![]);
+        assert_eq!(earlier(&own).len(), 2);
+        assert_eq!(earlier(&service.preview(["thr", "other", "sha"], 1, second.files.clone(), vec![])), []);
+
+        state.lock().unwrap().answers.push_back(json_answer(json!({ "deleted": true })));
+        service.withdraw(&first.digest).await.unwrap();
+        assert_eq!(state.lock().unwrap().log.last().unwrap().1["site"], "one.mac");
+        assert_eq!(earlier(&second), []);
+        assert!(service.here.published(&second.digest).unwrap().is_some());
     }
 
     #[tokio::test]

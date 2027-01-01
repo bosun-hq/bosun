@@ -20,7 +20,10 @@ export interface PublishPreview {
   digest: string;
   /** The address, when exactly this is on the web already. */
   url?: string;
+  /** Other versions of the artifact that are still public in the account of Bosun. Only `withdraw` takes them down. */
+  earlier?: EarlierSite[];
 }
+export interface EarlierSite { digest: string; url: string }
 export interface PublishProgress { phase: "creating" | "uploading" | "finalizing"; uploaded: number; total: number }
 
 export const publishFailureMessages = {
@@ -28,6 +31,7 @@ export const publishFailureMessages = {
   device_refused: "Bosun 服务端没有认可这台设备。请确认账号仍登录、系统时间准确，然后重试。",
   service_unavailable: "Bosun 服务端还没有启用网站发布，这和你的密钥无关。可以稍后重试，也可以改用自己的 here.now API 密钥。",
   service_failed: "Bosun 服务端暂时没能完成发布，请稍后重试。",
+  site_unknown: "Bosun 服务端认不出这个网站，可能更换过 here.now 密钥。网页可能仍能打开，请联系服务端的管理员撤下。",
   rate_limited: "发布得太频繁了，请过一分钟再重试。",
   offline: "连不上 Bosun 服务端。请检查网络，然后重试。",
   settings_unread: "还没有读到账号的发布设置，无法确定用哪个 here.now 账户。请稍后重试，或更新 Bosun。",
@@ -124,6 +128,7 @@ export function nextAfter(code: PublishFailureCode): PublishNext {
       return "wait";
     case "unsupported_file":
     case "too_large":
+    case "site_unknown":
       return "none";
   }
 }
@@ -330,6 +335,19 @@ export function createPublishController(options: {
     }
   }
 
+  /** Takes down the site of another version, and answers why when it is still there. */
+  async function withdrawEarlier(digest: string): Promise<string | undefined> {
+    try {
+      await options.port.withdraw(digest);
+    } catch (error) {
+      return failureOf(error).message;
+    }
+    if ("preview" in flow && flow.preview?.earlier) {
+      set({ ...flow, preview: { ...flow.preview, earlier: flow.preview.earlier.filter(site => site.digest !== digest) } } as PublishFlow);
+    }
+    return undefined;
+  }
+
   return {
     flow: () => flow,
     subscribe(listener: (flow: PublishFlow) => void): () => void {
@@ -340,6 +358,7 @@ export function createPublishController(options: {
     confirm,
     clearUnknownCreate,
     withdraw,
+    withdrawEarlier,
     /** Closing a finished flow forgets it; a flow in progress is kept (the dialog only hides). */
     reset: () => send({ type: "reset" }),
   };
