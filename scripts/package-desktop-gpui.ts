@@ -13,6 +13,9 @@
  *   bun scripts/package-desktop-gpui.ts [--target macos|linux] [--out dist] [--api-origin https://...]
  *     [--cli-release-url https://...] [--cli-version 0.1.4-rc.7] [--bosun-cli-bin PATH]
  *     [--embed-bosun-cli | --no-embed-bosun-cli] [--dry-run] [--codesign [identity]]
+ *
+ * With --compile-only it stops after the Rust build. CI runs that beside the build of the daemon, and the packaging
+ * that follows finds the binary up to date. Give both the same --api-origin and --release-storage.
  */
 
 import {
@@ -437,7 +440,7 @@ export function parseArgs(
       releaseLabel = val;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun scripts/package-desktop-gpui.ts [--target macos|linux] [--out dist] [--api-origin https://...] [--cli-release-url https://...] [--cli-version 0.1.4-rc.7] [--bosun-cli-bin PATH] [--embed-bosun-cli|--no-embed-bosun-cli] [--version 0.1.4] [--build 60] [--channel rc] [--release-label 0.1.4-rc.7] [--release-storage] [--dry-run] [--codesign [identity]]",
+        "Usage: bun scripts/package-desktop-gpui.ts [--target macos|linux] [--out dist] [--api-origin https://...] [--cli-release-url https://...] [--cli-version 0.1.4-rc.7] [--bosun-cli-bin PATH] [--embed-bosun-cli|--no-embed-bosun-cli] [--version 0.1.4] [--build 60] [--channel rc] [--release-label 0.1.4-rc.7] [--release-storage] [--compile-only] [--dry-run] [--codesign [identity]]",
       );
       process.exit(0);
     }
@@ -627,11 +630,16 @@ async function runStep(
   }
 }
 
+/** Builds `bosun-desktop` as `packageDesktopGpui` does, without packaging it. */
+export async function compileDesktopGpui(opts: PackageOptions): Promise<void> {
+  await runStep(desktopCargoBuild(opts).argv, opts.repoRoot, opts.dryRun, buildStepEnv(opts).cargoEnv);
+}
+
 export async function packageDesktopGpui(opts: PackageOptions): Promise<string> {
-  const { argv: cargoArgv, binary: releaseBin } = desktopCargoBuild(opts);
+  const { binary: releaseBin } = desktopCargoBuild(opts);
   const webDistDir = join(opts.repoRoot, "apps", "web", "dist");
   const iconPng = resolveMacosIconPng(opts.repoRoot);
-  const { webEnv, cargoEnv } = buildStepEnv(opts);
+  const { webEnv } = buildStepEnv(opts);
 
   if (opts.bosunCliBin) {
     verifyDaemonBinary(opts.bosunCliBin);
@@ -646,12 +654,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
   );
 
   // 2. Build the native desktop binary (`bosun-desktop`) with matching build-time BOSUN_DEFAULT_API_ORIGIN.
-  await runStep(
-    cargoArgv,
-    opts.repoRoot,
-    opts.dryRun,
-    cargoEnv,
-  );
+  await compileDesktopGpui(opts);
 
   if (opts.target === "macos") {
     const appDir = join(opts.outDir, `${opts.appName}.app`);
@@ -795,6 +798,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
 
 if (import.meta.main) {
   const repoRoot = resolve(import.meta.dir, "..");
-  const opts = parseArgs(process.argv.slice(2), repoRoot);
-  await packageDesktopGpui(opts);
+  const args = process.argv.slice(2);
+  const opts = parseArgs(args.filter(arg => arg !== "--compile-only"), repoRoot);
+  await (args.includes("--compile-only") ? compileDesktopGpui(opts) : packageDesktopGpui(opts));
 }

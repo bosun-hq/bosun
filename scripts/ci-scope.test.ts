@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { bunTestFiles, type Lane, lanes, laneOfTest, selectLanes } from "./ci-scope";
+import { bunTestFiles, type Lane, lanes, laneOfTest, onlyBumps, selectLanes, versionFiles } from "./ci-scope";
 
 const root = resolve(import.meta.dir, "..");
 const all = Object.keys(lanes) as Lane[];
@@ -21,6 +21,51 @@ test("a change that may matter to every job runs every job", () => {
     expect(selectLanes([file, "apps/ios/project.yml"])).toEqual(all);
   }
   expect(selectLanes([])).toEqual(all);
+});
+
+test("a new version alone runs none of the long jobs", () => {
+  const release = [...versionFiles, "docs/release-notes.md"];
+  expect(selectLanes(release, versionFiles)).toEqual([]);
+  expect(selectLanes(release, versionFiles.filter(file => file !== "bun.lock"))).toEqual(all);
+  expect(selectLanes([...release, "apps/ios/project.yml"], versionFiles)).toEqual(["ios-app"]);
+
+  const diff = (...lines: string[]) => ["--- a/file", "+++ b/file", ...lines, ""].join("\n");
+  const bumps = (file: string, ...lines: string[]) => onlyBumps(diff(...lines), file, "1.2.3", "1.2.4");
+  const lock = "apps/desktop/Cargo.lock";
+  const own = ["@@ -7 +7 @@ name = \"bosun-desktop\"", "-version = \"1.2.3\"", "+version = \"1.2.4\""];
+  expect(bumps(lock, ...own)).toBe(true);
+  expect(bumps("apps/web/package.json", "@@ -4 +4 @@", "-  \"version\": \"1.2.3\",", "+  \"version\": \"1.2.4\",")).toBe(true);
+  const build = ["@@ -4,2 +4,2 @@", "-  \"version\": \"1.2.3\",", "-  \"build\": 1000,", "+  \"version\": \"1.2.4\",", "+  \"build\": 2000,"];
+  expect(bumps("apps/client/nsh.json", ...build)).toBe(true);
+  expect(bumps("apps/web/package.json", ...build)).toBe(false);
+  // A dependency that moves, comes or goes.
+  expect(bumps(lock, ...own, "@@ -20 +20 @@", "-version = \"0.4.0\"", "+version = \"0.4.1\"")).toBe(false);
+  expect(bumps(lock, ...own, "@@ -22 +22 @@", "-checksum = \"aa\"", "+checksum = \"bb\"")).toBe(false);
+  expect(bumps(lock, ...own, "@@ -30,0 +31 @@", "+ \"serde\",")).toBe(false);
+  expect(bumps("apps/web/package.json", "@@ -9 +9 @@", "-    \"react\": \"1.2.3\",", "+    \"react\": \"1.2.4\",")).toBe(false);
+  expect(bumps(lock)).toBe(false);
+});
+
+test("every version file has the same version", () => {
+  const { version } = JSON.parse(read("apps/client/nsh.json")) as { version: string };
+  const found: Record<string, string | undefined> = {};
+  for (const file of versionFiles) {
+    if (file === "bun.lock") {
+      for (const app of ["apps/bosund", "apps/web"]) {
+        found[`${file} ${app}`] = new RegExp(`"${app}": \\{\\s*"name": "[^"]+",\\s*"version": "([^"]+)"`).exec(read(file))?.[1];
+      }
+    } else if (file.endsWith(".json")) found[file] = (JSON.parse(read(file)) as { version: string }).version;
+    else {
+      const parsed = Bun.TOML.parse(read(file)) as {
+        workspace?: { package: { version: string } }; package: { name: string; version: string; source?: string }[] | { version: string };
+      };
+      // A package of the repository has no source in a lockfile.
+      if (Array.isArray(parsed.package)) {
+        for (const item of parsed.package) if (!item.source) found[`${file} ${item.name}`] = item.version;
+      } else found[file] = (parsed.workspace?.package ?? parsed.package).version;
+    }
+  }
+  expect(Object.entries(found).filter(([, value]) => value !== version)).toEqual([]);
 });
 
 test("every path in the rules exists", () => {

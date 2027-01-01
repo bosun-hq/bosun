@@ -6,7 +6,7 @@ name: macOS release candidate
 on:
   push:
     tags: ["rc/*"]
-  # Takes about 45 minutes, so pull requests do not run it. Start it by hand to check a change to the packaging.
+  # Takes 30 to 45 minutes, so pull requests do not run it. Start it by hand to check a change to the packaging.
   workflow_dispatch:
 
 permissions:
@@ -48,20 +48,27 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-darwin
           echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
-      - name: Build the daemon
+      - name: Build the daemon, and compile the desktop app beside it
         run: |
           set -euo pipefail
           mkdir -p dist/daemon dist/upload
+          # As in sign-macos-release.yml: the daemon keeps one core busy for most of its build.
+          bun scripts/package-desktop-gpui.ts --compile-only --target macos > "$RUNNER_TEMP/desktop.log" 2>&1 &
+          desktop=$!
           BOSUN_BUILD_COMMIT="$(git rev-parse HEAD)" \
             bun scripts/build-bosund.ts darwin-arm64 dist/daemon/bosun-darwin-arm64
           cp dist/daemon/bosun-darwin-arm64 dist/daemon/bosun
           tar -czf "dist/upload/bosun-$LABEL-darwin-arm64.tar.gz" -C dist/daemon bosun
+          compiled=0
+          wait "$desktop" || compiled=$?
+          cat "$RUNNER_TEMP/desktop.log"
+          (( compiled == 0 ))
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bosun-daemon-${{ env.LABEL }}-macos-arm64
           path: dist/upload/bosun-*-darwin-arm64.tar.gz
           if-no-files-found: error
-      - name: Build the desktop app with the daemon inside
+      - name: Package the desktop app with the daemon inside
         env:
           # Above the last release and below the next one: `build` in nsh.json grows by 1000 with each release.
           BUILD_NUMBER: ${{ github.run_number }}
