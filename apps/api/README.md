@@ -331,6 +331,37 @@ service, and the files go from the machines straight to here.now. The log has `w
 `website_failed` with the account and the name of the site. An account can publish 20 times in a minute. The reverse proxy should
 allow `POST` requests up to 1 MiB at `/v0/websites`, `/v0/websites/finalize` and `/v0/websites/delete`.
 
+### Cloud machines on Berth
+
+The service can make machines in Berth sandboxes for accounts that you name ([protocol §11.8.2](../../docs/protocol.md)). It is off without a token.
+
+1. In Berth, make a project for the sandboxes, and a machine token for it with `sandboxes:read` and `sandboxes:write` only. The installation must have the templates `bosun-claude-code` and `bosun-codex`, and must not limit the sandboxes of tokens as a demo does.
+2. Set `BOSUN_API_BERTH_TOKENS_FILE` to a mounted file (`BOSUN_API_BERTH_TOKENS` is also accepted):
+   `{"main": {"url": "https://berth.example.com", "token": "bmt_..."}}`
+3. Put the key `cloudMachines` in the Config of the project that the API runs in. Berth gives the API `BERTH_CONFIG_URL` and `BERTH_CONFIG_TOKEN`. Elsewhere set `BOSUN_API_CLOUD_CONFIG_FILE` to a JSON file with the same key at its top.
+
+```json
+{
+  "enabled": true,
+  "connections": {
+    "main": {
+      "url": "https://berth.example.com",
+      "org": "org_...",
+      "project": "prj_...",
+      "allowedAccounts": ["acct_..."],
+      "maxMachines": 10,
+      "memoryMb": 2048
+    }
+  }
+}
+```
+
+A change of the Config works within 15 seconds and needs no restart. Members of the Berth organization can read it, so it holds no secrets. A token is sent only to the address that is stored next to it, whatever the Config says. `maxMachines` counts all accounts of the connection together. Bosun and both agents need about 700 MB when idle, so give each machine at least 2048 MB.
+
+An account that is taken off the list no longer sees its machines. They are put to sleep within a few minutes and keep their disk. Without `cloudMachines` or the connection they are hidden too, and Berth stops each after an hour, because nobody renews it. Do not change the `org` or `project` of a connection that has machines.
+
+The log has `cloud_machine_created`, `cloud_machine_started`, `cloud_machine_stopped`, `cloud_machine_deleted`, `cloud_machine_failed` and `cloud_config`, without tokens, tickets or what the sandbox printed. The reverse proxy should allow `POST` requests at `/v0/cloud-machines` and `/v0/machine-sign-in/ticket`.
+
 ### Metadata retention
 
 Relays with attachment storage advertise `metaCompact`. Set `BOSUN_API_META_PRUNE=1`

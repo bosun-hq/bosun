@@ -9,7 +9,7 @@ import { CLOUD_AGENTS, type CloudAgent, type CloudMachinePatch, type CloudMachin
 /**
  * Machines that this server rents from Berth for the accounts that the operator allowed. Each is a sandbox with a volume, where
  * bosund and one agent run. Its bosund makes its own keys and signs in with a one-time ticket, and then an online client of the
- * account adds it like any other machine that signed in (protocol §11.8.1). The token of Berth stays here.
+ * account adds it like any other machine that signed in (protocol §11.8.1, §11.8.2). The token of Berth stays here.
  */
 export const CLOUD_MACHINES_PATH = "/v0/cloud-machines";
 

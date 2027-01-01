@@ -1,4 +1,4 @@
-/** Machines that the server rents for this account. Only accounts that its operator allowed have them (protocol §11.12). */
+/** Machines that the server rents for this account. Only accounts that its operator allowed have them (protocol §11.8.2). */
 export const CLOUD_MACHINES_PATH = "/v0/cloud-machines";
 
 export type CloudAgent = "claude" | "codex";
