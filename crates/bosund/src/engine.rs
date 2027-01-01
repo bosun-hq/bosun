@@ -11631,6 +11631,7 @@ fn build_discovery_inventory_with_extras(
         "taskIntegration": crate::task_integration::git_can_merge(),
         "threadFork": true,
         "runtimeSignIn": true,
+        "gatewayModels": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
         "taskPolicyPeerReset": true,

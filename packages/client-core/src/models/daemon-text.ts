@@ -33,6 +33,8 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   key_refused: "官方不接受这把密钥，没有保存。现在的登录不变。",
   key_unchecked: "那台机器没能向官方确认这把密钥，可能是网络或代理不通，也可能是官方暂时不处理请求。没有保存，现在的登录不变。",
   gateway_invalid: "地址或模型名不对。地址要用 https，只有本机和局域网的地址可以用 http。",
+  gateway_path_invalid: "模型列表的路径不对。请填以 / 开头的路径，或者同一个服务器上的完整地址。",
+  gateway_no_models: "这个路径没有返回模型列表。请检查路径，或者直接填写模型名。",
   gateway_unreachable: "那台机器连不上这个地址。请检查地址，以及那台机器的网络和代理。",
   gateway_refused_key: "这个地址不接受这把密钥。请检查密钥。",
   gateway_refused_request: "这个地址拒绝了请求。请检查第一个模型的名字，以及这把密钥能不能用它。",

@@ -281,6 +281,39 @@ export function RuntimeDetail({ source: data, machine, runtime: rt, now, onOpenU
   );
 }
 
+/** As many as a machine takes (§5.19). */
+const MAX_MODELS = 16;
+
+/** The models that a server lists. The first one chosen is the default. */
+function ModelChoice({ id, listed, chosen, disabled, onChange }: {
+  id: string; listed: readonly string[]; chosen: readonly string[]; disabled: boolean; onChange: (chosen: string[]) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const wanted = search.trim().toLowerCase();
+  const shown = listed.filter(model => model.toLowerCase().includes(wanted));
+  const full = chosen.length >= MAX_MODELS;
+  return (
+    <section className="set-models" data-testid={`runtime-models-listed:${id}`} aria-label="选择模型">
+      {listed.length > 10 && <Field id={`runtime-models-search:${id}`} label={`在 ${listed.length} 个模型里搜索`} value={search} onChange={setSearch} onSubmit={() => {}} />}
+      <div role="group" aria-label="可用的模型">
+        {shown.map(model => {
+          const at = chosen.indexOf(model);
+          return (
+            <label key={model}>
+              <input type="checkbox" checked={at >= 0} disabled={disabled || (full && at < 0)}
+                onChange={() => onChange(at >= 0 ? chosen.filter(name => name !== model) : [...chosen, model])} />
+              <span>{model}</span>
+              {at === 0 && <small>默认</small>}
+            </label>
+          );
+        })}
+        {shown.length === 0 && <small>没有匹配的模型</small>}
+      </div>
+      {full && <small>最多选择 {MAX_MODELS} 个模型。</small>}
+    </section>
+  );
+}
+
 const ADDRESSES = [{ id: "official", label: "官方地址" }, { id: "custom", label: "自定义地址" }] as const;
 
 /** Signs an agent in with an API key, for the vendor or for a server of the person's own, or back in with its subscription. */
@@ -290,7 +323,9 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
   const [key, setKey] = useState("");
   const [url, setUrl] = useState("");
   const [models, setModels] = useState("");
-  const [busy, setBusy] = useState<RuntimeSignIn["method"] | "test">();
+  const [path, setPath] = useState("");
+  const [listed, setListed] = useState<string[]>();
+  const [busy, setBusy] = useState<RuntimeSignIn["method"] | "test" | "list">();
   const [error, setError] = useState<string>();
   const [works, setWorks] = useState(false);
   const [waiting, setWaiting] = useState<RuntimeSignInCode>();
@@ -307,7 +342,22 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
     ...(rt.apiKeyHost && back.method !== "own" ? [{ method: "own" as const, label: `改回 ${label} 自己的登录` }] : []),
     ...(!withPlan && (withKey || back.method === "chatgpt") ? [back] : []),
   ];
-  const change = (set: (value: string) => void) => (value: string) => { set(value); setWorks(false); };
+  const lists = Boolean(source.gatewayModels && machine.supportsGatewayModels);
+  /** `elsewhere` is for what decides which list is read. */
+  const change = (set: (value: string) => void, elsewhere = false) => (value: string) => {
+    set(value);
+    setWorks(false);
+    if (elsewhere) setListed(undefined);
+  };
+  const list = async () => {
+    if (disabled || !typed || !url.trim()) return;
+    setBusy("list");
+    setError(undefined);
+    setListed(undefined);
+    try { setListed(await source.gatewayModels!(machine.id, rt.id, { key: typed, url: url.trim(), ...(path.trim() && { path: path.trim() }) })); }
+    catch (failure) { setError(failure instanceof Error && failure.message ? failure.message : "没能获取模型列表，请重试，或者直接填写模型名。"); }
+    finally { setBusy(undefined); }
+  };
   const signIn = async (how: RuntimeSignIn) => {
     const test = how.method === "custom" && how.test === true;
     setBusy(test ? "test" : how.method);
@@ -353,13 +403,22 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
       )}
       <DesktopSegGroup label="密钥用在哪个地址" testId={`runtime-address:${rt.id}`} value={address} options={ADDRESSES}
         onChange={id => { setAddress(id); setError(undefined); setWorks(false); }} />
+      {custom && <Field id={`runtime-url:${rt.id}`} label="地址" type="url" value={url} onChange={change(setUrl, true)} onSubmit={save} mono disabled={disabled}
+        placeholder={example} />}
+      <Field id={`runtime-key:${rt.id}`} label={withKey && !custom && !rt.apiKeyHost ? "换成另一把 API 密钥" : "API 密钥"} value={key} onChange={change(setKey, true)} onSubmit={save}
+        masked mono disabled={disabled} />
+      {custom && lists && <>
+        <Field id={`runtime-models-path:${rt.id}`} label="模型列表的路径，不填就用 /v1/models" type="url" value={path} onChange={change(setPath, true)} onSubmit={list} mono
+          disabled={disabled} placeholder="/v1/models" />
+        <div>
+          <Button testId={`runtime-models-list:${rt.id}`} label="获取模型列表" busyLabel="获取中…" compact busy={busy === "list"}
+            disabled={disabled || !typed || !url.trim()} onClick={list} />
+        </div>
+      </>}
       {custom && <>
-        <Field id={`runtime-url:${rt.id}`} label="地址" type="url" value={url} onChange={change(setUrl)} onSubmit={save} mono disabled={disabled}
-          placeholder={example} />
+        {listed && <ModelChoice id={rt.id} listed={listed} chosen={names} disabled={disabled} onChange={next => change(setModels)(next.join(", "))} />}
         <Field id={`runtime-models:${rt.id}`} label="模型名，用逗号隔开，第一个是默认模型" value={models} onChange={change(setModels)} onSubmit={save} mono disabled={disabled} />
       </>}
-      <Field id={`runtime-key:${rt.id}`} label={withKey && !custom && !rt.apiKeyHost ? "换成另一把 API 密钥" : "API 密钥"} value={key} onChange={change(setKey)} onSubmit={save}
-        masked mono disabled={disabled} />
       <div>
         <Button testId={`runtime-key-save:${rt.id}`} label={custom ? "使用这个地址" : "用这把密钥登录"} compact variant="primary"
           busy={busy === "api_key" || busy === "custom"} disabled={disabled || !ready} onClick={save} />

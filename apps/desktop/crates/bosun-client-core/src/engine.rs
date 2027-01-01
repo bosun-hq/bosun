@@ -12858,6 +12858,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "runtimeUpdateChecks",
     "runtimeBilling",
     "runtimeSignIn",
+    "gatewayModels",
     "developmentPorts",
     "terminalInstance",
     "terminalPolicy",
