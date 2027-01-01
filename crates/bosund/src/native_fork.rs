@@ -94,6 +94,7 @@ pub(crate) async fn prepare(shared: &EngineShared, import: &NativeImport, cwd: &
 /// The sessions belong to the signed-in account. A key must not take one over.
 fn uses_subscription(shared: &EngineShared, runtime: RuntimeId) -> bool {
     shared.machine_prefs.chosen_billing(runtime.as_str()) != Some(RuntimeBillingMode::ApiKey)
+        && shared.machine_prefs.key_in_use(runtime).is_none()
 }
 
 async fn prepare_codex(shared: &EngineShared, import: &NativeImport, cwd: &Path) -> Option<String> {

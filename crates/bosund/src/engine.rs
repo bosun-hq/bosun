@@ -524,6 +524,7 @@ pub async fn start_daemon(
             .unwrap_or_else(|_| ArtifactStore::in_memory()),
     );
     let machine_prefs = Arc::new(MachinePreferencesStore::open(&paths.home)?);
+    usage_store.follow_sign_ins(Arc::clone(&machine_prefs));
     machine_prefs.set_local_update_checks_off(cfg.update_checks_off());
     let usage_sources = Arc::new(UsageSourceStore::open(&paths.home)?);
     let user_s3 = Arc::new(DaemonUserS3Storage::new(
@@ -904,6 +905,11 @@ pub async fn start_daemon(
             *detach_shared.upgraded_account.lock().unwrap() = None;
             let _ = detach_shared.user_s3.set_config(None);
             detach_shared.websites.forget_account();
+            for runtime in [RuntimeId::Claude, RuntimeId::Codex] {
+                if let Err(err) = detach_shared.machine_prefs.save_key(runtime, None) {
+                    warn!(%runtime, error = %err, "failed to forget a key of the account");
+                }
+            }
             detach_shared.detach_notify.notify_one();
         }));
 
@@ -1809,15 +1815,18 @@ impl EngineShared {
             &crate::runtimes::sign_in::codex_auth_file(),
             self.permissions.path().parent(),
         );
-        if runtime.id == RuntimeId::Claude && runtime.installed && self.machine_prefs.claude_key_in_use().is_some() {
+        let prefs = &self.machine_prefs;
+        let codex_gateway = runtime.id == RuntimeId::Codex && prefs.gateway_in_use(RuntimeId::Codex).is_some();
+        if runtime.installed && (codex_gateway || (runtime.id == RuntimeId::Claude && prefs.claude_key_env().is_some())) {
             // The CLI itself does not know the key before it gets it with a process.
-            runtime.summary.login = LoginState::LoggedIn;
+            runtime.summary.login = if codex_gateway { LoginState::Unknown } else { LoginState::LoggedIn };
+            runtime.summary.login_probe_failed = None;
             runtime.summary.api_key_auth = Some(true);
             runtime.summary.account_count = Some(1);
         }
         let key = runtime.summary.api_key_auth == Some(true)
-            || (runtime.id == RuntimeId::Claude && self.machine_prefs.has_claude_key());
-        self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
+            || prefs.has_key(runtime.id);
+        prefs.set_api_key_available(runtime.id, runtime.installed && key);
     }
 
     pub(crate) fn create_runtime_adapter(
@@ -7868,6 +7877,7 @@ impl EngineSession {
         }
         crate::context_usage::describe(shared, &mut inventory);
         crate::quota::describe(shared, &mut inventory);
+        crate::runtimes::gateway::describe(shared, &mut inventory);
         shared.use_account_ids(self.route, &mut inventory);
         if self.left {
             inventory["leftAccount"] = json!(true);
@@ -10907,6 +10917,11 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
         .lock()
         .unwrap()
         .is_usage_allowed(RuntimeId::Codex);
+    if shared.machine_prefs.gateway_in_use(RuntimeId::Codex).is_some() {
+        // Its own sign-in has nothing to do with the gateway, which tells no quota.
+        shared.discovery_notify.notify_one();
+        return if codex_usage_allowed { Answer::NoPlan } else { Answer::NoQuota };
+    }
     let live = probe_codex_live_with_usage(&bin, CODEX_PROBE_TIMEOUT_SECS, codex_usage_allowed).await;
     let codex_usage_allowed = codex_usage_allowed
         && shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Codex);
@@ -10971,8 +10986,12 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
     }) else {
         return Answer::Failed(QuotaErrorReason::Failed);
     };
-    let key = shared.machine_prefs.claude_key_in_use();
+    let key = shared.machine_prefs.claude_key_env();
     let usage_allowed = shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Claude);
+    if shared.machine_prefs.gateway_in_use(RuntimeId::Claude).is_some() {
+        shared.discovery_notify.notify_one();
+        return if usage_allowed { Answer::NoPlan } else { Answer::NoQuota };
+    }
     // The CLI would tell the quota of the subscription, which the key does not use.
     let claude_usage_allowed = usage_allowed && key.is_none();
     let mut changed = false;

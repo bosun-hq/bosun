@@ -31,10 +31,18 @@ test("signs an agent in from the browser with a key that only the machine can re
   const plain = new TextDecoder().decode(openSealedBox(h.machine.box.secretKey, fromB64u(String(sealed))));
   expect(JSON.parse(plain)).toEqual({ request: machine, bind: "runtime_sign_in", value: "sk-ant-test" });
 
+  const gateway = { key: "sk-test", url: "https://gateway.example.com", models: ["big", "small"] };
+  await session.signInRuntime(machine, "codex", { method: "custom", ...gateway, test: true });
+  const { sealed: box, expiresAt: __, ...asked } = sent[1]!;
+  // The address is as secret as the key, so nobody on the way can send the key somewhere else.
+  expect(asked).toEqual({ op: "runtime_sign_in", runtime: "codex", method: "custom", test: true });
+  const opened = JSON.parse(new TextDecoder().decode(openSealedBox(h.machine.box.secretKey, fromB64u(String(box)))));
+  expect(JSON.parse(opened.value)).toEqual(gateway);
+
   const signIn = { url: "https://auth.openai.com/codex/device", code: "AB-12", expiresAt: 5 };
   reply = { ...reply, signIn };
   expect(await session.signInRuntime(machine, "codex", { method: "chatgpt" })).toEqual(signIn);
-  expect(sent[1]).not.toHaveProperty("sealed");
+  expect(sent[2]).not.toHaveProperty("sealed");
 
   reply = { outcome: "rejected", reason: "no_environment_key" };
   await expect(session.signInRuntime(machine, "codex", { method: "environment" })).rejects.toMatchObject({ code: "no_environment_key" });

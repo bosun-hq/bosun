@@ -28,7 +28,6 @@ const ACCOUNT_FILES: &[&str] = &[
     "relay-token",
     "terminal-access.json",
     "s3-storage.json",
-    crate::prs::CLAUDE_KEY_FILE,
     "app-ready.json",
     "bosund.pid",
     "bosund.sock",
@@ -183,10 +182,13 @@ fn daemon_pid(paths: &BosunPaths) -> Option<u32> {
 
 /// Credentials of an account that a running daemon has left. The daemon keeps its own files.
 pub(crate) fn remove_account_credentials(paths: &BosunPaths) {
-    for name in ["relay-token", "terminal-access.json", "s3-storage.json", crate::prs::CLAUDE_KEY_FILE] {
+    for name in ["relay-token", "terminal-access.json", "s3-storage.json"] {
         if let Err(err) = remove_file(&paths.home.join(name)) {
             tracing::error!(name, error = %err, "failed to remove a credential of the account");
         }
+    }
+    if let Err(err) = crate::prs::remove_saved_keys(&paths.home) {
+        tracing::error!(error = %err, "failed to remove the keys that runtimes are signed in with");
     }
 }
 
@@ -254,6 +256,7 @@ fn finish(paths: &BosunPaths) -> io::Result<()> {
         own_account = leave_account(paths, request.new_device)?;
     }
 
+    crate::prs::remove_saved_keys(&paths.home)?;
     let mut files: Vec<PathBuf> = ACCOUNT_FILES.iter().map(|name| paths.home.join(name)).collect();
     if erase || request.new_device {
         files.extend(DEVICE_FILES.iter().map(|name| paths.home.join(name)));

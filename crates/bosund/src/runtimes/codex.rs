@@ -35,7 +35,9 @@ use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::catalog::parse_codex_rate_limits;
 use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
-use crate::runtimes::billing::{codex_payer, BillingGate};
+use crate::prs::RuntimeBillingMode;
+use crate::runtimes::billing::{codex_payer, BillingGate, Payer};
+use crate::runtimes::gateway::{self, Gateway, SavedKey};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
@@ -2024,6 +2026,7 @@ impl CodexProcess {
         fallback_mode: PermissionMode,
         hooks: Arc<StdMutex<CodexHooks>>,
         group: &AgentGroup,
+        gateway: Option<&SavedKey>,
     ) -> Result<Self, AdapterError> {
         let extra_env = {
             let g = hooks.lock().unwrap_or_else(|e| e.into_inner());
@@ -2031,6 +2034,7 @@ impl CodexProcess {
         };
         let env = codex_launch_env_with_extra(&extra_env);
         let mut args = build_codex_app_server_args();
+        args.extend(gateway.map(|saved| saved.codex_args()).unwrap_or_default());
         let path = env.get("PATH").map_or("", String::as_str);
         #[cfg(unix)]
         let bun_path = bun_path::BunPath::new(cwd, path, &user_home());
@@ -2734,6 +2738,8 @@ struct CodexState {
     config: Option<RuntimeSessionConfig>,
     /// The model provider that Codex uses for this thread.
     provider: Option<String>,
+    /// What this app-server was started with.
+    gateway: Option<Gateway>,
 }
 
 /// Official `codex app-server` JSON-RPC 2.0 adapter with idle release + `thread/resume`,
@@ -2755,6 +2761,7 @@ impl CodexAdapter {
                 active_turn_id: None,
                 config: None,
                 provider: None,
+                gateway: None,
             }),
             hooks: Arc::new(StdMutex::new(CodexHooks::default())),
         }
@@ -2777,7 +2784,13 @@ impl CodexAdapter {
     /// Asks Codex who pays for the next message, and refuses it if that is not the right account.
     /// Returns the effective configuration, `Null` when Codex doesn't give it. Both are asked at once,
     /// because the message waits for them.
-    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, cwd: &str) -> Result<Value, AdapterError> {
+    async fn admit_payer(
+        &self, rpc: &CodexRpc, provider: Option<&str>, gateway: Option<&Gateway>, cwd: &str,
+    ) -> Result<Value, AdapterError> {
+        if gateway.is_some() && provider != Some(gateway::PROVIDER) {
+            // A thread stays with the provider it started with, so this one would still go to OpenAI.
+            return Err(AdapterError::SessionLost(RuntimeId::Codex, crate::runtimes::SessionLoss::ResumeFailed));
+        }
         let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
         let config = rpc.request_with_timeout(
             "config/read",
@@ -2785,7 +2798,7 @@ impl CodexAdapter {
             Duration::from_secs(2),
         );
         let account = async {
-            if gate.is_none() {
+            if gate.is_none() || gateway.is_some() {
                 return Value::Null;
             }
             rpc.request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
@@ -2798,7 +2811,11 @@ impl CodexAdapter {
             Value::Null
         });
         if let Some(gate) = gate {
-            gate.admit(codex_payer(&account, provider, &config))?;
+            let payer = match gateway {
+                Some(gateway) => Some(Payer { mode: RuntimeBillingMode::ApiKey, account: None, gateway: Some(gateway.url.clone()) }),
+                None => codex_payer(&account, provider, &config),
+            };
+            gate.admit(payer)?;
         }
         Ok(config)
     }
@@ -2874,6 +2891,9 @@ impl RuntimeAdapter for CodexAdapter {
             let (extras, mode_override) = self.snapshot_extras_and_mode();
             let effective_mode = mode_override.unwrap_or(config.mode);
 
+            let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
+            let saved = gate.and_then(|gate| gate.prefs.key_in_use(RuntimeId::Codex)).filter(|saved| saved.gateway.is_some());
+            let gateway = saved.as_ref().and_then(|saved| saved.gateway.clone());
             let proc = CodexProcess::spawn(
                 &binary,
                 &config.cwd,
@@ -2881,11 +2901,13 @@ impl RuntimeAdapter for CodexAdapter {
                 effective_mode,
                 Arc::clone(&self.hooks),
                 &self.group,
+                saved.as_deref(),
             )
             .await?;
             let hello = proc.initialize().await?;
             let mut reviewers = Reviewers::default();
-            if has_auto_review(&hello) {
+            // The check is a service of OpenAI.
+            if has_auto_review(&hello) && gateway.is_none() {
                 match proc.request_with_timeout("configRequirements/read", Value::Null, Duration::from_secs(3)).await {
                     Ok(answer) => reviewers = Reviewers::allowed_by(&answer),
                     Err(err) => warn!(error = %err, "Codex did not say what its organization allows"),
@@ -2972,7 +2994,8 @@ impl RuntimeAdapter for CodexAdapter {
                     "approvalsReviewer": "user",
                     "ephemeral": false,
                 });
-                if let Some(ref model) = config.model {
+                let model = gateway.as_ref().map(|gateway| gateway.model_for(config.model.as_deref()));
+                if let Some(model) = model.or_else(|| config.model.clone()) {
                     params["model"] = json!(model);
                 }
                 if let Some(ref instr) = developer_instructions {
@@ -3032,6 +3055,7 @@ impl RuntimeAdapter for CodexAdapter {
             st.thread_id = Some(native_tid.clone());
             st.config = Some(config);
             st.provider = provider;
+            st.gateway = gateway;
             Ok(native_tid)
         })
     }
@@ -3108,7 +3132,7 @@ impl RuntimeAdapter for CodexAdapter {
                 })?;
                 // `turn/start.summary` overrides the effective config, even for a resumed thread.
                 // Preserve provider-specific preferences and fall back to Codex's automatic summary.
-                let config = self.admit_payer(&proc.rpc, st.provider.as_deref(), &cwd_str).await?;
+                let config = self.admit_payer(&proc.rpc, st.provider.as_deref(), st.gateway.as_ref(), &cwd_str).await?;
                 let summary = codex_reasoning_summary(&config);
                 #[cfg(unix)]
                 if let Some(bun) = &proc.bun_path {
@@ -3119,7 +3143,8 @@ impl RuntimeAdapter for CodexAdapter {
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
                 proc.dispatches.fetch_add(1, Ordering::SeqCst);
                 proc.turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
-                *proc.turn_model.lock().unwrap_or_else(|e| e.into_inner()) = req.model.clone();
+                let model = st.gateway.as_ref().map(|gateway| gateway.model_for(req.model.as_deref())).or_else(|| req.model.clone());
+                *proc.turn_model.lock().unwrap_or_else(|e| e.into_inner()) = model.clone();
                 let interrupt_flag = Arc::clone(&proc.interrupt_requested);
                 let interrupted = Arc::clone(&proc.interrupted);
                 // Save the session before the turn runs, so it survives a daemon crash.
@@ -3144,15 +3169,18 @@ impl RuntimeAdapter for CodexAdapter {
                 if let Some(ref item) = extras.message_item {
                     params["clientUserMessageId"] = json!(item);
                 }
-                if let Some(ref model) = req.model {
+                if let Some(ref model) = model {
                     params["model"] = json!(model);
                 }
-                if let Some(effort) = extras.effort {
-                    params["effort"] = json!(model_effort_str(effort));
+                // Nobody knows which levels and tiers the models of a gateway have.
+                if st.gateway.is_none() {
+                    if let Some(effort) = extras.effort {
+                        params["effort"] = json!(model_effort_str(effort));
+                    }
+                    // The tier stays with the native thread, so name it even when fast mode is off.
+                    let fast = extras.fast == Some(true);
+                    params["serviceTier"] = json!(if fast { "priority" } else { "default" });
                 }
-                // The tier stays with the native thread, so name it even when fast mode is off.
-                let fast = extras.fast == Some(true);
-                params["serviceTier"] = json!(if fast { "priority" } else { "default" });
                 let rpc = Arc::clone(&proc.rpc);
                 let turn_error = Arc::clone(&proc.turn_error);
                 let start_res = match proc.request("turn/start", params).await {
@@ -3320,7 +3348,7 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
             // A stop must not wait for the answer, so the lock is not held during the request.
-            let (rpc, thread, turn, provider, cwd) = {
+            let (rpc, thread, turn, provider, gateway, cwd) = {
                 let st = self.state.lock().await;
                 let (Some(proc), Some(thread), Some(turn)) =
                     (st.process.as_ref(), st.thread_id.clone(), st.active_turn_id.clone())
@@ -3330,10 +3358,10 @@ impl RuntimeAdapter for CodexAdapter {
                 if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
                     return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
                 }
-                (Arc::clone(&proc.rpc), thread, turn, st.provider.clone(), st.config.as_ref().map(|c| c.cwd.clone()))
+                (Arc::clone(&proc.rpc), thread, turn, st.provider.clone(), st.gateway.clone(), st.config.as_ref().map(|c| c.cwd.clone()))
             };
             let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
-            self.admit_payer(&rpc, provider.as_deref(), &cwd).await?;
+            self.admit_payer(&rpc, provider.as_deref(), gateway.as_ref(), &cwd).await?;
             let result = rpc.request_with_timeout("turn/steer", json!({
                 "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
                 "input": codex_input(text, attachments),

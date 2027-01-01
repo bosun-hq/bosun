@@ -222,7 +222,7 @@ export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
 }
 
 function runtimeLine(rt: RuntimeSummary): string {
-  if (rt.apiKeyAuth) return "API 密钥授权";
+  if (rt.apiKeyAuth) return rt.apiKeyHost ? `自定义地址 ${rt.apiKeyHost}` : "API 密钥授权";
   const limit = rt.limits.find(row => row.limited || row.remaining !== null);
   if (!limit) return "就绪";
   return `${LIMIT_WINDOWS[limit.window]} ${limit.limited ? "已达上限" : `剩余 ${Math.round(limit.remaining! * 100)}%`}`;

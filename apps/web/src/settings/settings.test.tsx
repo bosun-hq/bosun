@@ -312,6 +312,36 @@ it("signs an agent in with a key, clears the field, and offers the way back", as
   expect(screen.getByTestId("runtime-sign-in:claude")).toHaveTextContent("现在使用订阅账号");
 });
 
+it("tries an address of one's own before it is used, and goes back to the agent's own sign-in", async () => {
+  const source = new DemoDataSource();
+  const machine = () => source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "codex"))!;
+  const signInRuntime = vi.spyOn(source, "signInRuntime");
+  const page = () => <RuntimesPage source={source} machine={{ ...machine() }} onSelectMachine={() => {}} />;
+  const { rerender } = render(page());
+  click("settings-runtime:codex");
+  fireEvent.click(screen.getByText("自定义地址"));
+  type("runtime-url:codex", "https://gateway.example.com/v1");
+  type("runtime-key:codex", "sk-test");
+  expect(screen.getByTestId("runtime-test:codex")).toBeDisabled();
+  type("runtime-models:codex", "big， small, big");
+  const typed = { method: "custom", key: "sk-test", url: "https://gateway.example.com/v1", models: ["big", "small"] };
+  await act(async () => click("runtime-test:codex"));
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", { ...typed, test: true });
+  expect(screen.getByTestId("runtime-test-passed:codex")).toHaveTextContent("big");
+  type("runtime-models:codex", "big small");
+  expect(screen.queryByTestId("runtime-test-passed:codex")).toBeNull();
+  expect(screen.getByTestId("runtime-key:codex")).toHaveValue("sk-test");
+
+  await act(async () => click("runtime-key-save:codex"));
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", typed);
+  rerender(page());
+  expect(screen.getByTestId("runtime-sign-in:codex")).toHaveTextContent("现在使用自定义地址 gateway.example.com");
+  expect(screen.getByTestId("runtime-key:codex")).toHaveValue("");
+  await act(async () => click("runtime-sign-in-own:codex"));
+  rerender(page());
+  expect(screen.getByTestId("runtime-sign-in:codex")).toHaveTextContent("现在使用订阅账号");
+});
+
 it("shows the code for a sign-in with ChatGPT, and no sign-in where the machine is too old", async () => {
   const source = new DemoDataSource();
   const machine = source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "codex"))!;

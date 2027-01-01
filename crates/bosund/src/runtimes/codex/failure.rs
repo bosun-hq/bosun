@@ -184,6 +184,10 @@ pub(super) async fn refine(rpc: &CodexRpc, error: AdapterError, resumes: bool) -
         return error;
     };
     let classified = classify(data, *code, Some(message));
+    // A thread of a gateway can't go on with another sign-in.
+    if resumes && data["type"] == "modelProviderNotConfigured" && data["modelProvider"] == super::gateway::PROVIDER {
+        return AdapterError::SessionLost(RuntimeId::Codex, SessionLoss::ResumeFailed);
+    }
     if resumes
         && !matches!(
             classified.failure.class,

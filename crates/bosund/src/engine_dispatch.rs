@@ -3162,6 +3162,10 @@ async fn handle_runtime_billing_set(
     };
     match shared.machine_prefs.set_runtime_billing(body, now_ms, busy) {
         Ok(_) => {
+            // An idle process may still use the gateway, or not use it yet.
+            if body["runtime"] == "codex" && shared.machine_prefs.has_key(RuntimeId::Codex) {
+                shared.supervisor.retire(RuntimeId::Codex).await;
+            }
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }

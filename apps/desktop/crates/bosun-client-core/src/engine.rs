@@ -12794,7 +12794,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "homeDirectory",
 ];
 
-const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];
+const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions", "apiKeyHost"];
 
 fn report_of(source: &Value, keys: &[&str]) -> Option<Value> {
     let found: serde_json::Map<String, Value> = keys

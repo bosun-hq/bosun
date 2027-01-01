@@ -12,6 +12,7 @@ pub mod claude;
 pub mod codex;
 pub mod discovery;
 mod effort_caps;
+pub(crate) mod gateway;
 pub(crate) mod sign_in;
 pub(crate) mod sign_in_command;
 pub(crate) mod watch;

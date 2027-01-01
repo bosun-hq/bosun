@@ -68,7 +68,7 @@ fn clean_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
     }
 }
 
-fn is_valid_model_id(id: &str) -> bool {
+pub(crate) fn is_valid_model_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && !id.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -782,8 +782,8 @@ fn normalize_claude_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
 
 /// Runs Claude Code in non-turn `stream-json` mode (without `--bare` so OAuth / Keychain
 /// subscription catalogs are readable while hooks, tools, MCP, and persistence stay disabled).
-/// `key` is the API key that Claude Code runs with, if it uses one.
-pub(crate) async fn probe_claude_models(binary: &Path, key: Option<String>, timeout_secs: u64) -> Option<Vec<RuntimeModel>> {
+/// `key` is what Claude Code gets to pay with an API key, if it uses one.
+pub(crate) async fn probe_claude_models(binary: &Path, key: Option<HashMap<String, String>>, timeout_secs: u64) -> Option<Vec<RuntimeModel>> {
     match tokio::time::timeout(
         Duration::from_secs(timeout_secs),
         probe_claude_models_inner(binary, key),
@@ -798,9 +798,9 @@ pub(crate) async fn probe_claude_models(binary: &Path, key: Option<String>, time
     }
 }
 
-async fn probe_claude_models_inner(binary: &Path, key: Option<String>) -> Option<Vec<RuntimeModel>> {
+async fn probe_claude_models_inner(binary: &Path, key: Option<HashMap<String, String>>) -> Option<Vec<RuntimeModel>> {
     let mut env_map = crate::runtimes::claude::claude_launch_env();
-    env_map.extend(key.map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
+    env_map.extend(key.into_iter().flatten());
     env_map.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), "false".to_owned());
     env_map.insert("CLAUDE_CODE_AUTO_CONNECT_IDE".to_owned(), "0".to_owned());
     env_map.insert(

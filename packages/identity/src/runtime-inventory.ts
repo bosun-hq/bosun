@@ -23,6 +23,9 @@ export interface RuntimeModel {
 
 /** What a runtime with an API key says about its login. Codex keeps `unknown`, since it has no subscription then. */
 const API_KEY_LOGIN: Partial<Record<typeof RUNTIME_IDS[number], RuntimeSummary["login"]>> = { codex: "unknown", claude: "logged_in" };
+/** The server that gets the key, from a report that says the runtime runs with one. */
+export const readApiKeyHost = (value: unknown): string | undefined =>
+  typeof value === "string" && /^[\w.:[\]-]{1,260}$/.test(value) ? value : undefined;
 const NO_RESET_MAX_AGE_MS = 15 * 60_000;
 
 export interface RuntimeLimitSummary {
@@ -71,6 +74,8 @@ export interface RuntimeSummary {
   login: "logged_in" | "logged_out" | "unknown";
   /** Runs with an API key. Grants no subscription, billing permission or quota. */
   apiKeyAuth?: true;
+  /** The server that gets the key instead of OpenAI or Anthropic: its name, and its port if it names one (§5.19). */
+  apiKeyHost?: string;
   /** A transient probe failure. Never a credential or permission to use the runtime. */
   loginProbeFailed?: true;
   nativeUsage?: { label: string; value: number; unit: "%" | "tokens" | "次"; at: number; resetAt?: number }[];
@@ -242,11 +247,14 @@ export function readRuntimeSummaries(raw: unknown, at?: number): RuntimeSummary[
     const quotaError = login === "logged_out" ? undefined : readRuntimeQuotaError(row.quotaError);
     const contextUsage = readContext(row.contextUsage);
     const update = readRuntimeUpdate(row.update, { id, version }, at);
+    const apiKeyHost = readApiKeyHost(row.apiKeyHost);
+    const withKey = row.login === API_KEY_LOGIN[id] && row.healthy === true && row.apiKeyAuth === true;
     return [{ id, version, login, accountCount: count, limits,
       ...(quotaGroups && quotaGroups.length > 0 && { quotaGroups }),
       ...(quotaError && { quotaError }),
       ...(row.quotaNone === true && login !== "logged_out" && { quotaNone: true as const }),
-      ...(row.login === API_KEY_LOGIN[id] && row.healthy === true && row.apiKeyAuth === true && { apiKeyAuth: true as const }),
+      ...(withKey && { apiKeyAuth: true as const }),
+      ...(withKey && apiKeyHost && { apiKeyHost }),
       // Codex says `unknown` too before anybody signed in. The others only say it when the machine could not find out,
       // and not all of them say so in a field of its own.
       ...(row.login === "unknown" && (id !== "codex" || (row.apiKeyAuth !== true && row.loginProbeFailed === true)) &&

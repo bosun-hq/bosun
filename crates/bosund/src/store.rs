@@ -1864,9 +1864,15 @@ pub struct UsageStore {
     conn: Mutex<Connection>,
     store_id: u64,
     usage_cache_gen: AtomicU64,
+    /// Says whether a runtime uses a gateway, whose models the person named.
+    sign_ins: std::sync::OnceLock<std::sync::Arc<crate::prs::MachinePreferencesStore>>,
 }
 
 impl UsageStore {
+    pub(crate) fn follow_sign_ins(&self, prefs: std::sync::Arc<crate::prs::MachinePreferencesStore>) {
+        let _ = self.sign_ins.set(prefs);
+    }
+
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         Self::init(conn)
@@ -1950,6 +1956,7 @@ impl UsageStore {
             conn: Mutex::new(conn),
             store_id: NEXT_USAGE_STORE_ID.fetch_add(1, Ordering::Relaxed),
             usage_cache_gen: AtomicU64::new(0),
+            sign_ins: Default::default(),
         })
     }
 
@@ -2182,6 +2189,9 @@ impl UsageStore {
         runtime: RuntimeId,
         expected_version: Option<&str>,
     ) -> Result<Option<Vec<RuntimeModel>>, StoreError> {
+        if let Some(gateway) = self.sign_ins.get().and_then(|prefs| prefs.gateway_in_use(runtime)) {
+            return Ok(Some(gateway.catalog()));
+        }
         let conn = self.conn.lock().unwrap();
         let row: Option<(String, String)> = conn
             .query_row(

@@ -3258,10 +3258,16 @@ export function deriveWebPushCekAndNonce(
     }
     const row = this.machinesList.find(m => m.id === machineId)?.runtimes.find(rt => rt.id === runtime);
     if (!row) return undefined;
-    const withKey = how.method !== "subscription";
+    if (how.method === "custom" && how.test) return undefined;
+    const withKey = how.method !== "own";
     row.login = withKey && runtime === "codex" ? "unknown" : "logged_in";
     if (withKey) Object.assign(row, { apiKeyAuth: true, limits: [], quotaGroups: undefined });
     else delete row.apiKeyAuth;
+    delete row.apiKeyHost;
+    if (how.method === "custom") {
+      row.apiKeyHost = how.url.replace(/^.*:\/\//, "").replace(/\/.*$/, "");
+      row.models = how.models.map((id, i) => ({ id, label: id, ...(i === 0 && { default: true }) }));
+    }
     this.emit({ type: "machines" });
     return undefined;
   }

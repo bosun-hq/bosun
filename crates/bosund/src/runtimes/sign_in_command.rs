@@ -1,6 +1,7 @@
-//! Signs Codex and Claude Code in from Bosun's settings (docs/protocol.md §5.19). Codex keeps the sign-in
-//! itself, as after `codex login`. Claude Code takes a key only from its environment, so Bosun keeps that one
-//! (`MachinePreferencesStore::save_claude_key`) next to the subscription sign-in, which stays as it is.
+//! Signs Codex and Claude Code in from Bosun's settings (docs/protocol.md §5.19). Codex keeps a sign-in at
+//! OpenAI itself, as after `codex login`. Claude Code takes a key only from its environment, so Bosun keeps that
+//! one, and the key of a gateway for either of them (`MachinePreferencesStore::save_key`). What the CLI itself is
+//! signed in with stays as it is.
 //! No error here carries a word of a CLI, which could quote the key.
 
 use std::path::Path;
@@ -22,6 +23,7 @@ use crate::protocol::RuntimeId;
 use crate::runtimes::catalog::{read_rpc_response, write_json_line};
 use crate::runtimes::codex::{codex_launch_env, CODEX_NO_TELEMETRY_ARGS};
 use crate::runtimes::discovery::find_runtime_binary;
+use crate::runtimes::gateway::Gateway;
 use crate::secrets::{open_value, run_login, SecretBytes};
 
 pub(crate) const RUNTIME_SIGN_IN: &str = "runtime_sign_in";
@@ -43,15 +45,19 @@ enum Method {
     Environment,
     /// Codex only. The key has replaced its subscription sign-in.
     ChatGpt,
-    /// Claude Code only. Its subscription sign-in is still there.
-    Subscription,
+    /// A gateway. With `test`, nothing is saved.
+    Custom { key: SecretBytes, gateway: Gateway, test: bool },
+    /// Back to what the CLI itself is signed in with, which is still there.
+    Own,
 }
 
 fn parse(body: &Value, identity: &DeviceIdentity, now: i64) -> Result<(RuntimeId, Method), &'static str> {
     let body = body.as_object().ok_or("invalid")?;
-    let with_key = body.get("method").and_then(Value::as_str) == Some("api_key");
+    let method = body.get("method").and_then(Value::as_str).ok_or("invalid")?;
     let known = |key: &String| {
-        ["op", "ckpt", "runtime", "method", "expiresAt"].contains(&key.as_str()) || (with_key && key == "sealed")
+        ["op", "ckpt", "runtime", "method", "expiresAt"].contains(&key.as_str())
+            || (["api_key", "custom"].contains(&method) && key == "sealed")
+            || (method == "custom" && key == "test")
     };
     let runtime = match body.get("runtime").and_then(Value::as_str) {
         Some("codex") => RuntimeId::Codex,
@@ -68,18 +74,37 @@ fn parse(body: &Value, identity: &DeviceIdentity, now: i64) -> Result<(RuntimeId
     if expires - now > MAX_TTL_MS {
         return Err("invalid");
     }
-    let method = match body.get("method").and_then(Value::as_str) {
-        Some("api_key") => {
-            let sealed = body.get("sealed").and_then(Value::as_str).ok_or("invalid")?;
-            let key = open_value(identity, sealed, &identity.device, RUNTIME_SIGN_IN).ok_or("invalid")?;
-            usable_key(key).map(Method::ApiKey).ok_or("invalid")?
+    let sealed = || {
+        let sealed = body.get("sealed").and_then(Value::as_str)?;
+        open_value(identity, sealed, &identity.device, RUNTIME_SIGN_IN)
+    };
+    let method = match method {
+        "api_key" => sealed().and_then(usable_key).map(Method::ApiKey).ok_or("invalid")?,
+        "custom" => {
+            let test = body.get("test").map_or(Some(false), Value::as_bool).ok_or("invalid")?;
+            let (key, gateway) = read_gateway(runtime, &sealed().ok_or("invalid")?)?;
+            Method::Custom { key, gateway, test }
         }
-        Some("environment") => Method::Environment,
-        Some("chatgpt") if runtime == RuntimeId::Codex => Method::ChatGpt,
-        Some("subscription") if runtime == RuntimeId::Claude => Method::Subscription,
+        "environment" => Method::Environment,
+        "chatgpt" if runtime == RuntimeId::Codex => Method::ChatGpt,
+        "own" => Method::Own,
         _ => return Err("invalid"),
     };
     Ok((runtime, method))
+}
+
+/// The address and the key are sealed together, so that nobody on the way can send the key somewhere else.
+fn read_gateway(runtime: RuntimeId, value: &SecretBytes) -> Result<(SecretBytes, Gateway), &'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Typed {
+        key: String,
+        url: String,
+        models: Value,
+    }
+    let typed: Typed = serde_json::from_slice(value.as_bytes()).map_err(|_| "invalid")?;
+    let key = usable_key(SecretBytes::new(typed.key.into_bytes())).ok_or("invalid")?;
+    Ok((key, Gateway::parse(runtime, &typed.url, &typed.models).ok_or("gateway_invalid")?))
 }
 
 /// Neither CLI checks a key before its first message. Codex even saves an empty one.
@@ -107,6 +132,17 @@ async fn environment_key(runtime: RuntimeId) -> Option<SecretBytes> {
 pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Map<String, Value>, &'static str> {
     let (runtime, method) = parse(body, &shared.identity, Utc::now().timestamp_millis())?;
     let binary = find_runtime_binary(runtime, &user_home()).ok_or("runtime_unavailable")?;
+    // A wrong address or model would only show in a conversation.
+    let method = match method {
+        Method::Custom { key, gateway, test } => {
+            let gateway = gateway.test(runtime, &key).await?;
+            if test {
+                return Ok(Map::new());
+            }
+            Method::Custom { key, gateway, test }
+        }
+        method => method,
+    };
     let mut waiting = shared.sign_in_command.0.lock().await;
     let key = match method {
         Method::ChatGpt => {
@@ -118,7 +154,10 @@ pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Ma
             let shared = Arc::clone(shared);
             let task = tokio::spawn(async move {
                 match tokio::time::timeout(CODE_LIFETIME, code.confirmed()).await {
-                    Ok(true) => drop(tokio::spawn(signed_in(shared, RuntimeId::Codex))),
+                    Ok(true) => match shared.machine_prefs.save_key(RuntimeId::Codex, None) {
+                        Ok(()) => drop(tokio::spawn(signed_in(shared, RuntimeId::Codex))),
+                        Err(err) => warn!(error = %err, "failed to leave the gateway of Codex"),
+                    },
                     _ => info!("a sign-in of Codex with ChatGPT was not finished"),
                 }
             });
@@ -127,20 +166,27 @@ pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Ma
             }
             return Ok(Map::from_iter([("signIn".to_owned(), answer)]));
         }
-        Method::ApiKey(key) => Some(key),
-        Method::Environment => Some(environment_key(runtime).await.ok_or("no_environment_key")?),
-        Method::Subscription => None,
+        Method::ApiKey(key) => Some((key, None)),
+        Method::Environment => Some((environment_key(runtime).await.ok_or("no_environment_key")?, None)),
+        Method::Custom { key, gateway, .. } => Some((key, Some(gateway))),
+        Method::Own => None,
     };
-    if runtime == RuntimeId::Claude {
-        shared.machine_prefs.save_claude_key(key).map_err(|err| {
-            warn!(error = %err, "failed to save the sign-in of Claude Code");
-            "sign_in_failed"
-        })?;
-    } else {
-        if !run_login(&binary, key.as_ref().ok_or("invalid")?.as_bytes()).await {
-            return Err("sign_in_failed");
+    let saved = match key {
+        // Codex keeps this one itself.
+        Some((key, None)) if runtime == RuntimeId::Codex => {
+            if !run_login(&binary, key.as_bytes()).await {
+                return Err("sign_in_failed");
+            }
+            None
         }
-        // A code that the person confirms later would replace the key.
+        key => key,
+    };
+    shared.machine_prefs.save_key(runtime, saved).map_err(|err| {
+        warn!(error = %err, %runtime, "failed to save a sign-in");
+        "sign_in_failed"
+    })?;
+    // A code that the person confirms later would replace this sign-in.
+    if runtime == RuntimeId::Codex {
         if let Some(earlier) = waiting.take() {
             earlier.abort();
         }
@@ -263,15 +309,45 @@ mod tests {
         }
         for (runtime, method, expected) in [
             ("claude", "environment", None),
-            ("claude", "subscription", None),
+            ("claude", "own", None),
+            ("codex", "own", None),
             ("claude", "chatgpt", Some("invalid")),
-            ("codex", "subscription", Some("invalid")),
+            ("codex", "custom", Some("invalid")),
             ("agy", "environment", Some("invalid")),
         ] {
             let mut body = command(method, None, 2_000);
             body["runtime"] = json!(runtime);
             assert_eq!(refusal(&body), expected, "{runtime} {method}");
         }
+    }
+
+    #[test]
+    fn the_address_of_a_gateway_comes_sealed_with_its_key() {
+        let me = crate::crypto::create_device(DeviceRole::Machine);
+        let command = |value: Value, test: Value| {
+            let mut body = json!({ "op": RUNTIME_SIGN_IN, "runtime": "claude", "method": "custom", "expiresAt": 2_000,
+                "sealed": sealed(&me, &me.device, RUNTIME_SIGN_IN, &value.to_string()) });
+            if !test.is_null() {
+                body["test"] = test;
+            }
+            parse(&body, &me, 1_000)
+        };
+        let good = json!({ "key": KEY, "url": "https://example.com/v1", "models": ["m"] });
+        for (asked, expected) in [(json!(null), false), (json!(true), true)] {
+            let Ok((RuntimeId::Claude, Method::Custom { key, gateway, test })) = command(good.clone(), asked) else { panic!() };
+            assert_eq!((key.as_bytes(), gateway.url.as_str(), test), (KEY.as_bytes(), "https://example.com", expected));
+        }
+        for (field, value, expected) in [
+            ("url", json!("http://example.com"), "gateway_invalid"),
+            ("models", json!([]), "gateway_invalid"),
+            ("key", json!("a b"), "invalid"),
+            ("other", json!(1), "invalid"),
+        ] {
+            let mut wrong = good.clone();
+            wrong[field] = value;
+            assert_eq!(command(wrong, json!(null)).err(), Some(expected), "{field}");
+        }
+        assert_eq!(command(good, json!("yes")).err(), Some("invalid"));
     }
 
     #[cfg(unix)]

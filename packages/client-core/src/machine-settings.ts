@@ -25,13 +25,25 @@ export const MACHINE_CHANGE_TTL_MS = 30_000;
 /** A machine starts the CLI for a sign-in, and may ask its login shell for a key first. */
 export const RUNTIME_SIGN_IN_TIMEOUT_MS = 60_000;
 
-/** `subscription` is for Claude Code, whose own sign-in stays while it uses a key. Codex has to sign in to ChatGPT again. */
-export type RuntimeSignIn = { method: "api_key"; key: string } | { method: "environment" | "chatgpt" | "subscription" };
+/**
+ * `custom` is a server of the person's own. The first model is the default. With `test`, the machine only tries it out.
+ * `own` goes back to what the CLI itself is signed in with. A key for OpenAI replaces that, so Codex then needs `chatgpt`.
+ */
+export type RuntimeSignIn =
+  | { method: "api_key"; key: string }
+  | { method: "custom"; key: string; url: string; models: readonly string[]; test?: true }
+  | { method: "environment" | "chatgpt" | "own" };
 export interface RuntimeSignInCode { url: string; code: string; expiresAt: number }
 
-/** Without the key, which each client seals to the machine in its own way. */
-export const runtimeSignInCommand = (runtime: RuntimeId, { method }: RuntimeSignIn) =>
-  ({ op: RUNTIME_SIGN_IN, runtime, method, expiresAt: Date.now() + RUNTIME_SIGN_IN_TIMEOUT_MS });
+/** Without the secret, which each client seals to the machine in its own way. */
+export const runtimeSignInCommand = (runtime: RuntimeId, how: RuntimeSignIn) =>
+  ({ op: RUNTIME_SIGN_IN, runtime, method: how.method, expiresAt: Date.now() + RUNTIME_SIGN_IN_TIMEOUT_MS,
+    ...(how.method === "custom" && how.test && { test: true }) });
+
+/** What only the machine may read. The address is part of it, so that nobody can point the key somewhere else. */
+export const runtimeSignInSecret = (how: RuntimeSignIn): string | undefined =>
+  how.method === "api_key" ? how.key
+    : how.method === "custom" ? JSON.stringify({ key: how.key, url: how.url, models: how.models }) : undefined;
 
 export function readRuntimeSignInCode(answer: Readonly<Record<string, unknown>>): RuntimeSignInCode | undefined {
   if (answer.signIn === undefined) return undefined;

@@ -243,7 +243,7 @@ import type {
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
-import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, RUNTIME_SIGN_IN_TIMEOUT_MS, runtimeSignInCommand, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, RUNTIME_SIGN_IN_TIMEOUT_MS, runtimeSignInCommand, runtimeSignInSecret, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { stampReplacements, type ReplacementChanges } from "./models/machine-roster.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
@@ -5864,8 +5864,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     this.onlineMachine(machineId);
     const command = runtimeSignInCommand(runtime, how);
     const { box } = this.list.requireActive(machineId, "machine");
-    const sealed = how.method === "api_key"
-      && b64u(sealBox(box, canonicalBytes({ request: machineId, bind: command.op, value: how.key })));
+    const value = runtimeSignInSecret(how);
+    const sealed = value && b64u(sealBox(box, canonicalBytes({ request: machineId, bind: command.op, value })));
     return readRuntimeSignInCode(await this.directoryCommand(
       machineId, { ...command, ...(sealed && { sealed }) }, RUNTIME_SIGN_IN_TIMEOUT_MS,
     ));
