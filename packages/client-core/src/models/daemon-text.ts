@@ -30,6 +30,8 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   unsupported: "这台机器暂时不支持这个操作，请先更新那台机器上的 Bosun。",
   unsupported_op: "这台机器暂时不支持这个操作，请先更新那台机器上的 Bosun。",
   sign_in_failed: "没能登录，请重试。如果还是不行，请在那台机器的终端里登录。",
+  key_refused: "官方不接受这把密钥，没有保存。现在的登录不变。",
+  key_unchecked: "那台机器没能向官方确认这把密钥，可能是网络或代理不通，也可能是官方暂时不处理请求。没有保存，现在的登录不变。",
   gateway_invalid: "地址或模型名不对。地址要用 https，只有本机和局域网的地址可以用 http。",
   gateway_unreachable: "那台机器连不上这个地址。请检查地址，以及那台机器的网络和代理。",
   gateway_refused_key: "这个地址不接受这把密钥。请检查密钥。",

@@ -393,7 +393,7 @@ function UsageNotes({ source, data, tab, error }: {
   tab: UsageViewTab;
   error: string | null;
 }) {
-  const notes = [...((tab === "limits" && data.limitNotes) || []), ...(data.capabilities?.notes ?? []), ...((tab === "cost" && data.capabilities?.costNotes) || [])];
+  const notes = [...(tab !== "limits" && data.accountNote ? [data.accountNote] : []), ...((tab === "limits" && data.limitNotes) || []), ...(data.capabilities?.notes ?? []), ...((tab === "cost" && data.capabilities?.costNotes) || [])];
   const consent = source.allowUsage ? data.consent ?? [] : [];
   if (notes.length === 0 && consent.length === 0 && !error) return null;
   return (

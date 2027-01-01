@@ -2979,7 +2979,7 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
 - `terminal_policy_set` returns `accepted: applied` on a saved preference (§5.12). Its rejections are `expired`, `stale_revision`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op`, `unavailable` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, a transient pause with no result or acknowledgment (§5.1);
 - `runtime_update_checks_set` returns `accepted: applied` on a saved setting (§5.16), with no extra field. Its rejections are `invalid`, `expired`, `stale_revision`, `unavailable`, `not_client`, `missing_checkpoint`, `wrong_account`, `fork`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment;
 - `runtime_billing_set` returns `accepted: applied` on a saved runtime preference (§5.14). Its rejections are `expired`, `stale_revision`, `busy`, `unavailable`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment.
-- `runtime_sign_in` returns `accepted: applied` once the sign-in is saved (§5.19), with `signIn` for `chatgpt`. Its rejections are `invalid`, `expired`, `runtime_unavailable`, `no_environment_key`, `sign_in_failed`, `gateway_invalid`, `gateway_unreachable`, `gateway_refused_key`, `gateway_refused_request`, `gateway_incompatible`, `gateway_busy`, `missing_checkpoint`, `fork`, `not_client`, `unsupported_op` and `internal_error`.
+- `runtime_sign_in` returns `accepted: applied` once the sign-in is saved (§5.19), with `signIn` for `chatgpt`. Its rejections are `invalid`, `expired`, `runtime_unavailable`, `no_environment_key`, `key_refused`, `key_unchecked`, `sign_in_failed`, `gateway_invalid`, `gateway_unreachable`, `gateway_refused_key`, `gateway_refused_request`, `gateway_incompatible`, `gateway_busy`, `missing_checkpoint`, `fork`, `not_client`, `unsupported_op` and `internal_error`.
 - `codex_reset_credit_details` returns `accepted: applied` with `codexResetCredits` (§5.15). Only that successful op carries the field. Its rejections are `expired`, `invalid`, `unsupported_op`, `not_client`, `unavailable`, `busy`, `internal_error` and the authenticated identity outcomes above. `list_behind` remains transient (§5.1).
 - other operation-specific reasons as enumerated by the contract for that operation.
 
@@ -5514,7 +5514,9 @@ appears in no record, log line, inventory or answer. A key that is set in
 the environment is never used without this command or a choice under §5.14.
 
 **Codex** keeps the key itself, as after `codex login --with-api-key`. This
-replaces its earlier sign-in, also for the person's own terminal.
+replaces its earlier sign-in, also for the person's own terminal, so a client
+asks the person first. If Codex or the writer then fails to save, the writer
+puts back the `auth.json` of before.
 **Claude Code** has no command that takes a key, so the writer keeps it in
 `claude-sign-in.json` under `BOSUN_HOME`, mode 0600, and passes it as
 `ANTHROPIC_API_KEY` to the `claude` processes it starts, which then ignore
@@ -5529,7 +5531,18 @@ inventory shows it. A later sign-in ends one that still waits.
 
 A sign-in takes back an earlier choice under §5.14, so the sign-in decides
 who pays. Idle processes of the runtime end at once and running ones after
-their turn. Neither runtime checks a key before the first message.
+their turn.
+
+Neither runtime checks a key before its first message. So for `api_key` and
+`environment` the writer first asks `https://api.openai.com/v1/models` or
+`https://api.anthropic.com/v1/models` with the key, which costs nothing. An
+answer of 401 is `key_refused`. Without a clear answer it is `key_unchecked`.
+Both leave the sign-in as it is. A restricted key of OpenAI that may not list
+models is taken. The check does not tell whether the key has credit.
+
+The logs of Claude Code do not say what paid for a request. Usage by a key may
+therefore count under the account of its subscription sign-in (§11.5.1), and
+clients say so where they show one account.
 
 **Gateways.** `custom` sends the requests of the runtime to a server of the
 person's own. For Claude Code it must speak the Messages API of Anthropic,

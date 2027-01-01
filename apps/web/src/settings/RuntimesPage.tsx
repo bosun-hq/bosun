@@ -4,7 +4,7 @@ import {
   runtimeSetup, runtimeUpdateRow, updateAgo, updateChecksState, VISIBLE_RUNTIMES, visibleMachineRuntimes,
   type BosunDataSource, type Machine, type RuntimeId, type RuntimeSignIn, type RuntimeSignInCode, type RuntimeSummary,
 } from "@bosun/client-core";
-import { Button, CopyButton, ErrorLine, Field, Toggle } from "../components/kit.tsx";
+import { Bullets, Button, CopyButton, ErrorLine, Field, Modal, Toggle } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { useStoredState } from "../components/useStoredState.ts";
@@ -285,7 +285,7 @@ const ADDRESSES = [{ id: "official", label: "官方地址" }, { id: "custom", la
 
 /** Signs an agent in with an API key, for the vendor or for a server of the person's own, or back in with its subscription. */
 function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; machine: Machine; runtime: RuntimeSummary }) {
-  const { variable, key: facts, custom: customFacts, address: example, back } = runtimeSetup(rt.id).settingsSignIn!;
+  const { variable, key: facts, replaces, custom: customFacts, address: example, back } = runtimeSetup(rt.id).settingsSignIn!;
   const [address, setAddress] = useState<typeof ADDRESSES[number]["id"]>(rt.apiKeyHost ? "custom" : "official");
   const [key, setKey] = useState("");
   const [url, setUrl] = useState("");
@@ -294,6 +294,7 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
   const [error, setError] = useState<string>();
   const [works, setWorks] = useState(false);
   const [waiting, setWaiting] = useState<RuntimeSignInCode>();
+  const [asked, setAsked] = useState<RuntimeSignIn>();
   const { label } = runtimeMeta(rt.id);
   const withKey = rt.apiKeyAuth === true;
   const withPlan = !withKey && rt.login === "logged_in";
@@ -320,9 +321,15 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
     } catch (failure) { setError(failure instanceof Error && failure.message ? failure.message : "没能登录，请重试。"); }
     finally { setBusy(undefined); }
   };
+  /** Asks first, if the key takes the place of a sign-in that the person's terminal uses too. */
+  const useKey = (how: RuntimeSignIn) => {
+    if (replaces && (withKey || rt.login !== "logged_out")) setAsked(how);
+    else void signIn(how);
+  };
   const submit = (test = false) => {
     if (!ready || disabled) return;
-    void signIn(custom ? { method: "custom", key: typed, url: url.trim(), models: names, ...(test && { test: true as const }) } : { method: "api_key", key: typed });
+    if (!custom) return useKey({ method: "api_key", key: typed });
+    void signIn({ method: "custom", key: typed, url: url.trim(), models: names, ...(test && { test: true as const }) });
   };
   const save = () => submit();
   return (
@@ -359,14 +366,28 @@ function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; mac
         {custom
           ? <Button testId={`runtime-test:${rt.id}`} label="测试连接" busyLabel="测试中…" compact busy={busy === "test"} disabled={disabled || !ready} onClick={() => submit(true)} />
           : <Button testId={`runtime-key-environment:${rt.id}`} label="使用环境变量里的密钥" compact busy={busy === "environment"}
-              disabled={disabled} onClick={() => signIn({ method: "environment" })} />}
+              disabled={disabled} onClick={() => useKey({ method: "environment" })} />}
       </div>
       {error && <ErrorLine testId={`runtime-sign-in-error:${rt.id}`}>{error}</ErrorLine>}
       {works && <small role="status" data-testid={`runtime-test-passed:${rt.id}`}>连接正常，已经用 {names[0]} 收到回复。</small>}
       {(custom ? customFacts : facts).map(fact => <small key={fact}>{fact}</small>)}
       <small>{custom
         ? "密钥只发往这个地址，换地址时要重新填写。测试和保存时，会用第一个模型发一条很短的消息。已有的对话会在下一条消息时开始新的会话。"
-        : `环境变量指那台机器上的 ${variable}，点按钮时读取一次。密钥是否有效，要到发出第一条消息时才知道。`}</small>
+        : `环境变量指那台机器上的 ${variable}，点按钮时读取一次。账户是否有余额，要到发出第一条消息时才知道。`}</small>
+      {asked && (
+        <Modal id="runtime-replace-dialog" title={`替换 ${label} 现在的登录？`} onClose={() => setAsked(undefined)}
+          footer={request => <>
+            <Button testId="runtime-replace-cancel" label="取消" variant="tertiary" onClick={request} />
+            <Button testId="runtime-replace-confirm" label="替换登录" variant="danger-soft" disabled={disabled}
+              onClick={() => { setAsked(undefined); void signIn(asked); }} />
+          </>}>
+          <Bullets lines={[
+            `${machine.name} 上的 ${label} 会改用${asked.method === "environment" ? `环境变量 ${variable} 里的` : "这把"} API 密钥，终端里的 ${label} 也一样`,
+            withPlan ? "现在的订阅登录会被替换，改回时要重新登录 ChatGPT 账号" : `${label} 自己保存的登录会被替换，不能自动恢复`,
+            "替换前会先向 OpenAI 确认密钥可用。密钥不被接受或者连不上时，现在的登录不变",
+          ]} />
+        </Modal>
+      )}
     </div>
   );
 }
