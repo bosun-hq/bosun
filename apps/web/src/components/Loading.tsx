@@ -1,5 +1,6 @@
 import React, { useEffect, useState, type ReactNode } from "react";
-import type { BosunDataSource } from "@bosun/client-core";
+import type { BosunDataSource, ThreadId } from "@bosun/client-core";
+import { useMissingThread } from "../state/default-thread.ts";
 import { Button } from "./kit.tsx";
 import "../styles/loading.css";
 
@@ -19,18 +20,65 @@ export function useLoadPhase(busy: boolean): LoadPhase {
   return busy ? phase : "idle";
 }
 
-export function SkeletonRows({ testId, label }: { testId: string; label: string }) {
+/** Rows in the shape of a list of threads or tasks. The words are on the screen once the wait is long. */
+export function SkeletonRows({ testId, label, slow = false }: { testId: string; label: string; slow?: boolean }) {
   return (
     <div className="skeleton-rows" role="status" data-testid={testId}>
-      {["68%", "52%", "80%"].map(width => <span key={width} style={{ width }} aria-hidden="true" />)}
-      <p>{label}</p>
+      {[["68%", "44%"], ["82%", "36%"], ["56%", "48%"]].map(([title, detail]) => (
+        <div key={title} className="skeleton-row" aria-hidden="true">
+          <i className="skeleton-row__mark" />
+          <div><i style={{ width: title }} /><i style={{ width: detail }} /></div>
+        </div>
+      ))}
+      <p className={slow ? undefined : "sr-only"}>{label}</p>
+    </div>
+  );
+}
+
+const Lines = ({ widths }: { widths: readonly string[] }) => (
+  <div className="skeleton-lines" aria-hidden="true">{widths.map(width => <i key={width} style={{ width }} />)}</div>
+);
+
+/** Where the first answer of a thread will be. */
+export const AnswerSkeleton = () => <Lines widths={["78%", "64%", "42%"]} />;
+
+/** As high as the composer of a thread, so nothing moves when the thread takes the place of this page. */
+export const ComposerSkeleton = ({ desktop }: { desktop: boolean }) => (
+  <div className={desktop ? "composer-skeleton composer-skeleton--desktop" : "composer-skeleton"} aria-hidden="true"><div><i /><i /></div></div>
+);
+
+/** A thread that is on its way: two turns and the composer. */
+export function ThreadSkeleton({ testId, desktop }: { testId: string; desktop: boolean }) {
+  return (
+    <div className="thread-skeleton" role="status" data-testid={testId}>
+      <span className="sr-only">正在读取线程…</span>
+      <div className="thread-skeleton__page" aria-hidden="true">
+        <div className={desktop ? "timeline timeline--desktop" : "timeline timeline--phone"}>
+          <div className="thread-skeleton__sent" style={{ width: "38%" }} />
+          <Lines widths={["86%", "72%", "90%", "46%"]} />
+          <div className="thread-skeleton__sent" style={{ width: "26%" }} />
+          <Lines widths={["74%", "82%", "34%"]} />
+        </div>
+      </div>
+      <ComposerSkeleton desktop={desktop} />
     </div>
   );
 }
 
 /** The main area on a first sign-in, until it is known which thread is the newest. */
 export function OpeningThreads() {
-  return useLoadPhase(true) === "idle" ? null : <SkeletonRows testId="opening-threads" label="正在读取线程…" />;
+  return useLoadPhase(true) === "idle" ? null : <ThreadSkeleton testId="opening-threads" desktop />;
+}
+
+/** In place of a thread that this device does not have: it may still be on its way, or there is none. */
+export function AbsentThread({ source, threadId, desktop }: { source: BosunDataSource; threadId: ThreadId; desktop: boolean }) {
+  const deleted = source.isThreadDeleted?.(threadId) === true;
+  const connection = source.connection();
+  const missing = useMissingThread(source, threadId);
+  const waits = !deleted && !missing && (connection === "connected" || connection === "connecting" || connection === "reconnecting");
+  const phase = useLoadPhase(waits);
+  if (waits) return phase === "idle" ? null : <ThreadSkeleton testId="thread-loading" desktop={desktop} />;
+  return <p className="thread-absent" role="status">{deleted ? "这个会话已被永久删除。" : "未找到对应对话线程。"}</p>;
 }
 
 /** Says that older threads are still on their way, under the ones that are there. */
@@ -46,7 +94,7 @@ export function ThreadListState({ source, empty = null }: { source: BosunDataSou
   const phase = useLoadPhase(loading);
   const [retrying, setRetrying] = useState(false);
   if (phase !== "idle") {
-    return <SkeletonRows testId="sidebar-loading" label={phase === "slow" ? "正在等待同步线程列表，已超过 10 秒…" : "正在读取线程…"} />;
+    return <SkeletonRows testId="sidebar-loading" slow={phase === "slow"} label={phase === "slow" ? "正在等待同步线程列表，已超过 10 秒…" : "正在读取线程…"} />;
   }
   if (loading) return null;
   if (connection !== "offline" || !source.reconnect) return empty;

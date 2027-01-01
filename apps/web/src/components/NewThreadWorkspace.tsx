@@ -6,7 +6,7 @@ import {
   type BaseMenu, type DraftTarget, type BosunDataSource, type CreateThreadInput, type Machine, type ProjectInfo, type WorkspaceChoice, type WorkspaceMode,
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
-import { Button } from "./kit.tsx";
+import { Button, Waiting } from "./kit.tsx";
 import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { useDismiss } from "./useDismiss.ts";
 import { useProjectListing } from "./useProjectListing.ts";
@@ -142,7 +142,7 @@ function AttachPicker({ ws, onPicked }: { ws: Workspace; onPicked?: () => void }
     <div className="nt-attach" data-testid="attach-picker">
       {!listing ? (
         <div className="nt-attach__state">
-          <span role="status" data-testid="attach-state">{failed ? "无法读取工作树，稍后再试" : "正在读取工作树…"}</span>
+          <span role="status" data-testid="attach-state">{failed ? "无法读取工作树，稍后再试" : <Waiting>正在读取工作树…</Waiting>}</span>
           {failed && <Button testId="attach-retry" label="重试" compact variant="tertiary" onClick={recheck} />}
         </div>
       ) : (

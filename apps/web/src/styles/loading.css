@@ -1,7 +1,29 @@
-.skeleton-rows { display: flex; flex-direction: column; gap: 10px; padding: 8px; }
-.skeleton-rows > span { height: 10px; border-radius: 999px; background: var(--fill-weak); animation: skeleton-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
-.skeleton-rows > p { margin: 0; font-size: 12px; line-height: 16px; color: var(--description); }
+.skeleton-rows { display: flex; flex-direction: column; gap: 4px; padding: 4px 8px; }
+.skeleton-rows > p:not(.sr-only) { margin: 4px 0 0; font-size: 12px; line-height: 16px; color: var(--description); }
+.skeleton-row { display: flex; align-items: flex-start; gap: 8px; padding: 8px 0; }
+.skeleton-row > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding-top: 3px; }
+.skeleton-row i, .skeleton-lines > i, .composer-skeleton i { display: block; height: 8px; border-radius: 999px; background: var(--fill); }
+.skeleton-row i:last-child:not(:first-child) { height: 6px; }
+.skeleton-row > .skeleton-row__mark { flex-shrink: 0; width: 16px; height: 16px; border-radius: 5px; }
+.skeleton-lines { display: flex; flex-direction: column; gap: 14px; padding-block: 12px 4px; }
+.skeleton-lines > i { height: 10px; }
+.skeleton-row, .skeleton-lines, .thread-skeleton__sent { animation: skeleton-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+
+.thread-skeleton { flex: 1; min-height: 0; display: flex; flex-direction: column; animation: kit-fade 200ms var(--ease-out); }
+.thread-skeleton__page { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; }
+.thread-skeleton .timeline { gap: 12px; }
+.thread-skeleton__sent { height: 42px; margin-left: auto; border-radius: 16px; background: var(--fill); }
+.thread-absent { margin: 0; padding: 24px; font-size: 14px; line-height: 20px; color: var(--description); }
+
+.composer-skeleton { flex-shrink: 0; padding: 8px 10px calc(8px + var(--safe-bottom)); }
+/* The line with the machine and the folder stands under the composer. */
+.composer-skeleton--desktop { padding: 4px 24px 40px; }
+.composer-skeleton > div { display: flex; align-items: flex-end; justify-content: space-between; max-width: 760px; height: 98px; margin: 0 auto; padding: 12px; border: 1px solid var(--hairline); border-radius: 16px; }
+.composer-skeleton--desktop > div { height: 100px; }
+.composer-skeleton i { width: 96px; margin-bottom: 10px; }
+.composer-skeleton i:last-child { width: 28px; height: 28px; margin: 0; }
+
 .load-failure { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 8px; }
 .load-failure > p { margin: 0; font-size: 12px; line-height: 16px; color: var(--danger); }
 @keyframes skeleton-pulse { 50% { opacity: 0.5; } }
-@media (prefers-reduced-motion: reduce) { .skeleton-rows > span { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .skeleton-row, .skeleton-lines, .thread-skeleton__sent, .thread-skeleton { animation: none; } }

@@ -16,6 +16,7 @@ import { callLabel, callState, commandLine, runHeader, runMarks, type CallState,
 import type { ThoughtPart, WorkRow } from "../timeline/work.ts";
 import { Icon } from "./Icon.tsx";
 import { MessageFiles } from "./Pictures.tsx";
+import { Spinner } from "./kit.tsx";
 
 const OUTPUT_HEAD = 1_200;
 const OUTPUT_HEAD_LINES = 10;
@@ -419,8 +420,8 @@ export function useElapsed(active: boolean, from?: number): string {
   return active && elapsed >= 1000 ? thoughtDuration(elapsed) : "";
 }
 
-/** The mark of a run that goes on: four dots that take turns. */
-const Working = () => <span className="working" aria-hidden="true"><i /><i /><i /><i /></span>;
+/** The mark of a run that goes on. */
+const Working = () => <span className="working"><Spinner /></span>;
 
 /** Thinking after the calls of a run, in the line of the run. */
 function ThinkingNote({ label }: { label: string }) {

@@ -5,7 +5,7 @@ import {
   type BosunDataSource, type Machine, type MachineTools, type MachineWorkspaceRow, type ThreadId, type WorkspaceChipAction,
 } from "@bosun/client-core";
 import { Icon } from "../components/Icon.tsx";
-import { MoreMenu } from "../components/kit.tsx";
+import { MoreMenu, Waiting } from "../components/kit.tsx";
 import { useWorkspaceActions, WorkspaceConfirm, WorkspaceMessage, type WorkspaceActions } from "../components/WorkspaceActions.tsx";
 import { reachable } from "./parts.tsx";
 
@@ -60,7 +60,7 @@ export function WorkspaceList({ source, machine, onOpenThread }: { source: Bosun
 }
 
 function ProjectTrees({ source, machine, listing, onOpenThread }: { source: BosunDataSource; machine: Machine; listing: Listing | "failed" | undefined; onOpenThread: Open }) {
-  if (!listing) return <p>正在读取…</p>;
+  if (!listing) return <p><Waiting>正在读取…</Waiting></p>;
   if (listing === "failed") return <p>无法读取这个项目的工作区</p>;
   return <>
     {listing.worktrees.length + listing.retained.length === 0 && <p>没有工作区</p>}

@@ -40,6 +40,7 @@ import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.ts
 import { lastModel, rememberModel, startingModel } from "../state/last-model.ts";
 import { usePreferences } from "../state/preferences.tsx";
 import { machinesInUse, useMachineRoster } from "../state/machine-roster.ts";
+import { AnswerSkeleton, ComposerSkeleton } from "../components/Loading.tsx";
 
 /** The first line of what the user asked for names the Thread. */
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
@@ -664,12 +665,15 @@ export function NewThreadScreen({
 
   // The composer stays mounted underneath, because it gets the text back when this fails.
   const startingView = starting && (
-    <div className="scroll-body">
-      <div className={desktop ? "timeline timeline--desktop" : "timeline"}>
-        <SendingBubble text={starting.text} files={starting.files} />
-        <ThinkingLine label="正在创建会话" />
+    <>
+      <div className="scroll-body">
+        <div className={desktop ? "timeline timeline--desktop" : "timeline timeline--phone"}>
+          <div data-row="message"><SendingBubble text={starting.text} files={starting.files} phone={!desktop} state="" /></div>
+          <div data-row="work"><ThinkingLine label="正在创建会话" /><AnswerSkeleton /></div>
+        </div>
       </div>
-    </div>
+      <ComposerSkeleton desktop={desktop} />
+    </>
   );
   const whileStarting = { display: starting ? "none" : "contents" };
 

@@ -16,7 +16,7 @@ import {
   type ReassignRow,
   type SubtaskItem,
 } from "@bosun/client-core";
-import { ActionButton, Bullets, Button, Modal } from "./kit.tsx";
+import { ActionButton, Bullets, Button, Modal, Waiting } from "./kit.tsx";
 import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/limits.css";
 
@@ -176,7 +176,7 @@ function ReassignDialog({ source, writer, offered, onClose, onDone }: {
           {carryStatements(offers, row).map(line => <p key={line} className="move-warning">{line}</p>)}
           {unread !== undefined || (!group && !preview) ? (
             <div className="move-unread">
-              <span data-testid="reassign-excerpt-status" role="status">{unread ?? "正在读取摘要…"}</span>
+              <span data-testid="reassign-excerpt-status" role="status">{unread ?? <Waiting>正在读取摘要…</Waiting>}</span>
               {unread !== undefined && <Button testId="reassign-excerpt-retry" label="重试" variant="tertiary" compact onClick={() => fetchPreviews()} />}
             </div>
           ) : !group && preview && (

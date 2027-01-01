@@ -10,6 +10,7 @@ import {
 } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 import type { useProjectFiles } from "./useProjectFiles.ts";
+import { Waiting } from "./kit.tsx";
 
 const COMMAND_ICON: Record<LocalCommandIcon, string> = {
   asterisk: "asterisk",
@@ -115,7 +116,7 @@ function FileMenu({ files, listing, query, highlightIndex, onHover, onSelect, on
         <ErrorLine testId="composer-menu-error" message={files.error.message} onRetry={files.error.retryable ? files.retry : undefined} />
       )}
       {subtree && !subtree.error && (
-        <div data-testid="composer-menu-subtree-loading" className="bosun-composer-menu__note">正在读取目录…</div>
+        <div data-testid="composer-menu-subtree-loading" className="bosun-composer-menu__note"><Waiting>正在读取目录…</Waiting></div>
       )}
       {subtree?.error && (
         <ErrorLine

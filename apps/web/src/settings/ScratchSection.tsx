@@ -3,7 +3,7 @@ import {
   scratchAction, scratchAtLimit, scratchRemovalFailure, scratchSizeText, SCRATCH_STATE_TEXT,
   type BosunDataSource, type Machine, type RemovalFailure, type ScratchDirectory, type ThreadId,
 } from "@bosun/client-core";
-import { Bullets, Button, ErrorLine, Modal, MoreMenu } from "../components/kit.tsx";
+import { Bullets, Button, ErrorLine, Modal, MoreMenu, Waiting } from "../components/kit.tsx";
 import { reachable, Section } from "./parts.tsx";
 
 /** A removal can take a while. The machine is asked again after 4 seconds, then ever later, and not for ever. */
@@ -64,7 +64,7 @@ export function ScratchSection({ source, machine }: { source: BosunDataSource; m
       {!online ? <p className="set-note" data-testid="scratch-offline">机器离线，暂时无法读取。</p>
         : !rows ? failed
           ? <div className="set-failed"><ErrorLine testId="scratch-error">无法读取临时目录。</ErrorLine>{retry}</div>
-          : <p className="set-note" data-testid="scratch-loading">正在读取…</p>
+          : <p className="set-note" data-testid="scratch-loading"><Waiting>正在读取…</Waiting></p>
         : <>
           {rows.length === 0 && <p className="set-note" data-testid="scratch-empty">没有临时目录</p>}
           {rows.map(row => {

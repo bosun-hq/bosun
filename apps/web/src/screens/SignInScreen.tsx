@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   CircleAlert,
   ExternalLink,
-  Loader2,
   Moon,
   RefreshCw,
   Smartphone,
@@ -60,7 +59,7 @@ import {
   type WebLocalStore,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
-import { ActionButton, Bullets, Button, Modal } from "../components/kit.tsx";
+import { ActionButton, Bullets, Button, Modal, Spinner } from "../components/kit.tsx";
 import { EarlierSignInDialog } from "../components/EarlierSignIn.tsx";
 import { AccountSwitchDialog } from "../components/AccountSwitchDialog.tsx";
 import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
@@ -1915,7 +1914,7 @@ export function SignInScreen({
                       ) : handover === "expired" ? (
                         <CircleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
                       ) : (
-                        <Loader2 size={18} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
+                        <Spinner size={18} />
                       )}
                       <div className="bosun-signin__device-text">
                         <span className="bosun-signin__device-title">

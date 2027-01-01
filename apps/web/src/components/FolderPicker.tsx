@@ -3,6 +3,7 @@ import { ChevronRight, CornerLeftUp, Folder, Search } from "lucide-react";
 import { composes } from "./composing.ts";
 import { isApple } from "../state/shortcuts.ts";
 import type { BosunDataSource, MachineId, ProjectFolders } from "@bosun/client-core";
+import { Waiting } from "./kit.tsx";
 
 interface Level {
   name: string;
@@ -287,7 +288,7 @@ export function FolderPicker({
             </button>
           </li>
         ) : !ready ? (
-          <li className="bosun-folders__note">正在读取文件夹…</li>
+          <li className="bosun-folders__note"><Waiting>正在读取文件夹…</Waiting></li>
         ) : folders.empty ? (
           <li className="bosun-folders__note">{folders.canAdd ? "没有子文件夹，可以添加当前文件夹。" : "没有可浏览的文件夹。"}</li>
         ) : entries.length === 0 ? (
@@ -327,7 +328,7 @@ export function FolderPicker({
               disabled={disabled || loading}
               onClick={folders.loadMore}
             >
-              {loading ? "正在加载…" : "加载更多文件夹"}
+              {loading ? <Waiting>正在读取…</Waiting> : "加载更多文件夹"}
             </button>
           </li>
         )}

@@ -136,11 +136,16 @@ export function Button({ label, ariaLabel, variant = "secondary", compact, busy:
 /** A faint ring with a quarter arc turning on it, in the color of the text beside it. */
 export const Spinner = ({ size = 16 }: { size?: number }) => (
   <span className="kit-spinner" aria-hidden="true">
-    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round">
-      <circle cx="8" cy="8" r="6.5" opacity={0.28} />
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round">
+      <circle cx="8" cy="8" r="6.5" opacity={0.2} />
       <path d="M8 1.5A6.5 6.5 0 0 1 14.5 8" />
     </svg>
   </span>
+);
+
+/** The spinner and what is being read, for a part of a page whose shape is not known yet. */
+export const Waiting = ({ children }: { children: ReactNode }) => (
+  <span className="kit-waiting"><Spinner size={14} />{children}</span>
 );
 
 export function TextButton({ label, testId, onClick }: { label: string; testId?: string; onClick: () => void }) {

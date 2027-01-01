@@ -5,7 +5,6 @@ import {
   Copy,
   Download,
   Laptop,
-  Loader2,
   RefreshCw,
   Server,
   ShieldCheck,
@@ -33,7 +32,7 @@ import {
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { BottomSheet, SegmentedControl, StatusDot } from "./Primitives.tsx";
-import { ActionButton } from "./kit.tsx";
+import { ActionButton, Spinner } from "./kit.tsx";
 
 type OnboardingStage =
   | { kind: "idle" }
@@ -649,7 +648,7 @@ export function ConnectMachineDialog({
           )}
 
           <div className="bosun-connect-modal__status-row" role="status">
-            <Loader2 size={15} strokeWidth={1.8} className="bosun-spin" />
+            <Spinner size={15} />
             <span>等待目标机器连接… 单次有效，关闭或重新生成将立即撤销旧命令。</span>
           </div>
         </div>

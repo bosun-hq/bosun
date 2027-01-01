@@ -100,6 +100,7 @@ import { useAutoOpenPlan } from "../state/auto-open-plan.ts";
 import { registerJump } from "../state/jump.ts";
 import { mattersOf } from "../state/matters.ts";
 import { StepListCard } from "../components/cards/StepListCard.tsx";
+import { AbsentThread, AnswerSkeleton } from "../components/Loading.tsx";
 
 function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserItem["subtaskResult"]>): SubtaskItem | undefined {
   return items.find((i): i is SubtaskItem => i.kind === "subtask" && i.id === taskId);
@@ -513,11 +514,7 @@ export function ThreadScreen({
   const [unreachable, setUnreachable] = useState<ThreadId>();
 
   if (!snapshot) {
-    return (
-      <div style={{ padding: 24, color: "var(--description)" }}>
-        {source.isThreadDeleted?.(threadId) ? "这个会话已被永久删除。" : "未找到对应对话线程。"}
-      </div>
-    );
+    return <AbsentThread source={source} threadId={threadId} desktop={desktop} />;
   }
 
   const { summary, items, queued } = snapshot;
@@ -666,6 +663,7 @@ export function ThreadScreen({
         words={!thinking || stage === "starting" ? "思考中" : stage === "thinking" || awaitsImage ? thinkingWords : runStageText(stage, summary.location.runtime)}
         step={!thinking ? "正在准备" : stage === "starting" ? runStageText(stage, summary.location.runtime) : undefined}
       />
+      {rows.every(row => row.kind === "user") && items.filter(item => item.kind === "user").length + sending.length === 1 && <AnswerSkeleton />}
     </div>
   );
 

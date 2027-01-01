@@ -1,5 +1,4 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
 import {
   addQuote,
   withQuotes,
@@ -48,7 +47,7 @@ import { ComposerMentionChips, ComposerMenuPopup } from "./ComposerMenu.tsx";
 import { DispatchMenu, useDispatchPicker } from "./DispatchPicker.tsx";
 import { Icon } from "./Icon.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
-import { Button } from "./kit.tsx";
+import { Button, Spinner } from "./kit.tsx";
 import { ModePicker } from "./ModePicker.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { ChoiceSheet } from "./Sheets.tsx";
@@ -166,7 +165,7 @@ function ActionSlot({
       {ACTION_MODES.map(face => (
         <span key={face} className={`bosun-action-slot__face${face === mode ? " bosun-action-slot__face--shown" : ""}`}>
           {face === "stop" && stopPending
-            ? <Loader2 size={16} strokeWidth={2} className="bosun-spin" aria-hidden="true" />
+            ? <Spinner size={16} />
             : <Icon name={ACTION_ICON[face]} />}
         </span>
       ))}
