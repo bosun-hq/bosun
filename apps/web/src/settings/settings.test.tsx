@@ -285,3 +285,72 @@ it("uninstalls only from this computer, after a confirmation, and says when it d
   click("settings-uninstall-confirm");
   await waitFor(() => expect(uninstall).toHaveBeenCalledTimes(2));
 });
+
+it("signs an agent in with a key, clears the field, and offers the way back", async () => {
+  const source = new DemoDataSource();
+  const machine = () => source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "claude"))!;
+  const signInRuntime = vi.spyOn(source, "signInRuntime");
+  const page = () => <RuntimesPage source={source} machine={{ ...machine() }} onSelectMachine={() => {}} />;
+  const { rerender } = render(page());
+  click("settings-runtime:claude");
+  expect(screen.getByTestId("runtime-sign-in:claude")).toHaveTextContent("现在使用订阅账号");
+  expect(screen.queryByTestId("runtime-sign-in-plan:claude")).toBeNull();
+  expect(screen.getByTestId("runtime-key:claude")).toHaveAttribute("type", "password");
+
+  signInRuntime.mockRejectedValueOnce(new Error("没有找到"));
+  await act(async () => click("runtime-key-environment:claude"));
+  expect(screen.getByTestId("runtime-sign-in-error:claude")).toHaveTextContent("没有找到");
+
+  type("runtime-key:claude", " sk-ant-test ");
+  await act(async () => click("runtime-key-save:claude"));
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "claude", { method: "api_key", key: "sk-ant-test" });
+  expect(screen.getByTestId("runtime-key:claude")).toHaveValue("");
+  rerender(page());
+  expect(screen.getByTestId("runtime-sign-in:claude")).toHaveTextContent("现在使用 API 密钥");
+  await act(async () => click("runtime-sign-in-plan:claude"));
+  rerender(page());
+  expect(screen.getByTestId("runtime-sign-in:claude")).toHaveTextContent("现在使用订阅账号");
+});
+
+it("tries an address of one's own before it is used, and goes back to the agent's own sign-in", async () => {
+  const source = new DemoDataSource();
+  const machine = () => source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "codex"))!;
+  const signInRuntime = vi.spyOn(source, "signInRuntime");
+  const page = () => <RuntimesPage source={source} machine={{ ...machine() }} onSelectMachine={() => {}} />;
+  const { rerender } = render(page());
+  click("settings-runtime:codex");
+  fireEvent.click(screen.getByText("自定义地址"));
+  type("runtime-url:codex", "https://gateway.example.com/v1");
+  type("runtime-key:codex", "sk-test");
+  expect(screen.getByTestId("runtime-test:codex")).toBeDisabled();
+  type("runtime-models:codex", "big， small, big");
+  const typed = { method: "custom", key: "sk-test", url: "https://gateway.example.com/v1", models: ["big", "small"] };
+  await act(async () => click("runtime-test:codex"));
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", { ...typed, test: true });
+  expect(screen.getByTestId("runtime-test-passed:codex")).toHaveTextContent("big");
+  type("runtime-models:codex", "big small");
+  expect(screen.queryByTestId("runtime-test-passed:codex")).toBeNull();
+  expect(screen.getByTestId("runtime-key:codex")).toHaveValue("sk-test");
+
+  await act(async () => click("runtime-key-save:codex"));
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", typed);
+  rerender(page());
+  expect(screen.getByTestId("runtime-sign-in:codex")).toHaveTextContent("现在使用自定义地址 gateway.example.com");
+  expect(screen.getByTestId("runtime-key:codex")).toHaveValue("");
+  await act(async () => click("runtime-sign-in-own:codex"));
+  rerender(page());
+  expect(screen.getByTestId("runtime-sign-in:codex")).toHaveTextContent("现在使用订阅账号");
+});
+
+it("shows the code for a sign-in with ChatGPT, and no sign-in where the machine is too old", async () => {
+  const source = new DemoDataSource();
+  const machine = source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "codex"))!;
+  await source.signInRuntime(machine.id, "codex", { method: "environment" });
+  const { rerender } = render(<RuntimesPage source={source} machine={machine} onSelectMachine={() => {}} />);
+  click("settings-runtime:codex");
+  await act(async () => click("runtime-sign-in-plan:codex"));
+  expect(screen.getByTestId("runtime-sign-in-code:codex")).toHaveTextContent("DEMO-12345");
+  rerender(<RuntimesPage source={source} machine={{ ...machine, supportsRuntimeSignIn: false }} onSelectMachine={() => {}} />);
+  expect(screen.queryByTestId("runtime-sign-in:codex")).toBeNull();
+  expect(screen.getByTestId("runtime-copy-signin:codex")).toBeInTheDocument();
+});

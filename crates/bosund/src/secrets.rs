@@ -50,6 +50,12 @@ impl SecretBytes {
     }
 }
 
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretBytes")
+    }
+}
+
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         self.0.fill(0);
@@ -638,7 +644,7 @@ fn is_https_link(url: &str) -> bool {
 }
 
 /// Opens `canonical({request, bind, value})`, so a sealed value cannot be moved to another request.
-fn open_value(identity: &DeviceIdentity, sealed: &str, request: &str, bind: &str) -> Option<SecretBytes> {
+pub(crate) fn open_value(identity: &DeviceIdentity, sealed: &str, request: &str, bind: &str) -> Option<SecretBytes> {
     let plain = SecretBytes(open_sealed_box(&identity.box_secret, &from_b64u(sealed).ok()?).ok()?);
     let parsed: Value = serde_json::from_slice(plain.as_bytes()).ok()?;
     let value = parsed["value"].as_str().filter(|value| !value.is_empty())?;
@@ -684,7 +690,7 @@ async fn codex_login(value: &[u8]) -> bool {
     run_login(&binary, value).await
 }
 
-async fn run_login(binary: &Path, value: &[u8]) -> bool {
+pub(crate) async fn run_login(binary: &Path, value: &[u8]) -> bool {
     let command = tokio::process::Command::new(binary)
         .args(["-c", "analytics.enabled=false", "-c", "feedback.enabled=false"])
         .args(["-c", "otel.exporter=\"none\"", "-c", "otel.trace_exporter=\"none\""])

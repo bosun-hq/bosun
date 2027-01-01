@@ -91,7 +91,7 @@ export {
 } from "./terminal-policy.ts";
 export {
   isRuntimeBillingMode, MAX_RUNTIME_BILLING_TTL_MS, parseRuntimeBillingSet, readRuntimeBilling,
-  RUNTIME_BILLING_RUNTIMES, RUNTIME_BILLING_SET,
+  RUNTIME_BILLING_RUNTIMES, RUNTIME_BILLING_SET, RUNTIME_SIGN_IN,
   type RuntimeBillingMode, type RuntimeBillingPreference, type RuntimeBillingRuntime, type RuntimeBillingRuntimeSnapshot,
   type RuntimeBillingSnapshot,
 } from "./runtime-billing.ts";

@@ -2,12 +2,13 @@ import React, { useMemo, useState } from "react";
 import {
   extractRuntimeQuotaGroups, isRuntimeSignedIn, formatResetFull, isVisibleRuntime, RUNTIME_CREDENTIAL_STATEMENT, runtimeBlock, runtimeMeta,
   runtimeSetup, runtimeUpdateRow, updateAgo, updateChecksState, VISIBLE_RUNTIMES, visibleMachineRuntimes,
-  type BosunDataSource, type Machine, type RuntimeId, type RuntimeSummary,
+  type BosunDataSource, type Machine, type RuntimeId, type RuntimeSignIn, type RuntimeSignInCode, type RuntimeSummary,
 } from "@bosun/client-core";
-import { Button, CopyButton, ErrorLine, Toggle } from "../components/kit.tsx";
+import { Button, CopyButton, ErrorLine, Field, Toggle } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
 import { useStoredState } from "../components/useStoredState.ts";
+import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { MachineTabs, reachable, Row, Section, StateDot, useNow } from "./parts.tsx";
 import { machinesInUse } from "../state/machine-roster.ts";
 import "../styles/settings.css";
@@ -16,7 +17,7 @@ const WINDOWS: Record<RuntimeSummary["limits"][number]["window"], string> = {
   five_hour: "5 小时额度", weekly: "每周额度", primary: "主要额度", secondary: "次要额度", unknown: "额度",
 };
 const signedIn = (rt: RuntimeSummary) =>
-  rt.apiKeyAuth ? "API 密钥授权" : rt.login === "logged_in" ? "已登录" : rt.login === "logged_out" ? "未登录" : "登录状态未知";
+  rt.apiKeyHost ? `自定义地址 ${rt.apiKeyHost}` : rt.apiKeyAuth ? "API 密钥授权" : rt.login === "logged_in" ? "已登录" : rt.login === "logged_out" ? "未登录" : "登录状态未知";
 const openDocs = (url: string) => { window.open(url, "_blank", "noopener,noreferrer"); };
 
 /** 运行时: the agents of one machine, whether each is signed in, and its switch. */
@@ -97,12 +98,12 @@ export function RuntimeRows({ source, machine, onOpenUsage, missingOpen = false 
           ))}
         </Section>
       ) : <>
-        <div>
+        <div className="set-runtimes__list">
           {rows.map(rt => (
             <div key={rt.id} className="set-runtime" data-testid={`settings-runtime-row:${rt.id}`}>
               <RuntimeRow source={source} machine={machine} runtime={rt} now={now} open={open === rt.id}
                 onToggle={() => setOpen(open === rt.id ? undefined : rt.id)} />
-              {open === rt.id && <RuntimeDetail machine={machine} runtime={rt} now={now} onOpenUsage={onOpenUsage} />}
+              {open === rt.id && <RuntimeDetail source={source} machine={machine} runtime={rt} now={now} onOpenUsage={onOpenUsage} inList />}
             </div>
           ))}
           {rows.length === 0 && (
@@ -188,31 +189,37 @@ function RuntimeRow({ source, machine, runtime: rt, now, open, onToggle }: {
 }
 
 /** Everything about one agent: its state and quota, how to sign it in, what it is allowed to do, and its updates. */
-export function RuntimeDetail({ machine, runtime: rt, now, onOpenUsage }: {
-  machine: Machine; runtime: RuntimeSummary; now: number; onOpenUsage: (() => void) | undefined;
+export function RuntimeDetail({ source: data, machine, runtime: rt, now, onOpenUsage, inList = false }: {
+  source: BosunDataSource; machine: Machine; runtime: RuntimeSummary; now: number; onOpenUsage: (() => void) | undefined;
+  /** The row above already names the agent. */
+  inList?: boolean;
 }) {
   const { label, colorVar, experimental } = runtimeMeta(rt.id);
-  const { signIn, docs, profile } = runtimeSetup(rt.id);
+  const { signIn, settingsSignIn, docs, profile } = runtimeSetup(rt.id);
+  const signsIn = Boolean(settingsSignIn && data.signInRuntime && machine.supportsRuntimeSignIn);
   const update = runtimeUpdateRow(rt, now);
   const billing = rt.id === "claude" || rt.id === "codex" ? machine.runtimeBilling?.[rt.id] : undefined;
   const block = runtimeBlock(rt, machine.name);
   const privacy = ([["会话日志上传", rt.privacy?.sessionLogUpload], ["遥测", rt.privacy?.telemetry]] as const)
     .flatMap(([name, on]) => on === undefined ? [] : `${name}${on ? "已开启" : "已关闭"}`).join("，");
   const source = rt.update?.source;
+  const action = update?.command ? <CopyButton label="复制更新命令" text={update.command.text} />
+    : update?.newer && update.docs && <Button label="更新说明" compact onClick={() => openDocs(update.docs!)} />;
   return (
-    <div className="set-runtime-detail" data-testid={`runtime-detail:${rt.id}`}>
-      <div className="set-runtime-detail__head">
-        <RuntimeTile runtime={label} size={36} />
-        <h3>{label}</h3>
-        {rt.version && <code>{rt.version}</code>}
-        {experimental && <small>实验性</small>}
-        {update?.command ? <CopyButton label="复制更新命令" text={update.command.text} />
-          : update?.newer && update.docs && <Button label="更新说明" compact onClick={() => openDocs(update.docs!)} />}
-      </div>
+    <div className="set-runtime-detail" data-in-list={inList || undefined} data-testid={`runtime-detail:${rt.id}`}>
+      {inList ? action && <div>{action}</div> : (
+        <div className="set-runtime-detail__head">
+          <RuntimeTile runtime={label} size={36} />
+          <h3>{label}</h3>
+          {rt.version && <code>{rt.version}</code>}
+          {experimental && <small>实验性</small>}
+          {action}
+        </div>
+      )}
       <Section title="状态">
-        <p>{[machine.disabledRuntimes?.includes(rt.id) && "已停用", reachable(machine) ? signedIn(rt) : `机器离线，上次${signedIn(rt)}`, rt.accountCount !== null && `${rt.accountCount} 个账号`]
+        <p>{[machine.disabledRuntimes?.includes(rt.id) && "已停用", reachable(machine) ? signedIn(rt) : `机器离线，上次${signedIn(rt)}`, rt.accountCount !== null && !rt.apiKeyAuth && `${rt.accountCount} 个账号`]
           .filter(Boolean).join(" · ")}</p>
-        {billing && <small>凭据设置 · {billing.mode === "api_key" ? "API 密钥" : "订阅"}</small>}
+        {billing && !signsIn && <small>凭据设置 · {billing.mode === "api_key" ? "API 密钥" : "订阅"}</small>}
         {rt.healthy !== undefined && <small>{rt.healthy ? "可用" : "不可用"}</small>}
         {block && <small data-warn>{block}</small>}
         {extractRuntimeQuotaGroups(machine, rt, now).map(group => {
@@ -240,7 +247,8 @@ export function RuntimeDetail({ machine, runtime: rt, now, onOpenUsage }: {
       </Section>
       {signIn.length > 0 && (
         <Section title="登录">
-          <p>在「{machine.name}」上运行下面的命令，使用运行 Bosun 的同一个系统用户。</p>
+          {signsIn && <SignIn source={data} machine={machine} runtime={rt} />}
+          <p>{signsIn ? "也可以" : ""}在「{machine.name}」上运行下面的命令{signsIn ? "登录订阅账号" : ""}，使用运行 Bosun 的同一个系统用户。</p>
           {signIn.map(({ command, note }, i) => (
             <div key={command} className="set-command">
               {note && <small>{note}</small>}
@@ -269,6 +277,96 @@ export function RuntimeDetail({ machine, runtime: rt, now, onOpenUsage }: {
       {onOpenUsage && visibleMachineRuntimes(machine).some(row => row.id === rt.id) && (
         <Section title="用量"><Button label="查看用量" compact onClick={onOpenUsage} /></Section>
       )}
+    </div>
+  );
+}
+
+const ADDRESSES = [{ id: "official", label: "官方地址" }, { id: "custom", label: "自定义地址" }] as const;
+
+/** Signs an agent in with an API key, for the vendor or for a server of the person's own, or back in with its subscription. */
+function SignIn({ source, machine, runtime: rt }: { source: BosunDataSource; machine: Machine; runtime: RuntimeSummary }) {
+  const { variable, key: facts, custom: customFacts, address: example, back } = runtimeSetup(rt.id).settingsSignIn!;
+  const [address, setAddress] = useState<typeof ADDRESSES[number]["id"]>(rt.apiKeyHost ? "custom" : "official");
+  const [key, setKey] = useState("");
+  const [url, setUrl] = useState("");
+  const [models, setModels] = useState("");
+  const [busy, setBusy] = useState<RuntimeSignIn["method"] | "test">();
+  const [error, setError] = useState<string>();
+  const [works, setWorks] = useState(false);
+  const [waiting, setWaiting] = useState<RuntimeSignInCode>();
+  const { label } = runtimeMeta(rt.id);
+  const withKey = rt.apiKeyAuth === true;
+  const withPlan = !withKey && rt.login === "logged_in";
+  const disabled = busy !== undefined || !reachable(machine);
+  const custom = address === "custom";
+  const names = [...new Set(models.split(/[\s,，、]+/).filter(Boolean))];
+  const typed = key.trim();
+  const ready = Boolean(typed && (!custom || (url.trim() && names.length > 0)));
+  const ways = [
+    ...(rt.apiKeyHost && back.method !== "own" ? [{ method: "own" as const, label: `改回 ${label} 自己的登录` }] : []),
+    ...(!withPlan && (withKey || back.method === "chatgpt") ? [back] : []),
+  ];
+  const change = (set: (value: string) => void) => (value: string) => { set(value); setWorks(false); };
+  const signIn = async (how: RuntimeSignIn) => {
+    const test = how.method === "custom" && how.test === true;
+    setBusy(test ? "test" : how.method);
+    setError(undefined);
+    setWorks(false);
+    setWaiting(undefined);
+    try {
+      setWaiting(await source.signInRuntime!(machine.id, rt.id, how));
+      if (test) setWorks(true);
+      else setKey("");
+    } catch (failure) { setError(failure instanceof Error && failure.message ? failure.message : "没能登录，请重试。"); }
+    finally { setBusy(undefined); }
+  };
+  const submit = (test = false) => {
+    if (!ready || disabled) return;
+    void signIn(custom ? { method: "custom", key: typed, url: url.trim(), models: names, ...(test && { test: true as const }) } : { method: "api_key", key: typed });
+  };
+  const save = () => submit();
+  return (
+    <div className="set-sign-in" data-testid={`runtime-sign-in:${rt.id}`}>
+      <p>{rt.apiKeyHost ? `现在使用自定义地址 ${rt.apiKeyHost}，没有套餐额度。` : withKey ? "现在使用 API 密钥，按用量计费，没有套餐额度。" : withPlan ? "现在使用订阅账号。" : "现在没有登录。"}</p>
+      {ways.length > 0 && <div>
+        {ways.map(way => (
+          <Button key={way.method} testId={`runtime-sign-in-${way.method === back.method ? "plan" : "own"}:${rt.id}`} label={way.label} compact
+            busy={busy === way.method} disabled={disabled} onClick={() => signIn({ method: way.method })} />
+        ))}
+      </div>}
+      {waiting && !withPlan && (
+        <div className="set-sign-in__code" data-testid={`runtime-sign-in-code:${rt.id}`} role="status">
+          <p>打开 OpenAI 的登录页，输入这个代码。15 分钟内有效，完成后这里会自动更新。</p>
+          <code>{waiting.code}</code>
+          <div>
+            <CopyButton label="复制代码" text={waiting.code} />
+            <Button label="打开登录页" compact onClick={() => openDocs(waiting.url)} />
+          </div>
+        </div>
+      )}
+      <DesktopSegGroup label="密钥用在哪个地址" testId={`runtime-address:${rt.id}`} value={address} options={ADDRESSES}
+        onChange={id => { setAddress(id); setError(undefined); setWorks(false); }} />
+      {custom && <>
+        <Field id={`runtime-url:${rt.id}`} label="地址" type="url" value={url} onChange={change(setUrl)} onSubmit={save} mono disabled={disabled}
+          placeholder={example} />
+        <Field id={`runtime-models:${rt.id}`} label="模型名，用逗号隔开，第一个是默认模型" value={models} onChange={change(setModels)} onSubmit={save} mono disabled={disabled} />
+      </>}
+      <Field id={`runtime-key:${rt.id}`} label={withKey && !custom && !rt.apiKeyHost ? "换成另一把 API 密钥" : "API 密钥"} value={key} onChange={change(setKey)} onSubmit={save}
+        masked mono disabled={disabled} />
+      <div>
+        <Button testId={`runtime-key-save:${rt.id}`} label={custom ? "使用这个地址" : "用这把密钥登录"} compact variant="primary"
+          busy={busy === "api_key" || busy === "custom"} disabled={disabled || !ready} onClick={save} />
+        {custom
+          ? <Button testId={`runtime-test:${rt.id}`} label="测试连接" busyLabel="测试中…" compact busy={busy === "test"} disabled={disabled || !ready} onClick={() => submit(true)} />
+          : <Button testId={`runtime-key-environment:${rt.id}`} label="使用环境变量里的密钥" compact busy={busy === "environment"}
+              disabled={disabled} onClick={() => signIn({ method: "environment" })} />}
+      </div>
+      {error && <ErrorLine testId={`runtime-sign-in-error:${rt.id}`}>{error}</ErrorLine>}
+      {works && <small role="status" data-testid={`runtime-test-passed:${rt.id}`}>连接正常，已经用 {names[0]} 收到回复。</small>}
+      {(custom ? customFacts : facts).map(fact => <small key={fact}>{fact}</small>)}
+      <small>{custom
+        ? "密钥只发往这个地址，换地址时要重新填写。测试和保存时，会用第一个模型发一条很短的消息。已有的对话会在下一条消息时开始新的会话。"
+        : `环境变量指那台机器上的 ${variable}，点按钮时读取一次。密钥是否有效，要到发出第一条消息时才知道。`}</small>
     </div>
   );
 }

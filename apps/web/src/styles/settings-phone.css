@@ -73,6 +73,7 @@ button.settings-row:active { background: var(--fill-weak); }
 .settings-page .bosun-toggle--on .bosun-toggle__thumb { transform: translateX(20px); }
 .settings-page .set-runtime-detail { margin: -8px 0 0; }
 .settings-page .set-runtime-detail .kit-btn { align-self: stretch; }
+.settings-page .set-runtime-detail .set-section a.kit-btn--tertiary { margin-left: 0; }
 
 .settings-row[data-danger] .settings-row__title { color: var(--danger); }
 .settings-account-page { display: flex; flex-direction: column; gap: 24px; }

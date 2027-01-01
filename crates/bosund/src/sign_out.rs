@@ -187,6 +187,9 @@ pub(crate) fn remove_account_credentials(paths: &BosunPaths) {
             tracing::error!(name, error = %err, "failed to remove a credential of the account");
         }
     }
+    if let Err(err) = crate::prs::remove_saved_keys(&paths.home) {
+        tracing::error!(error = %err, "failed to remove the keys that runtimes are signed in with");
+    }
 }
 
 /// A running daemon left the account and its device key has to go: the next start does that.
@@ -253,6 +256,7 @@ fn finish(paths: &BosunPaths) -> io::Result<()> {
         own_account = leave_account(paths, request.new_device)?;
     }
 
+    crate::prs::remove_saved_keys(&paths.home)?;
     let mut files: Vec<PathBuf> = ACCOUNT_FILES.iter().map(|name| paths.home.join(name)).collect();
     if erase || request.new_device {
         files.extend(DEVICE_FILES.iter().map(|name| paths.home.join(name)));

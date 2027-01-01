@@ -7713,7 +7713,7 @@ fn decode_http_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn escape_curl_config_value(val: &str) -> String {
+pub(crate) fn escape_curl_config_value(val: &str) -> String {
     let mut out = String::with_capacity(val.len() + 2);
     out.push('"');
     for ch in val.chars() {
