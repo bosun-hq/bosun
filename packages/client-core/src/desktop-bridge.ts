@@ -10,6 +10,7 @@ import {
   LIMIT_WINDOWS,
   readDiscoveredProjects,
   readRuntimeQuotaError,
+  readApiKeyHost,
   readRuntimeSummaries,
   readUsageSummary,
   type RuntimeLimitSummary,
@@ -41,7 +42,7 @@ import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { CommandRejection } from "./command-rejection.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
-import { MachineChanges, reachableMachine, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, runtimeSignInCommand, runtimeSignInSecret, type MachineChange, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import {
   artifactDeleteCommand,
@@ -357,14 +358,15 @@ interface RustMachineView {
 }
 
 /** Read as on the web, from the row the daemon sent. */
-function readRuntimeReport(rt: RustRuntimeStatus, at: number): Partial<Pick<RuntimeSummary, "accountCount" | "privacy" | "update" | "buildState" | "relaysQuestions">> {
+function readRuntimeReport(rt: RustRuntimeStatus, at: number): Partial<Pick<RuntimeSummary, "accountCount" | "privacy" | "update" | "buildState" | "relaysQuestions" | "apiKeyHost">> {
   if (!rt.reported) return {};
   const row = { ...rt.reported, id: rt.id, version: rt.version, login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out" };
   const read = readRuntimeSummaries([row], at)?.[0];
   if (!read) return {};
   const { accountCount, privacy, update, buildState, relaysQuestions } = read;
+  const apiKeyHost = rt.apiKeyAuth && readApiKeyHost(rt.reported.apiKeyHost);
   return {
-    accountCount, ...(privacy && { privacy }), ...(update && { update }), ...(buildState && { buildState }),
+    accountCount, ...(apiKeyHost && { apiKeyHost }), ...(privacy && { privacy }), ...(update && { update }), ...(buildState && { buildState }),
     ...(relaysQuestions && { relaysQuestions }),
   };
 }
@@ -3465,6 +3467,12 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
 
   setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
     return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  /** The app itself seals the key to the machine. */
+  async signInRuntime(machineId: MachineId, runtime: RuntimeId, how: RuntimeSignIn): Promise<RuntimeSignInCode | undefined> {
+    const key = runtimeSignInSecret(how);
+    return readRuntimeSignInCode(await this.changeMachine(machineId, { ...runtimeSignInCommand(runtime, how), ...(key && { key }) }));
   }
 
   renameMachine(machineId: MachineId, name: string): Promise<void> {

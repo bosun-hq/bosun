@@ -246,7 +246,7 @@ import type {
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
-import { MachineChanges, reachableMachine, readMachineReport } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, RUNTIME_SIGN_IN_TIMEOUT_MS, runtimeSignInCommand, runtimeSignInSecret, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { stampReplacements, type ReplacementChanges } from "./models/machine-roster.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
@@ -5867,6 +5867,17 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
     return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  async signInRuntime(machineId: MachineId, runtime: RuntimeId, how: RuntimeSignIn): Promise<RuntimeSignInCode | undefined> {
+    this.onlineMachine(machineId);
+    const command = runtimeSignInCommand(runtime, how);
+    const { box } = this.list.requireActive(machineId, "machine");
+    const value = runtimeSignInSecret(how);
+    const sealed = value && b64u(sealBox(box, canonicalBytes({ request: machineId, bind: command.op, value })));
+    return readRuntimeSignInCode(await this.directoryCommand(
+      machineId, { ...command, ...(sealed && { sealed }) }, RUNTIME_SIGN_IN_TIMEOUT_MS,
+    ));
   }
 
   renameMachine(machineId: MachineId, name: string): Promise<void> {

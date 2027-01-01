@@ -1,5 +1,6 @@
 import { createDemoTerminals } from "./demo-terminal.ts";
 import { DEMO_PULL_REQUEST_SHA, demoGitHubPreview } from "./demo-github.ts";
+import type { RuntimeSignIn, RuntimeSignInCode } from "./machine-settings.ts";
 import { canMerge } from "./github/commands.ts";
 import { LiveGitHubPreviews } from "./github/previews.ts";
 import type { PrCheckoutResult, PrDiffTarget } from "@bosun/protocol";
@@ -399,6 +400,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsContextEdits: true,
         supportsThreadBrief: true,
         supportsFork: true,
+        supportsRuntimeSignIn: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -504,6 +506,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsContextEdits: true,
         supportsThreadBrief: true,
         supportsFork: true,
+        supportsRuntimeSignIn: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -570,6 +573,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsContextEdits: true,
         supportsThreadBrief: true,
         supportsFork: true,
+        supportsRuntimeSignIn: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -3246,6 +3250,26 @@ export function deriveWebPushCekAndNonce(
     const others = (machine.disabledRuntimes ?? []).filter(id => id !== runtime);
     machine.disabledRuntimes = enabled ? others : [...others, runtime];
     this.emit({ type: "machines" });
+  }
+
+  async signInRuntime(machineId: MachineId, runtime: RuntimeId, how: RuntimeSignIn): Promise<RuntimeSignInCode | undefined> {
+    if (how.method === "chatgpt") {
+      return { url: "https://auth.openai.com/codex/device", code: "DEMO-12345", expiresAt: Date.now() + 15 * 60_000 };
+    }
+    const row = this.machinesList.find(m => m.id === machineId)?.runtimes.find(rt => rt.id === runtime);
+    if (!row) return undefined;
+    if (how.method === "custom" && how.test) return undefined;
+    const withKey = how.method !== "own";
+    row.login = withKey && runtime === "codex" ? "unknown" : "logged_in";
+    if (withKey) Object.assign(row, { apiKeyAuth: true, limits: [], quotaGroups: undefined });
+    else delete row.apiKeyAuth;
+    delete row.apiKeyHost;
+    if (how.method === "custom") {
+      row.apiKeyHost = how.url.replace(/^.*:\/\//, "").replace(/\/.*$/, "");
+      row.models = how.models.map((id, i) => ({ id, label: id, ...(i === 0 && { default: true }) }));
+    }
+    this.emit({ type: "machines" });
+    return undefined;
   }
 
   async setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {

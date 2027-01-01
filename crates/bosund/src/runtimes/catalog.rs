@@ -68,7 +68,7 @@ fn clean_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
     }
 }
 
-fn is_valid_model_id(id: &str) -> bool {
+pub(crate) fn is_valid_model_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && !id.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -375,7 +375,7 @@ pub struct CodexLiveProbe {
     pub limits: Vec<RuntimeLimitSummary>,
 }
 
-async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), String> {
+pub(super) async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), String> {
     let mut line = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     line.push('\n');
     stdin
@@ -385,7 +385,7 @@ async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), 
     stdin.flush().await.map_err(|e| e.to_string())
 }
 
-async fn read_rpc_response(
+pub(super) async fn read_rpc_response(
     lines: &mut Lines<BufReader<ChildStdout>>,
     expected_id: u64,
 ) -> Result<Value, String> {
@@ -782,10 +782,11 @@ fn normalize_claude_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
 
 /// Runs Claude Code in non-turn `stream-json` mode (without `--bare` so OAuth / Keychain
 /// subscription catalogs are readable while hooks, tools, MCP, and persistence stay disabled).
-pub async fn probe_claude_models(binary: &Path, timeout_secs: u64) -> Option<Vec<RuntimeModel>> {
+/// `key` is what Claude Code gets to pay with an API key, if it uses one.
+pub(crate) async fn probe_claude_models(binary: &Path, key: Option<HashMap<String, String>>, timeout_secs: u64) -> Option<Vec<RuntimeModel>> {
     match tokio::time::timeout(
         Duration::from_secs(timeout_secs),
-        probe_claude_models_inner(binary),
+        probe_claude_models_inner(binary, key),
     )
     .await
     {
@@ -797,8 +798,9 @@ pub async fn probe_claude_models(binary: &Path, timeout_secs: u64) -> Option<Vec
     }
 }
 
-async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
+async fn probe_claude_models_inner(binary: &Path, key: Option<HashMap<String, String>>) -> Option<Vec<RuntimeModel>> {
     let mut env_map = crate::runtimes::claude::claude_launch_env();
+    env_map.extend(key.into_iter().flatten());
     env_map.insert("ENABLE_CLAUDEAI_MCP_SERVERS".to_owned(), "false".to_owned());
     env_map.insert("CLAUDE_CODE_AUTO_CONNECT_IDE".to_owned(), "0".to_owned());
     env_map.insert(
@@ -1592,7 +1594,7 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog
         );
         crate::test_program::write(&mock_claude, script).unwrap();
 
-        let models = probe_claude_models(&mock_claude, 5).await.unwrap();
+        let models = probe_claude_models(&mock_claude, None, 5).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "default");
         let recorded_args: Vec<String> = fs::read_to_string(&argv_file)
