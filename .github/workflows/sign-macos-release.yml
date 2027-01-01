@@ -31,6 +31,25 @@ jobs:
           git rev-list --first-parent refs/remotes/origin/main > "$RUNNER_TEMP/bosun-main-history"
           grep -Fxq -- "$GITHUB_SHA" "$RUNNER_TEMP/bosun-main-history"
 
+  daemon-tests:
+    # Runs beside the build. The release is assembled only when both have passed.
+    needs: validate-signing-ref
+    # An Intel runner for the reason given below.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/verify-live-release-tag
+      - name: Install the pinned Rust toolchain
+        run: bash .github/scripts/install-rust.sh
+      - name: Test the daemon
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --locked --manifest-path crates/bosund/Cargo.toml
+
   macos:
     needs: validate-signing-ref
     environment: bosun-release-signing
@@ -76,7 +95,9 @@ jobs:
           df -k "$RUNNER_TEMP"
           signing="$(mktemp -d "$RUNNER_TEMP/bosun-signing.XXXXXXXX")"
           keychain="$signing/release.keychain-db"
+          desktop=
           cleanup() {
+            if [[ -n "$desktop" ]]; then kill "$desktop" 2>/dev/null || true; fi
             if [[ -f "$keychain" ]]; then security delete-keychain "$keychain" || true; fi
             rm -rf -- "$signing"
             df -k "$RUNNER_TEMP"
@@ -98,14 +119,21 @@ jobs:
           umask 022
           export CARGO_TARGET_DIR="$signing/cargo"
           mkdir -p dist/release/daemons
-          CARGO_TARGET_DIR="$signing/cargo-bosund" RUSTFLAGS="-D warnings" \
-            cargo test --locked --manifest-path crates/bosund/Cargo.toml
+          # The last crate of the daemon takes most of its time and one core. The app compiles on the others meanwhile.
+          bun scripts/package-desktop-gpui.ts --compile-only --target macos \
+            --api-origin "$BOSUN_PRODUCTION_API_ORIGIN" --release-storage > "$signing/desktop.log" 2>&1 &
+          desktop=$!
           # The app replaces the running daemon of an earlier version when this differs.
           BOSUN_BUILD_COMMIT="$GITHUB_SHA" CARGO_TARGET_DIR="$signing/cargo-bosund" \
             bun scripts/build-bosund.ts darwin-arm64 dist/release/daemons/bosun-darwin-arm64
           # This runner cannot start the arm64 daemon. Start it on an Apple Silicon Mac before handing the release out.
           test "$(/usr/bin/lipo -archs dist/release/daemons/bosun-darwin-arm64)" = arm64
           codesign --verify --strict dist/release/daemons/bosun-darwin-arm64
+          compiled=0
+          wait "$desktop" || compiled=$?
+          desktop=
+          cat "$signing/desktop.log"
+          (( compiled == 0 ))
           # The app ships the same daemon build, signed again inside the bundle.
           BOSUN_CLI_BIN="$PWD/dist/release/daemons/bosun-darwin-arm64" \
             bun scripts/package-macos-release.ts dist/release/macos

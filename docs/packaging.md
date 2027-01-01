@@ -268,7 +268,7 @@ Download the completed candidate and run `shasum -a 256 -c SHA256SUMS`. After di
 
 The final directory contains the signed macOS client ZIP, Linux client `.deb` and tarball, daemon tarballs for Darwin arm64 and Linux x64, `bosun.rb`, `bosun-desktop.rb`, `install.sh`, `RELEASE_NOTES.md` and `SHA256SUMS`. The checksum manifest covers every other file in the directory in filename order. Repeated staging of the same files with the same tar and gzip tools produces the same manifest. Daemon archives use a fixed timestamp and numeric owners. A new signed or notarized build can carry a different timestamp and therefore a different hash. Notes list commits on the first-parent history since the previous stable release tag, or from the start of history for the first release.
 
-Branch and pull request CI run tests and type checks. For a local Linux staging package, run `bun scripts/package-linux.ts dist/staging/linux --staging`.
+Branch and pull request CI run tests and type checks. A pull request that only raises the version and edits the release notes runs the type check, the quick tests and a check that every version file agrees; `scripts/ci-scope.ts` decides this from the diff. Its merge to `main` runs every job, so wait for that run before tagging. For a local Linux staging package, run `bun scripts/package-linux.ts dist/staging/linux --staging`.
 
 ### Release gate for exact starts
 

@@ -7,6 +7,8 @@
  *
  * Pushes to main and manual runs run every job. So does a change that no rule here knows. The `test` job always runs:
  * it has the type check and the tests that are quick or read files from the whole repository.
+ *
+ * A file in which a pull request only raises Bosun's own version selects no job. The push to main still runs them all.
  */
 import { appendFileSync } from "node:fs";
 
@@ -56,10 +58,34 @@ const elsewhere = [
 
 const within = (file: string, paths: readonly string[]) => paths.some(path => file === path || file.startsWith(`${path}/`));
 
-export function selectLanes(files: readonly string[]): Lane[] {
+/** `bumped` are the changed files that got nothing but a new version of Bosun. */
+export function selectLanes(changed: readonly string[], bumped: readonly string[] = []): Lane[] {
   const known = (file: string) => file.endsWith(".md") || within(file, elsewhere) || allLanes.some(lane => within(file, lanes[lane]));
-  if (files.length === 0 || files.some(file => within(file, shared) || !known(file))) return allLanes;
+  const files = changed.filter(file => !bumped.includes(file));
+  if (changed.length === 0 || files.some(file => within(file, shared) || !known(file))) return allLanes;
   return allLanes.filter(lane => files.some(file => !file.endsWith(".md") && within(file, lanes[lane])));
+}
+
+/** The files that hold the version of a release. docs/packaging.md lists them. */
+export const versionFiles = [
+  "apps/client/nsh.json", "apps/bosund/package.json", "apps/web/package.json", "bun.lock",
+  "apps/desktop/Cargo.toml", "apps/desktop/Cargo.lock", "crates/bosund/Cargo.toml", "crates/bosund/Cargo.lock",
+];
+
+/**
+ * Whether `git diff --unified=0` of one version file replaces only the version `from` with `to`, and the build number in
+ * nsh.json. A new version of a dependency also changes its checksum, or a line that is not a version.
+ */
+export function onlyBumps(diff: string, file: string, from: string, to: string): boolean {
+  const body = diff.split("\n").slice(diff.split("\n").findIndex(line => line.startsWith("@@")));
+  const lines = (sign: string) => body.filter(line => line.startsWith(sign)).map(line => line.slice(1));
+  const removed = lines("-");
+  const added = lines("+");
+  return body[0]!.startsWith("@@") && removed.length > 0 && removed.length === added.length && removed.every((line, index) => {
+    if (file === "apps/client/nsh.json" && /^  "build": \d+,$/.test(line)) return /^  "build": \d+,$/.test(added[index]!);
+    return /^\s*(version = |"version": )"[^"]+",?$/.test(line) && line.includes(`"${from}"`) &&
+      added[index] === line.replace(`"${from}"`, `"${to}"`);
+  });
 }
 
 const desktopSync = /^tests\/integration\/desktop-(mobile-sync|reinstall|rust-relay|sign-in|website-publish)-live\.test\.ts$/;
@@ -89,6 +115,19 @@ async function changedFiles(): Promise<string[]> {
   return (await Bun.$`git diff --name-only --no-renames -z HEAD^1 HEAD`.text()).split("\0").filter(Boolean);
 }
 
+/** The changed files of a pull request that got nothing but a new version of Bosun. */
+async function bumpedFiles(changed: readonly string[]): Promise<string[]> {
+  const version = async (commit: string) =>
+    (JSON.parse(await Bun.$`git show ${commit}:apps/client/nsh.json`.text()) as { version: string }).version;
+  const [from, to] = [await version("HEAD^1"), await version("HEAD")];
+  if (from === to) return [];
+  const bumped: string[] = [];
+  for (const file of changed.filter(file => versionFiles.includes(file))) {
+    if (onlyBumps(await Bun.$`git diff --unified=0 --no-renames --no-color --no-ext-diff HEAD^1 HEAD -- ${file}`.text(), file, from, to)) bumped.push(file);
+  }
+  return bumped;
+}
+
 if (import.meta.main) {
   const [first, ...rest] = Bun.argv.slice(2);
   if (first === "--tests") {
@@ -99,9 +138,10 @@ if (import.meta.main) {
   } else {
     const pullRequest = process.env.GITHUB_EVENT_NAME === "pull_request";
     const files = first ? [first, ...rest] : pullRequest ? await changedFiles() : [];
-    const selected = selectLanes(files);
+    const bumped = pullRequest && !first ? await bumpedFiles(files) : [];
+    const selected = selectLanes(files, bumped);
     const report = allLanes.map(lane => `${selected.includes(lane) ? "run " : "skip"} ${lane}`).join("\n");
-    console.log(`${files.length} changed files\n${report}`);
+    console.log(`${files.length} changed files, ${bumped.length} of them only with a new version\n${report}`);
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `lanes=${JSON.stringify(selected)}\n`);
   }
 }
