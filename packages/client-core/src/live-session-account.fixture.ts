@@ -237,6 +237,8 @@ export async function createAccountHarness() {
     delivered,
     /** The account service names this separate relay for live messages. */
     liveRelay: undefined as string | undefined,
+    /** Stands in for the storage when it must do more than answer with a blob. */
+    fetchStorage: undefined as ((url: string, signal?: AbortSignal | null) => Promise<Response>) | undefined,
     onDirect: undefined as ((msg: Wire, socket: { push(payload: Wire): void }) => void) | undefined,
     blobs,
     /** A relay that wants an epoch in every subscription, so that a device reads the whole history. */
@@ -457,7 +459,8 @@ export async function createAccountHarness() {
         localStore,
         allowInsecureLoopback: true,
         openSocket: url => new (h.liveRelay && url.startsWith(h.liveRelay) ? LiveRelaySocket : RelaySocket)(device) as unknown as WebSocket,
-        fetchImpl: async input => {
+        fetchImpl: async (input, init) => {
+          if (h.fetchStorage) return await h.fetchStorage(String(input), init?.signal);
           const ciphertext = blobs.get(new URL(String(input)).pathname.slice(1));
           return new Response(ciphertext ? new Uint8Array(ciphertext) : null, { status: ciphertext ? 200 : 404 });
         },

@@ -66,6 +66,16 @@ struct ObjectStorage {
     tampered: bool,
     /// Lower-cased header blocks of every request that reached the storage.
     requests: Vec<String>,
+    /// Waits this long before it answers.
+    delay: Duration,
+}
+
+/// The machine that made the artifacts, as far as it answers `fs.readAttachment`.
+#[derive(Default)]
+struct Machine {
+    /// What it sends back. Without one it has no such file.
+    copy: Option<Vec<u8>>,
+    reads: usize,
 }
 
 struct Harness {
@@ -75,6 +85,7 @@ struct Harness {
     /// Every `blob_get` frame the client sent, in order.
     blob_gets: Arc<Mutex<Vec<Value>>>,
     storage: Arc<Mutex<ObjectStorage>>,
+    machine: Arc<Mutex<Machine>>,
     records: mpsc::UnboundedSender<RecordBody>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     live_dir: PathBuf,
@@ -204,6 +215,11 @@ async fn http_get(url: &str) -> Option<(u16, String)> {
 
 impl Harness {
     async fn start(thread_scoped: bool) -> Self {
+        Self::start_with(thread_scoped, false).await
+    }
+
+    /// `attachment_read`: the machine gives out the files that it keeps.
+    async fn start_with(thread_scoped: bool, attachment_read: bool) -> Self {
         let client_id = create_device(DeviceRole::Client);
         let machine_id = create_device(DeviceRole::Machine);
         let bundle =
@@ -226,6 +242,8 @@ impl Harness {
         let blob_gets_srv = Arc::clone(&blob_gets);
         let storage: Arc<Mutex<ObjectStorage>> = Arc::new(Mutex::new(ObjectStorage::default()));
         let storage_http = Arc::clone(&storage);
+        let machine: Arc<Mutex<Machine>> = Arc::default();
+        let machine_srv = Arc::clone(&machine);
         let (records, mut records_rx) = mpsc::unbounded_channel::<RecordBody>();
 
         // --- object storage: an arbitrary host as far as the client is concerned -----------
@@ -250,9 +268,14 @@ impl Harness {
                         .and_then(|rest| rest.split(['?', ' ']).next())
                         .unwrap_or_default()
                         .to_owned();
-                    let body = {
+                    let delay = {
                         let mut store = storage.lock().unwrap();
                         store.requests.push(head);
+                        store.delay
+                    };
+                    tokio::time::sleep(delay).await;
+                    let body = {
+                        let store = storage.lock().unwrap();
                         let tampered = store.tampered;
                         store.objects.get(&blob).cloned().map(|mut bytes| {
                             if tampered {
@@ -299,6 +322,7 @@ impl Harness {
                     "models": [{ "id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "default": true }]
                 }],
                 "projects": [],
+                "attachmentRead": attachment_read,
             }),
             None,
         )
@@ -426,6 +450,22 @@ impl Harness {
                         let body = open_signed_command(&env, &client_sign_pk, &machine_for_server)
                             .expect("client cmd must verify & decrypt");
                         let mut post_grants: Vec<Value> = Vec::new();
+                        let copy = (body["op"] == "fs.readAttachment").then(|| {
+                            let mut machine = machine_srv.lock().unwrap();
+                            machine.reads += 1;
+                            machine.copy.clone()
+                        });
+                        if let Some(Some(bytes)) = &copy {
+                            for (seq, part) in bytes.chunks(65_536).enumerate() {
+                                let frame = build_signed_command(
+                                    &machine_for_server, &client_dev, &client_box_pk,
+                                    &format!("res_{}", b64u(&random_bytes::<12>())),
+                                    &json!({ "op": "result_frame", "replyTo": env.id, "seq": seq, "data": b64u(part) }),
+                                )
+                                .unwrap();
+                                ws.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.unwrap();
+                            }
+                        }
                         let reply_body = if body["op"] == "thread_create" {
                             let tid = body["thread"].as_str().unwrap().to_owned();
                             let tnonce = body["nonce"].as_str().unwrap().to_owned();
@@ -454,10 +494,18 @@ impl Harness {
                                 "op": "command_result", "replyTo": env.id,
                                 "outcome": "accepted", "disposition": "applied",
                             })
+                        } else if let Some(Some(bytes)) = &copy {
+                            json!({
+                                "op": "command_result", "replyTo": env.id,
+                                "outcome": "accepted", "disposition": "applied",
+                                "blob": { "format": "blob", "count": bytes.len().div_ceil(65_536), "bytes": bytes.len(), "sha256": b64u(&sha256(bytes)) },
+                                "file": { "truncated": false },
+                            })
                         } else {
                             json!({
                                 "op": "command_result", "replyTo": env.id,
-                                "outcome": "rejected", "reason": "unsupported_op",
+                                "outcome": "rejected",
+                                "reason": if copy.is_some() { "not_found" } else { "unsupported_op" },
                             })
                         };
                         let reply_id = format!("res_{}", b64u(&random_bytes::<12>()));
@@ -509,6 +557,7 @@ impl Harness {
                 account_id: Some(account_id.clone()),
                 email: Some("desktop-artifacts@bosun.test".into()),
                 device_identity: Some(client_id.clone()),
+                local_daemon_home: Some(live_dir.join("daemon")),
                 ..Default::default()
             })
         };
@@ -555,6 +604,7 @@ impl Harness {
             relay,
             blob_gets,
             storage,
+            machine,
             records,
             tasks: vec![relay_task, object_task],
             live_dir,
@@ -679,6 +729,32 @@ impl Harness {
 
     fn storage_requests(&self) -> usize {
         self.storage.lock().unwrap().requests.len()
+    }
+
+    fn machine_reads(&self) -> usize {
+        self.machine.lock().unwrap().reads
+    }
+
+    fn slow_storage(&self, delay: Duration) {
+        self.storage.lock().unwrap().delay = delay;
+    }
+
+    /// Puts the sealed file where the daemon of this computer keeps what it uploaded.
+    fn keep_here(&self, blob: &str, change: impl FnOnce(&mut Vec<u8>)) -> PathBuf {
+        let mut sealed = self.storage.lock().unwrap().objects[blob].clone();
+        change(&mut sealed);
+        let dir = self.live_dir.join("daemon/blobs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{blob}.enc"));
+        std::fs::write(&path, sealed).unwrap();
+        path
+    }
+
+    /// Opens an artifact and returns how long that took, with its text.
+    async fn timed(&self, artifact: &str) -> (Duration, Result<String, String>) {
+        let started = Instant::now();
+        let shown = self.preview(artifact).await;
+        (started.elapsed(), shown.map(|(_, _, text)| text.unwrap()).map_err(artifact_code))
     }
 
     fn finish(self) {
@@ -1102,6 +1178,110 @@ async fn open_artifact_serves_verified_content_from_a_loopback_session() {
     assert!(http_get(&last.content_url).await.is_none());
     assert_eq!(artifact_code(h.preview("art_report").await.unwrap_err()), "not_synced");
 
+    h.finish();
+}
+
+/// Prints how long an artifact takes to open from each place, with the requests that it cost. Run it with
+/// `cargo test --test live_artifacts opening_times -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn opening_times() {
+    let mut h = Harness::start_with(true, true).await;
+    let text = format!("# notes\n\n{}", "line\n".repeat(2_000));
+    h.machine.lock().unwrap().copy = Some(text.clone().into_bytes());
+    for (case, delay, kept, samples) in [
+        ("prompt storage", 0, false, 7), ("storage answers after 300 ms", 300, false, 5), ("storage answers after 4 s", 4_000, false, 3),
+        ("kept on this computer, prompt storage", 0, true, 7), ("kept on this computer, storage after 4 s", 4_000, true, 3),
+    ] {
+        h.slow_storage(Duration::from_millis(delay));
+        let (mut first, mut again) = (Vec::new(), Vec::new());
+        let before = (h.blob_get_count(), h.storage_requests(), h.machine_reads());
+        for n in 0..samples {
+            let artifact = format!("art_{}", b64u(&sha256(format!("{case}{n}").as_bytes()))[..12].to_lowercase().replace(['-', '_'], "a"));
+            let blob = h.publish_artifact(&artifact, 1, "Notes", "markdown", text.as_bytes()).await;
+            if kept {
+                h.keep_here(&blob, |_| {});
+            }
+            for times in [&mut first, &mut again] {
+                let (took, shown) = h.timed(&artifact).await;
+                assert_eq!(shown.as_deref(), Ok(text.as_str()));
+                times.push(took.as_micros() as f64 / 1000.0);
+            }
+        }
+        println!(
+            "{case}: first {first:.1?} ms, again {again:.2?} ms, links {}, downloads {}, machine {}",
+            h.blob_get_count() - before.0, h.storage_requests() - before.1, h.machine_reads() - before.2,
+        );
+    }
+    h.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_storage_does_not_hold_up_the_copy_of_the_machine() {
+    let mut h = Harness::start_with(true, true).await;
+    h.publish_artifact("art_notes", 1, "Notes", "markdown", b"# notes").await;
+
+    // The machine has nothing: the storage is waited for, and asked once.
+    h.slow_storage(Duration::from_millis(1_500));
+    assert_eq!(h.timed("art_notes").await.1.as_deref(), Ok("# notes"));
+    assert_eq!((h.storage_requests(), h.machine_reads()), (1, 1));
+
+    // It has the next version.
+    h.slow_storage(Duration::from_secs(6));
+    h.publish_artifact("art_notes", 2, "Notes", "markdown", b"# again").await;
+    h.machine.lock().unwrap().copy = Some(b"# again".to_vec());
+    let (took, shown) = h.timed("art_notes").await;
+    assert_eq!(shown.as_deref(), Ok("# again"));
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!((h.storage_requests(), h.machine_reads()), (2, 2));
+
+    // What does not match the signed record never wins.
+    h.slow_storage(Duration::from_millis(1_500));
+    h.publish_artifact("art_other", 1, "Other", "markdown", b"# other").await;
+    h.machine.lock().unwrap().copy = Some(b"# wrong".to_vec());
+    assert_eq!(h.timed("art_other").await.1.as_deref(), Ok("# other"));
+
+    // A prompt storage is the only one asked.
+    h.slow_storage(Duration::ZERO);
+    h.publish_artifact("art_quick", 1, "Quick", "markdown", b"# quick").await;
+    let reads = h.machine_reads();
+    assert_eq!(h.timed("art_quick").await.1.as_deref(), Ok("# quick"));
+    assert_eq!(h.machine_reads(), reads);
+    h.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_kept_on_this_computer_is_read_without_a_request_and_only_when_it_is_right() {
+    let mut h = Harness::start_with(true, true).await;
+    let blob = h.publish_artifact("art_notes", 1, "Notes", "markdown", b"# notes").await;
+    h.keep_here(&blob, |_| {});
+    h.set_relay(Relay::Reject("not_found"));
+    assert_eq!(h.timed("art_notes").await.1.as_deref(), Ok("# notes"));
+    assert_eq!((h.blob_get_count(), h.storage_requests(), h.machine_reads()), (0, 0, 0));
+
+    // A damaged, cut or linked file is passed over.
+    h.set_relay(Relay::Serve);
+    for (n, artifact) in ["art_flip", "art_cut", "art_link"].into_iter().enumerate() {
+        let blob = h.publish_artifact(artifact, 1, "Notes", "markdown", artifact.as_bytes()).await;
+        let path = h.keep_here(&blob, |sealed| match n {
+            0 => *sealed.last_mut().unwrap() ^= 1,
+            1 => sealed.truncate(sealed.len() - 1),
+            _ => {}
+        });
+        if n == 2 {
+            let elsewhere = h.live_dir.join("elsewhere");
+            std::fs::rename(&path, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        }
+        assert_eq!(h.timed(artifact).await.1.as_deref(), Ok(artifact));
+        assert_eq!(h.storage_requests(), n + 1);
+    }
+
+    // A copy does not outlive the artifact.
+    let blob = h.publish_artifact("art_gone", 1, "Gone", "markdown", b"# gone").await;
+    h.keep_here(&blob, |_| {});
+    h.publish(vec![deleted_record("art_gone", 2, "Gone", "markdown")]).await;
+    assert_eq!(h.timed("art_gone").await.1, Err("not_found".into()));
     h.finish();
 }
 

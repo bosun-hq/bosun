@@ -955,6 +955,9 @@ fn moved_message(item: &QueueItem, now: i64) -> Option<Value> {
     if !payload["answers"].is_null() {
         entry["answers"] = payload["answers"].clone();
     }
+    if !payload["via"].is_null() {
+        entry["via"] = payload["via"].clone();
+    }
     // Such as the result of a subtask. The person didn't write it.
     if payload["origin"] == "agent" {
         entry["origin"] = json!("agent");
@@ -1405,6 +1408,7 @@ pub(crate) async fn start_queue(shared: &EngineShared, thread: &str) {
             "runtime": runtime.as_str(), "model": null, "attachments": entry["attachments"],
             "refs": entry.get("refs").cloned().unwrap_or_else(|| json!([])),
             "notAfter": entry["notAfter"], "signedQueue": true, "answers": entry["answers"],
+            "via": entry["via"],
         });
         let queued = shared.queue_store.enqueue_idempotent(
             thread,

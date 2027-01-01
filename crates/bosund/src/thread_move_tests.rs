@@ -394,12 +394,18 @@ async fn a_result_that_moves_along_stays_the_agents() {
     let payload = json!({ "text": "The subtask is done", "item": item, "origin": "agent", "from": "thr_child",
         "taskResultTask": "tsk_1", "taskResultAttempt": "tsk_1.a1", "delivery": "queue" });
     a.shared().queue_store.enqueue(&old, &payload.to_string(), QueueVia::Agent).unwrap();
+    // A message from an artifact still names it.
+    let (note, via) = ("msg_note", json!({ "kind": "artifact", "artifact": "art_1", "version": 2 }));
+    let payload = json!({ "text": "A note", "item": note, "from": "dev_x", "delivery": "queue", "signedQueue": true, "via": via });
+    a.shared().queue_store.enqueue(&old, &payload.to_string(), QueueVia::User).unwrap();
     let new = b.id();
     let result = a.step(&old, "prepare", &new.thread).await;
-    assert_eq!(result["queued"], 1);
+    assert_eq!(result["queued"], 2);
     a.give_blobs(&b);
     b.ok(continues(b.create_body(&new, Some("worktree")), &old, &result["package"])).await;
-    until("the result", || b.prompts(&new.thread).len() == 1).await;
+    until("both messages", || b.prompts(&new.thread).len() == 2).await;
+    let raw = b.shared().events.latest_record_of_item(&new.thread, note).unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<RecordBody>(&raw).unwrap().data["via"], via);
     let raw = b.shared().events.latest_record_of_item(&new.thread, item).unwrap().unwrap();
     let record: RecordBody = serde_json::from_str(&raw).unwrap();
     assert_eq!((record.kind.as_str(), record.data["origin"].as_str()), ("user_message", Some("agent")));

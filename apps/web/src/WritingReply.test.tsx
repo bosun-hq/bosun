@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render } from "@testing-library/react";
-import type { ArtifactItem } from "@bosun/client-core";
+import { act, cleanup, render } from "@testing-library/react";
+import type { ArtifactItem, BosunDataSource } from "@bosun/client-core";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
+import { useArtifactLoads } from "./state/artifact-loads.ts";
 import { MarkdownBody } from "./components/MarkdownBody.tsx";
 
 afterEach(cleanup);
@@ -17,19 +18,25 @@ it("never shows the marks of a reply that is still being written", () => {
   }
 }, 30_000);
 
-it("loads the content of a new version of the artifact that is open", () => {
+it("loads the content of a new version of the artifact that is open", async () => {
   const item = { kind: "artifact", id: "a", ts: 1, title: "网站", state: "active", artifactKind: "site", version: 1, previewHtml: "<p>1</p>" } as unknown as ArtifactItem;
-  const load = vi.fn();
-  const pane = (next: ArtifactItem, loading = false) => <ArtifactPreviewPane item={next} loading={loading} onRetryLoad={load} onClose={vi.fn()} />;
   const { previewHtml: _, ...bare } = item;
-  const second = { ...bare, version: 2 } as ArtifactItem;
-  const { rerender } = render(pane(item));
+  let shown = item;
+  const load = vi.fn(async () => {});
+  const source = {
+    connection: () => "connected", subscribe: () => () => {}, thread: () => ({ items: [shown] }), loadArtifactPreview: load,
+  } as unknown as BosunDataSource;
+  const Pane = ({ next }: { next: ArtifactItem }) => <ArtifactPreviewPane item={next} threadId="thr_1" loads={useArtifactLoads(source)} onClose={vi.fn()} />;
+  const { rerender } = render(<Pane next={item} />);
+  const show = (version: number) => act(async () => {
+    shown = { ...bare, version } as ArtifactItem;
+    rerender(<Pane next={shown} />);
+  });
   expect(load).not.toHaveBeenCalled();
-  rerender(pane(second));
+  await show(2);
   expect(load).toHaveBeenCalledTimes(1);
-  rerender(pane(second, true));
-  rerender(pane(second));
+  await show(2);
   expect(load).toHaveBeenCalledTimes(1);
-  rerender(pane({ ...second, version: 3 }));
+  await show(3);
   expect(load).toHaveBeenCalledTimes(2);
 });
