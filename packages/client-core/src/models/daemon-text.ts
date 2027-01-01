@@ -37,7 +37,7 @@ const REJECTION_TEXT: Readonly<Record<string, string>> = {
   gateway_no_models: "这个路径没有返回模型列表。请检查路径，或者直接填写模型名。",
   gateway_unreachable: "那台机器连不上这个地址。请检查地址，以及那台机器的网络和代理。",
   gateway_refused_key: "这个地址不接受这把密钥。请检查密钥。",
-  gateway_refused_request: "这个地址拒绝了请求。请检查第一个模型的名字，以及这把密钥能不能用它。",
+  gateway_refused_request: "这个地址拒绝了第一个模型的请求。可能是模型名不对，密钥不能用它，或者这个模型不支持需要的接口。",
   gateway_incompatible: "这个地址没有提供需要的接口。Claude Code 需要 Anthropic Messages，Codex 需要 OpenAI Responses。",
   gateway_busy: "这个地址能连上，但是现在不处理请求。可能是额度用完、请求太多，或者服务出错。",
   no_environment_key: "在这台机器的环境变量里没有找到 API 密钥。请检查终端的配置文件，或者直接填写密钥。",

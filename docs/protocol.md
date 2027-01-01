@@ -5558,7 +5558,8 @@ for Codex the Responses API of OpenAI.
   then as a bearer token, and the address for Codex as given, then with
   `/v1`, and keeps what works. On failure nothing is saved, and the reason
   is one of `gateway_unreachable`, `gateway_refused_key`,
-  `gateway_refused_request` (often a wrong model name),
+  `gateway_refused_request` (a wrong model name, or a model that the server
+  does not offer over this API),
   `gateway_incompatible` and `gateway_busy`. If the server answered, the
   rejection of `custom` and `models` carries `detail`: `HTTP` and the status,
   then the error message of the server, at most 300 characters, with every

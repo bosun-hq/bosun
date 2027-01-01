@@ -564,6 +564,7 @@ pub(crate) mod tests {
         for (body, expected) in [
             (r#"{"error":{"type":"x","message":"max_tokens is\n too low"}}"#, "HTTP 400: max_tokens is too low"),
             (r#"{"error":"no model"}"#, "HTTP 400: no model"),
+            (r#"{"error":{"message":"Model \"m\" uses openai protocol"}}"#, r#"HTTP 400: Model "m" uses openai protocol"#),
             (r#"{"detail":"bad key sk-test-0123456789, or Bearer sk-test-0123456789."}"#, "HTTP 400: bad key ***, or Bearer ***."),
             (r#"{"message":"密钥 sk-test-01...23456789 无效"}"#, "HTTP 400: 密钥 ***...*** 无效"),
             ("event: error\ndata: {\"error\":{\"message\":\"overloaded\"}}\n", "HTTP 400: overloaded"),
