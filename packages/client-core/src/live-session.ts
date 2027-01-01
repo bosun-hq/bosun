@@ -246,7 +246,7 @@ import type {
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
-import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, RUNTIME_SIGN_IN_TIMEOUT_MS, runtimeSignInCommand, runtimeSignInSecret, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, RUNTIME_SIGN_IN_TIMEOUT_MS, runtimeSignInCommand, runtimeSignInSecret, gatewayModelsCommand, gatewayModelsSecret, readGatewayModels, type GatewayAddress, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { stampReplacements, type ReplacementChanges } from "./models/machine-roster.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
@@ -5871,13 +5871,18 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
 
   async signInRuntime(machineId: MachineId, runtime: RuntimeId, how: RuntimeSignIn): Promise<RuntimeSignInCode | undefined> {
     this.onlineMachine(machineId);
-    const command = runtimeSignInCommand(runtime, how);
+    return readRuntimeSignInCode(await this.sealedSignIn(machineId, runtimeSignInCommand(runtime, how), runtimeSignInSecret(how)));
+  }
+
+  async gatewayModels(machineId: MachineId, runtime: RuntimeId, gateway: GatewayAddress): Promise<string[]> {
+    this.onlineMachine(machineId);
+    return readGatewayModels(await this.sealedSignIn(machineId, gatewayModelsCommand(runtime), gatewayModelsSecret(gateway)));
+  }
+
+  private sealedSignIn(machineId: MachineId, command: { op: string }, value: string | undefined) {
     const { box } = this.list.requireActive(machineId, "machine");
-    const value = runtimeSignInSecret(how);
     const sealed = value && b64u(sealBox(box, canonicalBytes({ request: machineId, bind: command.op, value })));
-    return readRuntimeSignInCode(await this.directoryCommand(
-      machineId, { ...command, ...(sealed && { sealed }) }, RUNTIME_SIGN_IN_TIMEOUT_MS,
-    ));
+    return this.directoryCommand(machineId, { ...command, ...(sealed && { sealed }) }, RUNTIME_SIGN_IN_TIMEOUT_MS);
   }
 
   renameMachine(machineId: MachineId, name: string): Promise<void> {

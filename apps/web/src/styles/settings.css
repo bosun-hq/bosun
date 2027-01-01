@@ -113,6 +113,13 @@
 .set-sign-in > .set-sign-in__code { flex-direction: column; padding: 12px; border: 1px solid var(--hairline); border-radius: 12px; }
 .set-sign-in__code code { font-family: var(--font-mono); font-size: 20px; line-height: 28px; color: var(--title); user-select: text; }
 .set-sign-in__code > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.set-models { display: flex; flex-direction: column; gap: 8px; }
+.set-models > div { max-height: 240px; overflow-y: auto; padding: 4px; border: 1px solid var(--hairline); border-radius: 12px; }
+.set-models > div > small { display: block; padding: 8px; }
+.set-models > div > label { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 8px; border-radius: 8px; }
+.set-models > div > label:hover { background: var(--fill-weak); }
+.set-models > div > label > input { flex-shrink: 0; margin: 0; accent-color: var(--title); }
+.set-models > div > label > span { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 14px; line-height: 20px; color: var(--body); overflow-wrap: anywhere; }
 .set-command { align-self: stretch; display: flex; flex-direction: column; gap: 4px; padding-top: 12px; }
 .set-command > div { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--fill-weak); }
 .set-command code { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 14px; line-height: 20px; color: var(--body); user-select: text; overflow-wrap: anywhere; }

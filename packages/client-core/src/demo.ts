@@ -401,6 +401,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsThreadBrief: true,
         supportsFork: true,
         supportsRuntimeSignIn: true,
+        supportsGatewayModels: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -507,6 +508,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsThreadBrief: true,
         supportsFork: true,
         supportsRuntimeSignIn: true,
+        supportsGatewayModels: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -574,6 +576,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsThreadBrief: true,
         supportsFork: true,
         supportsRuntimeSignIn: true,
+        supportsGatewayModels: true,
         supportsProjectTickets: true,
         supportsThreadLinks: true,
         supportsProjectFolders: true,
@@ -3270,6 +3273,10 @@ export function deriveWebPushCekAndNonce(
     }
     this.emit({ type: "machines" });
     return undefined;
+  }
+
+  async gatewayModels(): Promise<string[]> {
+    return ["qwen4-coder", "deepseek-v4", "kimi-k3", "glm-5.5", "llama-5-70b"];
   }
 
   async setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
