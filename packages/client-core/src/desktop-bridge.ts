@@ -42,7 +42,7 @@ import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { CommandRejection } from "./command-rejection.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
-import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, runtimeSignInCommand, runtimeSignInSecret, type MachineChange, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, readRuntimeSignInCode, runtimeSignInCommand, runtimeSignInSecret, gatewayModelsCommand, gatewayModelsSecret, readGatewayModels, type GatewayAddress, type MachineChange, type RuntimeSignIn, type RuntimeSignInCode } from "./machine-settings.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import {
   artifactDeleteCommand,
@@ -3485,6 +3485,10 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
   async signInRuntime(machineId: MachineId, runtime: RuntimeId, how: RuntimeSignIn): Promise<RuntimeSignInCode | undefined> {
     const key = runtimeSignInSecret(how);
     return readRuntimeSignInCode(await this.changeMachine(machineId, { ...runtimeSignInCommand(runtime, how), ...(key && { key }) }));
+  }
+
+  async gatewayModels(machineId: MachineId, runtime: RuntimeId, gateway: GatewayAddress): Promise<string[]> {
+    return readGatewayModels(await this.changeMachine(machineId, { ...gatewayModelsCommand(runtime), key: gatewayModelsSecret(gateway) }));
   }
 
   renameMachine(machineId: MachineId, name: string): Promise<void> {

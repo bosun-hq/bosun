@@ -28,12 +28,20 @@ const MAX_MODELS: usize = 16;
 /// Two of these and the refresh after them fit into the time that the clients wait.
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ANSWER_BYTES: u64 = 256 * 1024;
+/// Gateways of many vendors describe each model at length.
+const MAX_LIST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_LISTED_MODELS: usize = 500;
+const MAX_LISTED_ID_BYTES: usize = 32 * 1024;
 
 pub(crate) const UNREACHABLE: &str = "gateway_unreachable";
 pub(crate) const REFUSED_KEY: &str = "gateway_refused_key";
 pub(crate) const REFUSED_REQUEST: &str = "gateway_refused_request";
 pub(crate) const INCOMPATIBLE: &str = "gateway_incompatible";
 pub(crate) const BUSY: &str = "gateway_busy";
+pub(crate) const INVALID: &str = "gateway_invalid";
+pub(crate) const INVALID_PATH: &str = "gateway_path_invalid";
+/// The gateway has no list of models there, or an empty one.
+pub(crate) const NO_LIST: &str = "gateway_no_models";
 /// OpenAI or Anthropic does not take the key.
 pub(crate) const KEY_REFUSED: &str = "key_refused";
 /// They could not be asked, or did not say.
@@ -99,15 +107,42 @@ impl SavedKey {
 impl Gateway {
     /// Reads what the person typed. `runtime` decides where the path ends.
     pub(crate) fn parse(runtime: RuntimeId, url: &str, models: &Value) -> Option<Self> {
-        let mut url = usable_url(url)?;
-        if runtime == RuntimeId::Claude {
-            // People copy the address with the part that Claude Code adds itself.
-            url = url.strip_suffix("/v1").unwrap_or(&url).to_owned();
-        }
+        let url = Self::address(runtime, url)?;
         let models: Vec<String> = models.as_array()?.iter().map(|id| id.as_str().map(str::to_owned)).collect::<Option<_>>()?;
         let unique = models.iter().enumerate().all(|(at, id)| !models[..at].contains(id));
         let usable = (1..=MAX_MODELS).contains(&models.len()) && unique && models.iter().all(|id| is_valid_model_id(id));
         usable.then_some(Self { url, models, bearer: false })
+    }
+
+    fn address(runtime: RuntimeId, typed: &str) -> Option<String> {
+        let url = usable_url(typed)?;
+        // People copy the address with the part that Claude Code adds itself.
+        let without = url.strip_suffix("/v1").filter(|_| runtime == RuntimeId::Claude);
+        Some(without.map(str::to_owned).unwrap_or(url))
+    }
+
+    /// Asks the gateway at `url` which models it has. `path` is where the list is, if it is not at `/v1/models`.
+    pub(crate) async fn list_models(
+        runtime: RuntimeId, url: &str, path: Option<&str>, key: &SecretBytes,
+    ) -> Result<Vec<String>, &'static str> {
+        let url = Self::address(runtime, url).ok_or(INVALID)?;
+        let list = list_url(&url, path.unwrap_or_default()).ok_or(INVALID_PATH)?;
+        let key = String::from_utf8_lossy(key.as_bytes());
+        let bearer = vec![format!("Authorization: Bearer {key}")];
+        let (headers, env) = match runtime {
+            RuntimeId::Claude => (vec!["anthropic-version: 2023-06-01".to_owned(), format!("x-api-key: {key}")], claude_launch_env()),
+            _ => (bearer.clone(), codex_launch_env()),
+        };
+        let mut answer = send(&list, &headers, None, &env, MAX_LIST_BYTES).await.ok_or(UNREACHABLE)?;
+        if runtime == RuntimeId::Claude && matches!(answer.status, 401 | 403) {
+            answer = send(&list, &bearer, None, &env, MAX_LIST_BYTES).await.ok_or(UNREACHABLE)?;
+        }
+        match answer.status {
+            200 => listed_models(&answer.body).ok_or(NO_LIST),
+            401 | 403 => Err(REFUSED_KEY),
+            402 | 429 | 500.. => Err(BUSY),
+            _ => Err(NO_LIST),
+        }
     }
 
     pub(crate) fn default_model(&self) -> &str {
@@ -183,7 +218,7 @@ impl Gateway {
                 codex_launch_env(),
             ),
         };
-        let answer = send(&format!("{}{path}", self.url), &headers, Some(&body), &env).await.ok_or(UNREACHABLE)?;
+        let answer = send(&format!("{}{path}", self.url), &headers, Some(&body), &env, MAX_ANSWER_BYTES).await.ok_or(UNREACHABLE)?;
         judge(&answer, mark)
     }
 }
@@ -235,7 +270,7 @@ pub(super) async fn check_key(runtime: RuntimeId, server: &str, key: &SecretByte
         RuntimeId::Claude => (vec!["anthropic-version: 2023-06-01".to_owned(), format!("x-api-key: {key}")], claude_launch_env()),
         _ => (vec![format!("Authorization: Bearer {key}")], codex_launch_env()),
     };
-    let answer = send(&format!("{server}/v1/models"), &headers, None, &env).await.ok_or(KEY_UNCHECKED)?;
+    let answer = send(&format!("{server}/v1/models"), &headers, None, &env, MAX_ANSWER_BYTES).await.ok_or(KEY_UNCHECKED)?;
     match answer.status {
         200 => Ok(()),
         // A restricted key of OpenAI may not list models, and still be good for messages.
@@ -243,6 +278,51 @@ pub(super) async fn check_key(runtime: RuntimeId, server: &str, key: &SecretByte
         401 => Err(KEY_REFUSED),
         _ => Err(KEY_UNCHECKED),
     }
+}
+
+/// Where the list of models is. The key goes there too, so it is always on the server of `url`. `path` continues
+/// `url`, or is a whole address on the same server.
+fn list_url(url: &str, path: &str) -> Option<String> {
+    let path = path.trim();
+    let (path, query) = path.split_once('?').map_or((path, None), |(path, query)| (path, Some(query)));
+    let path = if path.is_empty() { "/v1/models" } else { path };
+    let whole = if path.starts_with('/') {
+        // The version may be in both.
+        let base = if path.starts_with("/v1/") { url.strip_suffix("/v1").unwrap_or(url) } else { url };
+        usable_url(&format!("{base}{path}"))?
+    } else {
+        usable_url(path)?
+    };
+    let server = |url: &str| url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    if server(&whole) != server(url) {
+        return None;
+    }
+    match query {
+        Some(query) if !query.bytes().all(|b| b.is_ascii_graphic() && !b"#\\\"<>^`{|}".contains(&b)) => None,
+        Some(query) => Some(format!("{whole}?{query}")),
+        None => Some(whole),
+    }
+}
+
+/// Reads the list of OpenAI and Anthropic, `{ data: [{ id }] }`, and the shorter forms that some gateways have.
+fn listed_models(body: &str) -> Option<Vec<String>> {
+    let list: Value = serde_json::from_str(body).ok()?;
+    let rows = [&list["data"], &list["models"], &list].into_iter().find_map(Value::as_array)?;
+    let mut models: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for row in rows {
+        let Some(id) = [row, &row["id"], &row["name"]].into_iter().find_map(Value::as_str) else { continue };
+        if !is_valid_model_id(id) || !seen.insert(id) {
+            continue;
+        }
+        bytes += id.len();
+        if models.len() == MAX_LISTED_MODELS || bytes > MAX_LISTED_ID_BYTES {
+            break;
+        }
+        models.push(id.to_owned());
+    }
+    (!models.is_empty()).then_some(models)
 }
 
 struct Answer {
@@ -266,7 +346,7 @@ fn judge(answer: &Answer, mark: &str) -> Result<(), &'static str> {
 /// `curl` knows the proxy and the certificates of this machine, as the runtimes do. It follows no redirect, and
 /// gets the key through its input, where no other program sees it.
 /// Without a `body` it reads.
-async fn send(url: &str, headers: &[String], body: Option<&Value>, env: &HashMap<String, String>) -> Option<Answer> {
+async fn send(url: &str, headers: &[String], body: Option<&Value>, env: &HashMap<String, String>, limit: u64) -> Option<Answer> {
     let mut child = Command::new("curl")
         .args(["--disable", "--silent", "--no-buffer", "--include", "--globoff", "--suppress-connect-headers"])
         .args(["--proto", "=http,https", "--max-time", &TEST_TIMEOUT.as_secs().to_string(), "--config", "-"])
@@ -292,7 +372,7 @@ async fn send(url: &str, headers: &[String], body: Option<&Value>, env: &HashMap
     drop(stdin);
     let mut output = Vec::new();
     // A slow model is no reason to refuse a gateway that has begun to answer.
-    let mut stdout = child.stdout.take()?.take(MAX_ANSWER_BYTES);
+    let mut stdout = child.stdout.take()?.take(limit);
     let _ = tokio::time::timeout(TEST_TIMEOUT + Duration::from_secs(1), stdout.read_to_end(&mut output)).await;
     read_answer(&String::from_utf8_lossy(&output))
 }
@@ -448,6 +528,76 @@ pub(crate) mod tests {
             assert_eq!(check_key(RuntimeId::Codex, &server(answer).await, &key).await, expected);
         }
         assert_eq!(check_key(RuntimeId::Codex, "http://127.0.0.1:1", &key).await, Err(KEY_UNCHECKED));
+    }
+
+    #[test]
+    fn the_list_of_models_is_on_the_same_server() {
+        for (url, path, expected) in [
+            ("https://a.example.com", "", "https://a.example.com/v1/models"),
+            ("https://a.example.com/v1", "", "https://a.example.com/v1/models"),
+            ("https://a.example.com/v1", " /v1/models ", "https://a.example.com/v1/models"),
+            ("https://a.example.com/v1", "/models", "https://a.example.com/v1/models"),
+            ("https://a.example.com/openai/v1", "", "https://a.example.com/openai/v1/models"),
+            ("https://a.example.com/x", "/list?version=1&all=true", "https://a.example.com/x/list?version=1&all=true"),
+            ("https://a.example.com/x", "?limit=9", "https://a.example.com/x/v1/models?limit=9"),
+            ("https://a.example.com/x/v1", "https://A.example.com/api/models", "https://a.example.com/api/models"),
+            ("http://127.0.0.1:4000", "//b.example.com/models", "http://127.0.0.1:4000//b.example.com/models"),
+        ] {
+            assert_eq!(list_url(url, path).as_deref(), Some(expected), "{url} {path}");
+        }
+        for path in [
+            "models", "https://b.example.com/v1/models", "http://a.example.com/v1/models", "https://a.example.com:8443/v1/models",
+            "https://a.example.com.b.example.com/", "https://a.example.com@b.example.com/", "@b.example.com/models", ":8443/models", "/../models", "/a b",
+            "/models#a", "/models?a=\"b", "/models?a\nurl=b",
+        ] {
+            assert_eq!(list_url("https://a.example.com", path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_models_is_read_in_its_usual_forms() {
+        for body in [
+            r#"{"object":"list","data":[{"id":"big","object":"model"},{"id":"a b"},{"id":"big"},{},{"id":"v/small"}]}"#,
+            r#"{"models":[{"name":"big"},{"name":"v/small"}]}"#,
+            r#"["big","v/small"]"#,
+        ] {
+            assert_eq!(listed_models(body).unwrap(), ["big", "v/small"], "{body}");
+        }
+        for body in ["", "<html>", "{}", r#"{"data":[]}"#, r#"{"data":[{"id":"big"}"#] {
+            assert_eq!(listed_models(body), None, "{body}");
+        }
+        let many: Vec<String> = (0..600).map(|n| format!("m{n}")).collect();
+        assert_eq!(listed_models(&json!(many).to_string()).unwrap().len(), MAX_LISTED_MODELS);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_says_which_models_it_has() {
+        let key = SecretBytes::new(b"sk-test".to_vec());
+        let list = |runtime, url: String, path: Option<&'static str>| {
+            let key = &key;
+            async move { Gateway::list_models(runtime, &url, path, key).await }
+        };
+        let url = server(|request| {
+            let bearer = request.contains("Authorization: Bearer sk-test\r\n");
+            match request.split(' ').nth(1).unwrap() {
+                "/v1/models" if bearer => (200, r#"{"data":[{"id":"big"}]}"#),
+                "/v1/models" => (401, ""),
+                "/other" if bearer => (200, r#"["small"]"#),
+                "/moved" => (302, r#"["small"]"#),
+                _ => (404, ""),
+            }
+        }).await;
+        for runtime in [RuntimeId::Codex, RuntimeId::Claude] {
+            assert_eq!(list(runtime, format!("{url}/v1"), None).await.unwrap(), ["big"]);
+            assert_eq!(list(runtime, url.clone(), Some("/moved")).await, Err(NO_LIST));
+            assert_eq!(list(runtime, url.clone(), Some("/none")).await, Err(NO_LIST));
+            assert_eq!(list(runtime, url.clone(), Some("https://example.com/models")).await, Err(INVALID_PATH));
+            assert_eq!(list(runtime, "http://example.com".into(), None).await, Err(INVALID));
+            assert_eq!(list(runtime, "http://127.0.0.1:1".into(), None).await, Err(UNREACHABLE));
+        }
+        assert_eq!(list(RuntimeId::Codex, url, Some("/other")).await.unwrap(), ["small"]);
+        let refused = server(|_| (401, "")).await;
+        assert_eq!(list(RuntimeId::Claude, refused, None).await, Err(REFUSED_KEY));
     }
 
     #[tokio::test]

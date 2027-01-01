@@ -49,8 +49,16 @@ enum Method {
     ChatGpt,
     /// A gateway. With `test`, nothing is saved.
     Custom { key: SecretBytes, gateway: Gateway, test: bool },
+    /// Asks a gateway for its models. Nothing is saved.
+    Models(ListRequest),
     /// Back to what the CLI itself is signed in with, which is still there.
     Own,
+}
+
+struct ListRequest {
+    key: SecretBytes,
+    url: String,
+    path: Option<String>,
 }
 
 fn parse(body: &Value, identity: &DeviceIdentity, now: i64) -> Result<(RuntimeId, Method), &'static str> {
@@ -58,7 +66,7 @@ fn parse(body: &Value, identity: &DeviceIdentity, now: i64) -> Result<(RuntimeId
     let method = body.get("method").and_then(Value::as_str).ok_or("invalid")?;
     let known = |key: &String| {
         ["op", "ckpt", "runtime", "method", "expiresAt"].contains(&key.as_str())
-            || (["api_key", "custom"].contains(&method) && key == "sealed")
+            || (["api_key", "custom", "models"].contains(&method) && key == "sealed")
             || (method == "custom" && key == "test")
     };
     let runtime = match body.get("runtime").and_then(Value::as_str) {
@@ -87,6 +95,7 @@ fn parse(body: &Value, identity: &DeviceIdentity, now: i64) -> Result<(RuntimeId
             let (key, gateway) = read_gateway(runtime, &sealed().ok_or("invalid")?)?;
             Method::Custom { key, gateway, test }
         }
+        "models" => Method::Models(read_list_request(&sealed().ok_or("invalid")?).ok_or("invalid")?),
         "environment" => Method::Environment,
         "chatgpt" if runtime == RuntimeId::Codex => Method::ChatGpt,
         "own" => Method::Own,
@@ -106,7 +115,19 @@ fn read_gateway(runtime: RuntimeId, value: &SecretBytes) -> Result<(SecretBytes,
     }
     let typed: Typed = serde_json::from_slice(value.as_bytes()).map_err(|_| "invalid")?;
     let key = usable_key(SecretBytes::new(typed.key.into_bytes())).ok_or("invalid")?;
-    Ok((key, Gateway::parse(runtime, &typed.url, &typed.models).ok_or("gateway_invalid")?))
+    Ok((key, Gateway::parse(runtime, &typed.url, &typed.models).ok_or(gateway::INVALID)?))
+}
+
+fn read_list_request(value: &SecretBytes) -> Option<ListRequest> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Typed {
+        key: String,
+        url: String,
+        path: Option<String>,
+    }
+    let typed: Typed = serde_json::from_slice(value.as_bytes()).ok()?;
+    Some(ListRequest { key: usable_key(SecretBytes::new(typed.key.into_bytes()))?, url: typed.url, path: typed.path })
 }
 
 /// Neither CLI looks at a key before its first message. Codex even saves an empty one.
@@ -133,6 +154,10 @@ async fn environment_key(runtime: RuntimeId) -> Option<SecretBytes> {
 /// Applies a verified `runtime_sign_in`. Returns what the answer carries.
 pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Map<String, Value>, &'static str> {
     let (runtime, method) = parse(body, &shared.identity, Utc::now().timestamp_millis())?;
+    if let Method::Models(ListRequest { key, url, path }) = &method {
+        let models = Gateway::list_models(runtime, url, path.as_deref(), key).await?;
+        return Ok(Map::from_iter([("models".to_owned(), json!(models))]));
+    }
     let binary = find_runtime_binary(runtime, &user_home()).ok_or("runtime_unavailable")?;
     // A wrong address or model would only show in a conversation.
     let method = match method {
@@ -177,7 +202,7 @@ pub(crate) async fn apply(shared: &Arc<EngineShared>, body: &Value) -> Result<Ma
             return Ok(Map::from_iter([("signIn".to_owned(), answer)]));
         }
         Method::ApiKey(key) => Some((key, None)),
-        Method::Environment => unreachable!("read above"),
+        Method::Environment | Method::Models(_) => unreachable!("handled above"),
         Method::Custom { key, gateway, .. } => Some((key, Some(gateway))),
         Method::Own => None,
     };
@@ -387,6 +412,26 @@ mod tests {
             assert_eq!(command(wrong, json!(null)).err(), Some(expected), "{field}");
         }
         assert_eq!(command(good, json!("yes")).err(), Some("invalid"));
+    }
+
+    #[test]
+    fn a_list_of_models_is_asked_for_with_a_sealed_address() {
+        let me = crate::crypto::create_device(DeviceRole::Machine);
+        let read = |value: Value| {
+            let body = json!({ "op": RUNTIME_SIGN_IN, "runtime": "codex", "method": "models", "expiresAt": 2_000,
+                "sealed": sealed(&me, &me.device, RUNTIME_SIGN_IN, &value.to_string()) });
+            match parse(&body, &me, 1_000) {
+                Ok((RuntimeId::Codex, Method::Models(asked))) => Ok((asked.key.as_bytes().to_vec(), asked.url, asked.path)),
+                Ok(_) => panic!(),
+                Err(reason) => Err(reason),
+            }
+        };
+        let url = "https://example.com";
+        assert_eq!(read(json!({ "key": KEY, "url": url })), Ok((KEY.into(), url.into(), None)));
+        assert_eq!(read(json!({ "key": KEY, "url": url, "path": "/models" })), Ok((KEY.into(), url.into(), Some("/models".into()))));
+        for wrong in [json!({ "url": url }), json!({ "key": "", "url": url }), json!({ "key": KEY, "url": url, "models": ["m"] })] {
+            assert_eq!(read(wrong), Err("invalid"));
+        }
     }
 
     #[cfg(unix)]

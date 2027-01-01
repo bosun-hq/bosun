@@ -1758,7 +1758,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `machine_remove` | `machine`, `expiresAt` | Authorizes revocation of that machine at the signing client's local enrollment controller (§5.13). Local client op, sensitive. |
 | `terminal_policy_set` | `mode` (`account`\|`disabled`), `ifRevision`, `expiresAt` | Saves the selected machine's terminal preference (§5.12). Client op, sensitive. |
 | `runtime_billing_set` | `runtime`, `mode`, `ifRevision`, `expiresAt` | Saves the selected machine's runtime billing preference (§5.14). Client op, sensitive. |
-| `runtime_sign_in` | `runtime`, `method`, `expiresAt`, `sealed` (with `api_key` and `custom` only), optional `test` (with `custom` only) | Signs Codex or Claude Code in on the machine (§5.19). Client op, sensitive. |
+| `runtime_sign_in` | `runtime`, `method`, `expiresAt`, `sealed` (with `api_key`, `custom` and `models` only), optional `test` (with `custom` only) | Signs Codex or Claude Code in on the machine (§5.19). Client op, sensitive. |
 | `runtime_update_checks_set` | `enabled`, `ifRevision`, `expiresAt` | Turns the selected machine's runtime CLI update checks on or off (§5.16). Client op, sensitive. |
 | `codex_reset_credit_details` | `account`, `expiresAt` | Reads the selected machine's current Codex reset-credit details (§5.15). Client op, sensitive. |
 | `read_ref` | `ref`, optional `range: [first,last]` | Reads an authorized reference at its source. The private result and access checks are in §5.5.1. |
@@ -2979,7 +2979,7 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
 - `terminal_policy_set` returns `accepted: applied` on a saved preference (§5.12). Its rejections are `expired`, `stale_revision`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op`, `unavailable` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, a transient pause with no result or acknowledgment (§5.1);
 - `runtime_update_checks_set` returns `accepted: applied` on a saved setting (§5.16), with no extra field. Its rejections are `invalid`, `expired`, `stale_revision`, `unavailable`, `not_client`, `missing_checkpoint`, `wrong_account`, `fork`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment;
 - `runtime_billing_set` returns `accepted: applied` on a saved runtime preference (§5.14). Its rejections are `expired`, `stale_revision`, `busy`, `unavailable`, `missing_checkpoint`, `wrong_account`, `fork`, `invalid`, `not_client`, `unsupported_op` and `internal_error`. A checkpoint ahead of the writer that it cannot yet verify is `list_behind`, with no result or acknowledgment.
-- `runtime_sign_in` returns `accepted: applied` once the sign-in is saved (§5.19), with `signIn` for `chatgpt`. Its rejections are `invalid`, `expired`, `runtime_unavailable`, `no_environment_key`, `key_refused`, `key_unchecked`, `sign_in_failed`, `gateway_invalid`, `gateway_unreachable`, `gateway_refused_key`, `gateway_refused_request`, `gateway_incompatible`, `gateway_busy`, `missing_checkpoint`, `fork`, `not_client`, `unsupported_op` and `internal_error`.
+- `runtime_sign_in` returns `accepted: applied` once the sign-in is saved (§5.19), with `signIn` for `chatgpt` and `models` for `models`. Its rejections are `invalid`, `expired`, `runtime_unavailable`, `no_environment_key`, `key_refused`, `key_unchecked`, `sign_in_failed`, `gateway_invalid`, `gateway_path_invalid`, `gateway_no_models`, `gateway_unreachable`, `gateway_refused_key`, `gateway_refused_request`, `gateway_incompatible`, `gateway_busy`, `missing_checkpoint`, `fork`, `not_client`, `unsupported_op` and `internal_error`.
 - `codex_reset_credit_details` returns `accepted: applied` with `codexResetCredits` (§5.15). Only that successful op carries the field. Its rejections are `expired`, `invalid`, `unsupported_op`, `not_client`, `unavailable`, `busy`, `internal_error` and the authenticated identity outcomes above. `list_behind` remains transient (§5.1).
 - other operation-specific reasons as enumerated by the contract for that operation.
 
@@ -5501,6 +5501,7 @@ ahead. The op is a client op and sensitive (§11.2).
 | `environment` | `codex`, `claude` | Uses `OPENAI_API_KEY` or `CODEX_API_KEY` for Codex and `ANTHROPIC_API_KEY` for Claude Code, from the writer's environment or the login shell of its user. Read once. Without one the answer is `no_environment_key`. |
 | `chatgpt` | `codex` | Starts Codex's sign-in with a device code. |
 | `custom` | `codex`, `claude` | Uses a gateway: the address, key and models in `sealed`. |
+| `models` | `codex`, `claude` | Asks a gateway for its models. Saves nothing. |
 | `own` | `codex`, `claude` | Deletes what the writer saved. The runtime uses its own sign-in again. |
 
 `sealed` is a sealed box to the machine's box key with the canonical JSON
@@ -5508,7 +5509,8 @@ ahead. The op is a client op and sensitive (§11.2).
 `"runtime_sign_in"` and `value` is the key, 1 to 4096 printable ASCII
 characters without spaces. For `custom`, `value` is a JSON text of the
 closed object `{ key, url, models }`, so nobody can pair a key with another
-address. It keeps the key out of every journal that holds
+address. For `models` it is a JSON text of the closed object
+`{ key, url, path? }`. It keeps the key out of every journal that holds
 the opened command. A client keeps the command out of its outbox. The key
 appears in no record, log line, inventory or answer. A key that is set in
 the environment is never used without this command or a choice under §5.14.
@@ -5563,6 +5565,17 @@ for Codex the Responses API of OpenAI.
   `codex-sign-in.json`, mode 0600. Codex reads the key from a second private
   file, `codex-gateway-key-*`, and keeps its own sign-in. Signing the machine
   out of the account deletes these files.
+- `models` reads the list at `/v1/models` of the address, without repeating
+  a `/v1` that the address ends with. `path` names another place: a path that
+  continues the address, or a whole address on the same scheme, host and port,
+  each with an optional query. Anything else is `gateway_path_invalid`, so the
+  key never goes to another server, and no redirect is followed. The key for
+  Claude Code is sent as `x-api-key`, then as a bearer token. The list is
+  `{ data: [{ id }] }` as at OpenAI and Anthropic, `{ models: […] }` or an
+  array, of objects with `id` or `name` or of texts. The accepted answer
+  carries `models`, at most 500 names and 32 KiB. Without one the answer is
+  `gateway_no_models`. A client then lets the person type the names, and it
+  offers the list only for a writer with `gatewayModels: true` (§11.5).
 - The models of the runtime's row are those of `models`, without effort
   levels. A conversation that names another model uses the first one.
 - The checks that OpenAI and Anthropic run for automatic mode are not used.
@@ -8371,6 +8384,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
   the machine publishes the complete list and omits the flag.
 - **`runtimeSignIn`.** Literal `true` says that the writer applies
   `runtime_sign_in` (§5.19). Clients offer the sign-in only then.
+  `gatewayModels: true` adds its method `models`.
 - **`runtimes[].apiKeyHost`.** With `apiKeyAuth`, the name of the gateway
   that gets the key (§5.19), with its port if the address has one. At most
   260 characters. Readers ignore it without `apiKeyAuth`.
