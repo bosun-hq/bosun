@@ -150,10 +150,15 @@ export function usageSnapshot(all: readonly Machine[], filter: UsageFilter, now:
     }
   }
   const readings = tokenReadings(machines, filter, now);
+  const ofClaude = (row: { runtime: string; account?: string | null; id?: string }) => row.runtime === "claude" && (row.account ?? row.id) === filter.account;
+  const claudeAccount = filter.account && machines.some(({ usage }) =>
+    [...(usage?.extended?.days ?? usage?.history?.days ?? []), ...(usage?.accounts ?? [])].some(ofClaude));
   return {
     ...history,
     range: filter.range,
     ...(limitNotes.length ? { limitNotes } : {}),
+    // The logs of Claude Code do not say whether a request was paid with a key.
+    ...(claudeAccount ? { accountNote: "Claude Code 用 API 密钥产生的用量，也可能算在这个订阅账号下。对账时请看 Claude Console 的账单。" } : {}),
     ...(limitGaps.length ? { limitGaps } : {}),
     ...(accounts.length ? { accounts } : {}),
     ...(readings.length ? { tokenReadings: readings } : {}),

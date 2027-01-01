@@ -1185,6 +1185,8 @@ export interface UsageSnapshot {
   buckets: UsageBucket[];
   models: UsageModelRow[];
   limits: QuotaLimitItem[];
+  /** What the figures of the chosen account may hold besides its own. */
+  accountNote?: string;
   /** Why quotas are missing or old, one line for each agent on a machine. */
   limitNotes?: string[];
   limitGaps?: QuotaGap[];

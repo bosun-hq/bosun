@@ -342,6 +342,49 @@ it("tries an address of one's own before it is used, and goes back to the agent'
   expect(screen.getByTestId("runtime-sign-in:codex")).toHaveTextContent("现在使用订阅账号");
 });
 
+it("asks before a key replaces the sign-in that Codex has on the machine", async () => {
+  const source = new DemoDataSource();
+  const machine = () => source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "codex"))!;
+  const signInRuntime = vi.spyOn(source, "signInRuntime");
+  const page = () => <RuntimesPage source={source} machine={{ ...machine() }} onSelectMachine={() => {}} />;
+  const { rerender } = render(page());
+  click("settings-runtime:codex");
+  type("runtime-key:codex", "sk-test");
+
+  // Each way in asks, and leaving the question changes nothing.
+  for (const start of [
+    () => fireEvent.keyDown(screen.getByTestId("runtime-key:codex"), { key: "Enter" }),
+    () => click("runtime-key-save:codex"),
+    () => click("runtime-key-environment:codex"),
+  ]) {
+    await act(async () => start());
+    expect(screen.getByTestId("runtime-replace-dialog")).toHaveTextContent("终端里的 Codex");
+    await act(async () => click("runtime-replace-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("runtime-replace-dialog")).toBeNull());
+    expect(screen.getByTestId("runtime-key:codex")).toHaveValue("sk-test");
+  }
+  expect(signInRuntime).not.toHaveBeenCalled();
+
+  signInRuntime.mockRejectedValueOnce(new Error("不接受这把密钥"));
+  await act(async () => click("runtime-key-save:codex"));
+  await act(async () => click("runtime-replace-confirm"));
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", { method: "api_key", key: "sk-test" });
+  expect(screen.getByTestId("runtime-sign-in-error:codex")).toHaveTextContent("不接受这把密钥");
+  expect(screen.getByTestId("runtime-key:codex")).toHaveValue("sk-test");
+
+  await act(async () => click("runtime-key-environment:codex"));
+  await act(async () => click("runtime-replace-confirm"));
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", { method: "environment" });
+
+  // Without a sign-in there is nothing to replace.
+  Object.assign(machine().runtimes.find(rt => rt.id === "codex")!, { login: "logged_out", apiKeyAuth: undefined });
+  rerender(page());
+  type("runtime-key:codex", "sk-other");
+  await act(async () => click("runtime-key-save:codex"));
+  expect(screen.queryByTestId("runtime-replace-dialog")).toBeNull();
+  expect(signInRuntime).toHaveBeenLastCalledWith(machine().id, "codex", { method: "api_key", key: "sk-other" });
+});
+
 it("shows the code for a sign-in with ChatGPT, and no sign-in where the machine is too old", async () => {
   const source = new DemoDataSource();
   const machine = source.machines().find(m => m.supportsRuntimeSignIn && m.online && m.runtimes.some(rt => rt.id === "codex"))!;
