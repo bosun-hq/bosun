@@ -23,6 +23,22 @@
 .composer-skeleton i { width: 96px; margin-bottom: 10px; }
 .composer-skeleton i:last-child { width: 28px; height: 28px; margin: 0; }
 
+/* The frame of the app while the session is checked (`SessionSkeleton.tsx`). */
+.boot-icon, .boot-title, .boot-actions > i, .boot-chips > i, .boot-dock i { display: block; flex-shrink: 0; border-radius: 8px; background: var(--fill-weak); }
+.boot-icon { width: 28px; height: 28px; }
+.boot-title { width: 144px; height: 10px; border-radius: 999px; background: var(--fill); }
+.boot-actions > i { width: 32px; height: 32px; }
+.boot-actions > i:first-child { flex: 1; background: var(--fill); }
+.boot-actions > i:last-child { width: 72px; }
+.boot-sidebar-rows { display: flex; flex-direction: column; gap: 4px; padding: 12px 8px; overflow: hidden; }
+.boot-chips > i { height: 36px; margin: 4px 0; border-radius: 999px; }
+.boot-home-rows { display: flex; flex-direction: column; padding: 8px 16px; }
+.boot-home-rows > .skeleton-row { min-height: 69px; align-items: center; }
+.boot-dock { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.boot-dock .mobile-dock__item { gap: 6px; }
+.boot-dock i { width: 20px; height: 20px; border-radius: 6px; background: var(--fill); }
+.boot-dock i:last-child { width: 28px; height: 6px; border-radius: 999px; }
+
 .load-failure { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 8px; }
 .load-failure > p { margin: 0; font-size: 12px; line-height: 16px; color: var(--danger); }
 @keyframes skeleton-pulse { 50% { opacity: 0.5; } }

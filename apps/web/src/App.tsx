@@ -1105,6 +1105,7 @@ function BosunShell({
       <SessionCheckSkeleton
         variant={skeletonVariant}
         desktop={isDesktop}
+        sidebarOpen={sidebarOpen}
         onRetry={() => {
           bootWithPendingOtpRef.current = false;
           setRestoreAttempt(v => v + 1);

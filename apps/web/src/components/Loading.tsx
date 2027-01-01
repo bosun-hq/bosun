@@ -20,15 +20,19 @@ export function useLoadPhase(busy: boolean): LoadPhase {
   return busy ? phase : "idle";
 }
 
+export const SkeletonRow = ({ title, detail, mark = true }: { title: string; detail: string; mark?: boolean }) => (
+  <div className="skeleton-row" aria-hidden="true">
+    {mark && <i className="skeleton-row__mark" />}
+    <div><i style={{ width: title }} /><i style={{ width: detail }} /></div>
+  </div>
+);
+
 /** Rows in the shape of a list of threads or tasks. The words are on the screen once the wait is long. */
 export function SkeletonRows({ testId, label, slow = false }: { testId: string; label: string; slow?: boolean }) {
   return (
     <div className="skeleton-rows" role="status" data-testid={testId}>
       {[["68%", "44%"], ["82%", "36%"], ["56%", "48%"]].map(([title, detail]) => (
-        <div key={title} className="skeleton-row" aria-hidden="true">
-          <i className="skeleton-row__mark" />
-          <div><i style={{ width: title }} /><i style={{ width: detail }} /></div>
-        </div>
+        <SkeletonRow key={title} title={title!} detail={detail!} />
       ))}
       <p className={slow ? undefined : "sr-only"}>{label}</p>
     </div>
@@ -47,23 +51,28 @@ export const ComposerSkeleton = ({ desktop }: { desktop: boolean }) => (
   <div className={desktop ? "composer-skeleton composer-skeleton--desktop" : "composer-skeleton"} aria-hidden="true"><div><i /><i /></div></div>
 );
 
-/** A thread that is on its way: two turns and the composer. */
-export function ThreadSkeleton({ testId, desktop }: { testId: string; desktop: boolean }) {
-  return (
-    <div className="thread-skeleton" role="status" data-testid={testId}>
-      <span className="sr-only">正在读取线程…</span>
-      <div className="thread-skeleton__page" aria-hidden="true">
-        <div className={desktop ? "timeline timeline--desktop" : "timeline timeline--phone"}>
-          <div className="thread-skeleton__sent" style={{ width: "38%" }} />
-          <Lines widths={["86%", "72%", "90%", "46%"]} />
-          <div className="thread-skeleton__sent" style={{ width: "26%" }} />
-          <Lines widths={["74%", "82%", "34%"]} />
-        </div>
+/** Two turns and the composer. */
+export const ThreadSkeletonBody = ({ desktop }: { desktop: boolean }) => (
+  <>
+    <div className="thread-skeleton__page" aria-hidden="true">
+      <div className={desktop ? "timeline timeline--desktop" : "timeline timeline--phone"}>
+        <div className="thread-skeleton__sent" style={{ width: "38%" }} />
+        <Lines widths={["86%", "72%", "90%", "46%"]} />
+        <div className="thread-skeleton__sent" style={{ width: "26%" }} />
+        <Lines widths={["74%", "82%", "34%"]} />
       </div>
-      <ComposerSkeleton desktop={desktop} />
     </div>
-  );
-}
+    <ComposerSkeleton desktop={desktop} />
+  </>
+);
+
+/** A thread that is on its way. */
+export const ThreadSkeleton = ({ testId, desktop }: { testId: string; desktop: boolean }) => (
+  <div className="thread-skeleton" role="status" data-testid={testId}>
+    <span className="sr-only">正在读取线程…</span>
+    <ThreadSkeletonBody desktop={desktop} />
+  </div>
+);
 
 /** The main area on a first sign-in, until it is known which thread is the newest. */
 export function OpeningThreads() {
