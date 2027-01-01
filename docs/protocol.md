@@ -9471,6 +9471,29 @@ Inside the channel it then requires that `device` and `role` of the `join_reques
 
 **Conformance.** It covers a repeated and an expired announcement, an announcement too far ahead, an announcement for a removed device, a request that names another device, role or account than the announcement, a forged device id, the hourly limit, and a sponsor that was removed itself.
 
+#### 11.8.2 Machines that the service makes
+
+A service can rent sandboxes from Berth and offer them as machines. It is optional, and only for accounts that the operator named. Such a machine is like any other for the relay, the device list and the clients: it makes its own device keys, and a client of the account adds it by §11.8.1. The service never has its device keys or the keys of the account.
+
+**Requests.** `POST /v0/cloud-machines` with `Authorization: Bosun-Device` (§3.6) and the body `{ op, agent? }`. `op` is `list`, `create`, `start`, `stop` or `delete`; all but `list` need `agent`, `claude` or `codex`. An account has at most one machine for each agent. Only an active client device may ask, not a machine. The answer to every `op` is the list as it is then:
+
+```json
+{ "agents": ["claude", "codex"], "machines": [{ "agent": "claude", "name": "Claude Code Sandbox", "state": "running", "device": "dev_…" }] }
+```
+
+- `state` is `starting`, `running`, `sleeping`, `failed`, `deleting` or `unknown` (Berth does not answer). `device` is there once the machine signed in. `error` is a code for why it failed, or why the last change to it did.
+- Work goes on after the answer. A client asks again to follow it, at most every 3 seconds.
+- An account without the permission gets `404 { code: "not_found" }`, like on a service without this. A client then shows nothing about it.
+- `409` has `code` `exists`, `full`, `busy`, `unavailable` or `no_machine`. `create` on a `failed` machine tries again with what is there.
+
+**Sign-in with a ticket.** The service makes a ticket of 32 random bytes, keeps only its SHA-256, and runs `bosun login --ticket --if-needed` in the sandbox with the ticket on standard input. bosund sends `POST /v0/machine-sign-in/ticket` with `{ ticket, device }` and gets what the other ways to sign in a machine get (§11.8), then it announces itself as there. A ticket is good for one use within 5 minutes, and only while the account has the permission; otherwise the answer is `410 { error: "expired" }`. bosund asks nothing in this mode, since whoever passed the ticket chose the account. A client of the account has to be online while the machine joins.
+
+**Waking** (`start`) also brings the sandbox up to date: it starts with the image that its template has now, on the same disk. If that image can't be had or does not start, it runs with the one it had.
+
+**Deleting** ends the sandbox with its disk. The client then removes the device from the account (§11.9), because its keys are gone. An account that loses the permission keeps its data: the service puts its machines to sleep and no longer shows them.
+
+**Trust.** Whoever runs the service or Berth can read the disk and the memory of these machines, and so what the agents there see and the account keys that the machine was given. On a machine of one's own this is not so. Clients MUST NOT make one without the person asking for it.
+
 ### 11.9 Revocation and key rotation (BOS-211)
 
 An active client revokes a device by appending `revoke` (§11.2), with a `cutoff` for a machine.

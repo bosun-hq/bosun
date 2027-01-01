@@ -110,6 +110,9 @@ enum Commands {
         /// Read a pairing code or invitation from standard input.
         #[arg(long, conflicts_with = "headless")]
         code: bool,
+        /// Read a one-time ticket from standard input, for a machine that the account server made.
+        #[arg(long, hide = true, conflicts_with_all = ["headless", "code"])]
+        ticket: bool,
         /// Name of this machine for the approval.
         #[arg(long)]
         name: Option<String>,
@@ -657,8 +660,8 @@ fn main() -> ExitCode {
                 .await
                 .map(done)
             }
-            Commands::Login { headless, code, name, relay, if_needed } => {
-                let options = LoginOptions { headless, code_from_stdin: code, name };
+            Commands::Login { headless, code, ticket, name, relay, if_needed } => {
+                let options = LoginOptions { headless, code_from_stdin: code, ticket, name };
                 enroll::login(paths, options, relay, if_needed).await?;
                 Ok(ExitCode::SUCCESS)
             }

@@ -36,6 +36,8 @@ import { stagingDeletionFixtureEmail, stagingEmailHeader, stagingOtpHeader, stag
 import { isNotServing } from "./serving.ts";
 import { ThreadPurge } from "./thread-purge.ts";
 import { deletionReply, readDeletionMarker, type DeletionRow } from "./thread-deletion-journal.ts";
+import { CloudMachines, CLOUD_MACHINES_PATH, type CloudMachineOptions } from "./cloud-machines.ts";
+import { cloudMachineStore } from "./cloud-machine-store.ts";
 import { Websites, WEBSITES_PATH, WEBSITES_FINALIZE_PATH, WEBSITES_DELETE_PATH, type WebsiteOptions } from "./websites.ts";
 import { errorCode, forwardDirect, isId, parseCommand, parseDevice, parseDisc, parseFrame, parseGrantEnv, parseMeta, parseRecord, validated } from "./wire.ts";
 
@@ -82,6 +84,8 @@ export interface RelayOptions {
   blobs?: Omit<BlobOptions, "now" | "active" | "managed">;
   /** Puts the pages of agents on here.now with the key of this service. */
   websites?: WebsiteOptions;
+  /** Rents machines from Berth for the accounts that its settings allow. */
+  cloudMachines?: CloudMachineOptions;
   /** Accounts explicitly enabled after the service, writer and clients are compatible. */
   threadDeletionAccounts?: ReadonlySet<string>;
   /** Independent owner-only recovery rotation checkpoint witness. */
@@ -450,14 +454,14 @@ export function serveRelay(
   const uploadNonces = new DeviceHttpAuthNonceCache(undefined, undefined, cluster);
   const uploadDeviceBudget = requestWindow("upload-device", 120);
   const uploadIpBudget = requestWindow("upload-ip", 600);
-  const authenticateUploadDevice = (ip: string): DeviceHttpAuthenticator => async (req, rawBody, path) => {
-    if (!blobs || !accepting) return { ok: false, status: 401, code: "unauthorized" };
+  const authenticateDevice = (origin: string | undefined, ip: string): DeviceHttpAuthenticator => async (req, rawBody, path) => {
+    if (!origin || !accepting) return { ok: false, status: 401, code: "unauthorized" };
     if (!await uploadIpBudget(ip)) return { ok: false, status: 429, code: "rate_limited" };
     return verifyDeviceHttpAuth({
       header: req.headers.get("authorization"),
       method: req.method,
       path,
-      origin: blobs.uploadOrigin,
+      origin,
       rawBody,
       now: now(),
       nonces: uploadNonces,
@@ -488,6 +492,7 @@ export function serveRelay(
       },
     });
   };
+  const authenticateUploadDevice = (ip: string) => authenticateDevice(blobs?.uploadOrigin, ip);
   // The clients prove who they are for the origin of the uploads, so there is none without storage.
   const websites = blobs && opts.websites && new Websites(opts.websites, requestWindow("websites", 20));
   const purge = new ThreadPurge(store.db, now, blobs && opts.blobs && {
@@ -2045,6 +2050,7 @@ export function serveRelay(
     listOf, now,
     ...(cluster && { cluster }),
     ...(webPushPublicKey && { webPushPublicKey }),
+    redeemCloudTicket: async (ticket, device) => cloud?.redeem(ticket, device),
     withAccount: (account, fn) => runWrite(`acc:${account}`, fn),
     recovery: {
       configured: () => rotation.configured,
@@ -2106,6 +2112,7 @@ export function serveRelay(
   }
   let accounts: ReturnType<typeof createAccounts>;
   let push: RelayPush | undefined;
+  let cloud: CloudMachines | undefined;
   let initialized = false;
 
   async function initialize() {
@@ -2113,6 +2120,18 @@ export function serveRelay(
     else {
       accounts = createAccounts();
       await accounts?.ready;
+    }
+    if (opts.cloudMachines && opts.accountAuth) {
+      cloud ??= new CloudMachines(opts.cloudMachines, cloudMachineStore(store), {
+        relay: opts.accountAuth.origin.replace(/^http/, "ws"), now,
+        budget: requestWindow("cloud-machines", 120),
+        isClient: async (account, device) => {
+          const member = (await listOf(account)).get(device);
+          return member?.role === "client" && member.revokedSeq === undefined;
+        },
+        enabled: async account => (await relayAccount(store, account))?.disabled === 0,
+        background: work => { void trackWrite(work).catch(() => { stats.handler_errors_total++; }); },
+      });
     }
     await rotation.verify();
     await purge.reconcile();
@@ -2637,6 +2656,11 @@ export function serveRelay(
         if (!websites) return Response.json({ code: "not_configured" }, { status: 404, headers: { "Cache-Control": "no-store" } });
         return trackWrite(websites.handleRequest(req, url.pathname, authenticateUploadDevice(clientIp())));
       }
+      if (url.pathname === CLOUD_MACHINES_PATH) {
+        if (!accepting) return unavailable();
+        if (!cloud) return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+        return trackWrite(cloud.handleRequest(req, authenticateDevice(opts.accountAuth?.origin, clientIp())));
+      }
       if (url.pathname === "/health") return health(url.pathname);
       // What this deployment can do, for whoever set it up. It says nothing about how it is configured.
       if (url.pathname === "/v0/capabilities" && req.method === "GET") {
@@ -2983,6 +3007,7 @@ export function serveRelay(
     // One replica is enough. If it stops halfway, the next period continues.
     if (cluster && !await cluster.turn("sweep", 60_000).catch(() => false)) return;
     schedulePurge();
+    if (cloud) void trackWrite(cloud.sweep()).catch(() => { stats.handler_errors_total++; });
     if (push && initialized) void trackWrite(push.prune()).catch(() => { stats.handler_errors_total++; });
     if (blobs) {
       void trackWrite(blobs.collect()).catch(() => { stats.handler_errors_total++; });
@@ -3022,6 +3047,7 @@ export function serveRelay(
       accepting = false;
       blobs?.stop();
       purge.stop();
+      cloud?.close();
       clearInterval(heartbeat);
       clearInterval(sweeper);
       clearInterval(pushSweeper);

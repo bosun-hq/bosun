@@ -33,6 +33,7 @@ import {
 import { ProtocolError } from "@bosun/protocol";
 import { BottomSheet, SegmentedControl, StatusDot } from "./Primitives.tsx";
 import { ActionButton, Spinner } from "./kit.tsx";
+import { SandboxPanel, useSandboxes } from "../settings/CloudMachines.tsx";
 
 type OnboardingStage =
   | { kind: "idle" }
@@ -130,6 +131,9 @@ export function ConnectMachineDialog({
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
   const [reconnecting, setReconnecting] = useState(false);
+  const sandboxes = useSandboxes(source, open);
+  const [sandboxTab, setSandboxTab] = useState(false);
+  useEffect(() => { if (!open) setSandboxTab(false); }, [open]);
 
   const revokeActiveInvite = useCallback(() => {
     runIdRef.current += 1;
@@ -431,8 +435,21 @@ export function ConnectMachineDialog({
     stage.kind === "error" ||
     stage.kind === "unsupported";
 
-  const content = (
+  // Not while a machine is being confirmed.
+  const tabs = sandboxes && (showSetupControls || stage.kind === "offline") && (
+    <SegmentedControl<"own" | "sandbox"> role="tablist" label="要连接的机器" testId="connect-kind" size="sm" touch={!desktop}
+      value={sandboxTab ? "sandbox" : "own"} onChange={kind => setSandboxTab(kind === "sandbox")}
+      items={[{ id: "own", label: "我的设备", testId: "connect-kind:own" }, { id: "sandbox", label: "Sandbox", testId: "connect-kind:sandbox" }]} />
+  );
+  const showSandbox = Boolean(tabs) && sandboxTab;
+  const content = sandboxes && showSandbox ? (
     <div className="bosun-connect-modal__body" data-testid="connect-machine-body">
+      {tabs}
+      <SandboxPanel source={source} sandboxes={sandboxes} />
+    </div>
+  ) : (
+    <div className="bosun-connect-modal__body" data-testid="connect-machine-body">
+      {tabs}
       {/* Platform selector (only actual supported targets: Linux x86_64 & macOS arm64) */}
       {showSetupControls && (
         <div className="bosun-connect-modal__section">
@@ -942,7 +959,7 @@ export function ConnectMachineDialog({
               连接机器
             </h3>
             <p className="bosun-connect-modal__desc">
-              在运行代理的 Linux 或 macOS 机器上执行一次性配对命令，就能把它加入账号。
+              {showSandbox ? "创建一个云端的隔离环境，它会自动加入账号。" : "在运行代理的 Linux 或 macOS 机器上执行一次性配对命令，就能把它加入账号。"}
             </p>
           </div>
           <button
