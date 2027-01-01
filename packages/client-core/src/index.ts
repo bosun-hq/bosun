@@ -1,6 +1,7 @@
 export * from "./types.ts";
 export * from "./automation.ts";
 export * from "./artifact-bundle.ts";
+export { noteArtifactTiming } from "./artifact-source.ts";
 export * from "./machine-onboarding.ts";
 export { PAIRING_ERROR_TEXT } from "./desktop-machine-invite.ts";
 export * from "./pending-otp.ts";

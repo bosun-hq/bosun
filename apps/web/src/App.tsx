@@ -102,6 +102,7 @@ import {
   usageToolbarLayout,
   type UsageController,
 } from "./screens/UsageTab.tsx";
+import { useArtifactLoads } from "./state/artifact-loads.ts";
 import { clearPictures } from "./state/pictures.ts";
 import { clearKept } from "./state/kept.ts";
 import { jumpIn } from "./state/jump.ts";
@@ -396,10 +397,6 @@ function BosunShell({
   const [subtaskNotice, setSubtaskNotice] = useState<{ parentThreadId: ThreadId; message: string } | null>(null);
   const [mobileReturnParentId, setMobileReturnParentId] = useState<ThreadId | null>(null);
   const [mobileArtifact, setMobileArtifact] = useState<{ threadId: ThreadId; artifactId: string } | null>(null);
-  const [artifactLoadByKey, setArtifactLoadByKey] = useState<
-    Record<string, { loading: boolean; error: string | null }>
-  >({});
-  const artifactLoadSeqRef = useRef(0);
   const [findOpen, setFindOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [connectMachineOpen, setConnectMachineOpen] = useState(false);
@@ -517,6 +514,7 @@ function BosunShell({
   }, [initialSource, restoreAttempt, authServices, getAuthStore, getKeyStore]);
 
   const activeSource = auth.status === "authenticated" ? auth.source : null;
+  const artifactLoads = useArtifactLoads(activeSource);
   useEffect(() => {
     if (activeThreadId) activeSource?.threadOpened?.(activeThreadId);
   }, [activeSource, activeThreadId]);
@@ -574,8 +572,7 @@ function BosunShell({
     setMoves([]);
     setMobileReturnParentId(null);
     setMobileArtifact(null);
-    artifactLoadSeqRef.current += 1;
-    setArtifactLoadByKey({});
+    artifactLoads.clear();
     setFindOpen(false);
     setCreatingThread(false);
     setProjectDrafts({});
@@ -602,8 +599,7 @@ function BosunShell({
       setMoves([]);
       setMobileReturnParentId(null);
       setMobileArtifact(null);
-      artifactLoadSeqRef.current += 1;
-      setArtifactLoadByKey({});
+      artifactLoads.clear();
       setInAppBanners([]);
       seenAttentionIdsRef.current = null;
     }
@@ -1482,8 +1478,7 @@ function BosunShell({
     setSubtaskNotice(null);
     setMobileReturnParentId(null);
     setMobileArtifact(null);
-    artifactLoadSeqRef.current += 1;
-    setArtifactLoadByKey({});
+    artifactLoads.clear();
     setFindOpen(false);
     workspace.assignThreadToFocusedPane(threadId, itemId ?? null);
     if (pushHistory) {
@@ -1515,31 +1510,6 @@ function BosunShell({
     setStartedThreadId(threadId);
   };
 
-  const triggerArtifactPreviewLoad = (targetThreadId: ThreadId, artifactId: string) => {
-    if (!source.loadArtifactPreview) return;
-    const snap = source.thread(targetThreadId);
-    const art = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
-    if (!art || art.state !== "active" || art.previewHtml || art.previewText) return;
-    const key = `${targetThreadId}:${artifactId}`;
-    const generation = artifactLoadSeqRef.current;
-    setArtifactLoadByKey(prev => ({ ...prev, [key]: { loading: true, error: null } }));
-    void source
-      .loadArtifactPreview(targetThreadId, artifactId)
-      .then(() => {
-        if (artifactLoadSeqRef.current !== generation) return;
-        setArtifactLoadByKey(prev => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
-      })
-      .catch(err => {
-        if (artifactLoadSeqRef.current !== generation) return;
-        const message = err instanceof Error && err.message ? err.message : "无法加载产物内容，请稍后重试。";
-        setArtifactLoadByKey(prev => ({ ...prev, [key]: { loading: false, error: message } }));
-      });
-  };
-
   /** Shows a tab in the panel of the thread that is asked about. The panel that already shows that thread keeps it. */
   const openInPanel = (threadId: ThreadId, shown: PanelTab, focusItem?: string) => {
     const allThreads = source.threads();
@@ -1556,7 +1526,6 @@ function BosunShell({
     const snap = source.thread(targetThreadId);
     const art = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
     if (art?.state === "deleted") return;
-    triggerArtifactPreviewLoad(targetThreadId, artifactId);
 
     if (isDesktop) {
       openInPanel(targetThreadId, {
@@ -1566,6 +1535,8 @@ function BosunShell({
         title: art?.title ?? "产物",
         artifactKind: art?.artifactKind ?? "html",
       }, artifactId);
+      // Last: another thread on the screen clears what was loading.
+      artifactLoads.load(targetThreadId, artifactId);
       return;
     }
 
@@ -1575,6 +1546,7 @@ function BosunShell({
     setActiveThreadId(targetThreadId);
     setFindOpen(false);
     setMobileArtifact({ threadId: targetThreadId, artifactId });
+    artifactLoads.load(targetThreadId, artifactId);
   };
 
   const openSubtaskSplit = (parentThreadId: ThreadId, subtask: SubtaskItem) => {
@@ -2349,9 +2321,6 @@ function BosunShell({
                   changePanel(activeSnapshot.summary.id, change);
                   const next = activeTab(change(panel));
                   if (next?.kind === "terminal") setTerminalThread(null);
-                  if (next?.kind === "artifact" && !artifactLoadByKey[`${next.threadId}:${next.artifactId}`]) {
-                    triggerArtifactPreviewLoad(next.threadId, next.artifactId);
-                  }
                 }}
                 drawer={panelDrawer}
                 theme={resolvedTheme}
@@ -2364,10 +2333,7 @@ function BosunShell({
                   return owner?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
                 }}
                 onOpenPublishSettings={() => setDesktopSettings({ section: "publish" })}
-                artifactLoadState={(tid, aid) => artifactLoadByKey[`${tid}:${aid}`] ?? { loading: false, error: null }}
-                {...(source.loadArtifactPreview
-                  ? { onRetryArtifactLoad: (tid, aid) => triggerArtifactPreviewLoad(tid, aid) }
-                  : {})}
+                {...(source.loadArtifactPreview ? { artifactLoads } : {})}
                 renderChildPane={child => (
                   <ThreadScreen
                     key={`right-split:${child.threadId}`}
@@ -2531,16 +2497,9 @@ function BosunShell({
                   item={mobileArtifactItem}
                   theme={resolvedTheme}
                   mobile
-                  loading={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.loading ?? false}
-                  loadError={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.error ?? null}
                   source={source}
                   threadId={mobileArtifact.threadId}
-                  {...(source.loadArtifactPreview
-                    ? {
-                        onRetryLoad: () =>
-                          triggerArtifactPreviewLoad(mobileArtifact.threadId, mobileArtifact.artifactId),
-                      }
-                    : {})}
+                  {...(source.loadArtifactPreview ? { loads: artifactLoads } : {})}
                   onClose={() => setMobileArtifact(null)}
                   {...(source.openArtifactExternal && mobileArtifactItem?.state === "active"
                     ? {

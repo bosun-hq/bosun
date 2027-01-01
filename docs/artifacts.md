@@ -182,7 +182,7 @@ Bosun Artifacts 让运行在任意机器（macOS / Linux）上的 Agent（Claude
 
 Bosun 给每个会话的说明要求 Agent：做好给用户看的 HTML 页面、报告或静态站点后直接 `publish_artifact`，改动后用同一个 `id` 更新，不要另开本地服务器或只给 localhost 地址。
 
-账号存储里没有产物文件时，客户端用 `fs.readAttachment` 向生成它的机器读取（`docs/protocol.md` §5.6.5），机器随后补传。加入账号之前的线程，其产物随账号副本一起上传；旧版本漏传的，在机器下次连接时补传。
+账号存储里没有产物文件时，客户端用 `fs.readAttachment` 向生成它的机器读取（`docs/protocol.md` §5.6.5），机器随后补传。不超过 1 MiB 的产物，存储 1 秒内没有给出内容时也会同时问这台机器一次，先通过校验的那份生效。桌面端在生成它的电脑上直接读取后台服务留下的密文，不发请求。网页端从存储下载需要存储桶允许网页来源跨域读取（见 `apps/api/README.md`）。加入账号之前的线程，其产物随账号副本一起上传；旧版本漏传的，在机器下次连接时补传。
 
 > CLI `bosun artifact` 通过本机 `bosund` 私有 IPC（结合环境变量 `BOSUN_THREAD_ID` 与会话 token）执行；stdout 默认只打印 `artifactId` 一行方便脚本捕获，`--json` 输出完整元数据。所有子进程调用严守硬性规则 #5（argv 数组）。
 

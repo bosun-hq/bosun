@@ -286,6 +286,9 @@ Mount credentials and set `S3_ACCESS_KEY_ID_FILE`, `S3_SECRET_ACCESS_KEY_FILE` a
 `S3_SESSION_TOKEN_FILE` (environment fallbacks `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
 `S3_SESSION_TOKEN` are also accepted when secret files are not mounted). The S3 URL must be
 reachable over HTTPS by uploading and receiving devices.
+The web app reads and writes the bucket from the browser, so the bucket needs a CORS rule that allows `GET` and `PUT` and any
+request header from the address of the web app. Without it a browser refuses every download, and the web app can show a file
+only while the computer that made it is online. The desktop app does not need the rule.
 To check a deployment, open `/v0/capabilities`: `{"attachments":true}` means that the service started with a bucket. It does not
 test the credentials. The `listening` line in the log says the same, and `attachment_storage_off` names the `S3_*` settings that are
 set while `S3_BUCKET` is empty, never their values.

@@ -55,7 +55,7 @@ const snapshot = (
   } as never;
 };
 
-type Reply = { outcome?: Record<string, unknown>; snapshot?: BridgeSnapshotPayload } | Error;
+type Reply = { outcome?: Record<string, unknown>; snapshot?: BridgeSnapshotPayload; look?: number } | Error;
 
 const makeBridge = (initial: BridgeSnapshotPayload, reply: (action: Record<string, unknown>) => Reply | Promise<Reply>) => {
   const actions: Record<string, unknown>[] = [];
@@ -70,7 +70,7 @@ const makeBridge = (initial: BridgeSnapshotPayload, reply: (action: Record<strin
         if (answer instanceof Error) {
           return new Response(JSON.stringify({ ok: false, error: answer.message }), { status: 400 });
         }
-        return new Response(JSON.stringify({ ok: true, outcome: answer.outcome ?? { kind: "ok" }, snapshot: answer.snapshot }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, outcome: answer.outcome ?? { kind: "ok" }, snapshot: answer.snapshot, look: answer.look }), { status: 200 });
       },
     },
   );
@@ -231,6 +231,28 @@ describe("desktop bridge artifacts", () => {
     expect((refused as ProtocolError).code).toBe("not_found");
     expect(await bridge.loadArtifactPreview(THREAD, "art_missing").catch(err => (err as ProtocolError).code)).toBe("not_found");
     expect(actions).toHaveLength(before);
+    bridge.close();
+  });
+
+  test("a new version does not join the load of the one before, and content does not wait for the rest of the app", async () => {
+    const answers: ((reply: Reply) => void)[] = [];
+    let latest: BridgeSnapshotPayload | undefined;
+    const { bridge, actions, artifact } = makeBridge(snapshot([card("art_html")]), action =>
+      action.kind === "loadArtifactPreview" ? new Promise(resolve => answers.push(resolve)) : { snapshot: latest! });
+    const content = (version: number): Reply => ({ outcome: { kind: "artifactPreview", artifactId: "art_html", version, html: `<h1>v${version}</h1>` }, look: 9_999 });
+    const first = bridge.loadArtifactPreview(THREAD, "art_html");
+    latest = snapshot([card("art_html", { version: 2 })]);
+    await bridge.interrupt(THREAD);
+    const second = bridge.loadArtifactPreview(THREAD, "art_html");
+    expect(actions.filter(action => action.kind === "loadArtifactPreview")).toHaveLength(2);
+    const started = performance.now();
+    answers[1]!(content(2));
+    await second;
+    expect(artifact("art_html")?.previewHtml).toBe("<h1>v2</h1>");
+    answers[0]!(content(1));
+    await first;
+    expect(artifact("art_html")?.previewHtml).toBe("<h1>v2</h1>");
+    expect(performance.now() - started).toBeLessThan(1_000);
     bridge.close();
   });
 
