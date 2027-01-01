@@ -329,12 +329,131 @@ describe("what a device shows after a restart", () => {
     await until(() => session.machines().some(m => m.online && m.supportsAttachmentRead));
     h.onCommand(envelope => h.refuseFile(envelope, "not_found"));
     await expect(load()).rejects.toMatchObject({ code: "not_found", message: "没有找到产物文件，它可能还没上传。请让生成它的电脑保持在线，再重试" });
+    h.onCommand(envelope => h.replyFile(envelope, "blob", page.map(byte => byte ^ 1)));
+    await expect(load()).rejects.toMatchObject({ code: "integrity" });
     h.onCommand(envelope => {
       expect(h.openBody(envelope)).toMatchObject({ op: "fs.readAttachment", path: "art_tides/art_tides" });
       h.replyFile(envelope, "blob", page);
     });
     await load();
     expect(session.thread(h.thread)!.items.find(item => item.id === "art_tides")).toMatchObject({ previewHtml: expect.stringContaining("Tides") });
+  });
+
+  /** An account with one Markdown artifact whose storage a browser cannot read: fetch throws, as it does without CORS. */
+  async function unreadableMarkdown() {
+    const h = await createAccountHarness();
+    h.header();
+    const text = "# 潮汐\n\n| 港口 | 高潮 |\n| --- | --- |\n| 厦门 | 06:12 |\n";
+    const page = new TextEncoder().encode(text);
+    const sealed = sealBlob(page);
+    const { size, ...kept } = sealed.reference;
+    h.blobs.set(kept.blob, sealed.ciphertext);
+    h.append({
+      item: "art_notes", kind: "artifact",
+      data: { artifact: "art_notes", version: 1, state: "active", title: "Notes", artifactKind: "markdown", bytes: size, sha256: b64u(sha256(page)), ...kept, replies: false, updatedAt: Date.now() } as RecordBody["data"],
+    });
+    h.fetchStorage = async () => { throw new TypeError("Failed to fetch"); };
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => h.items(session).includes("art_notes"));
+    return {
+      h, session, page, text,
+      load: () => session.loadArtifactPreview(h.thread, "art_notes"),
+      shown: () => session.thread(h.thread)!.items.find(item => item.id === "art_notes") as { previewText?: string },
+    };
+  }
+
+  test("a Markdown artifact that the browser cannot fetch from the storage comes from its machine", async () => {
+    const { h, session, page, text, load, shown } = await unreadableMarkdown();
+    h.announce({ attachmentRead: true });
+    await until(() => session.machines().some(m => m.online && m.supportsAttachmentRead));
+    h.onCommand(envelope => h.replyFile(envelope, "blob", page));
+    await load();
+    expect(shown().previewText).toBe(text);
+  });
+
+  test("an artifact that neither the storage nor its machine gives says what each of them needs", async () => {
+    const { h, session, load } = await unreadableMarkdown();
+    await expect(load()).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("生成它的电脑不在线") });
+    h.announce({ attachmentRead: true });
+    await until(() => session.machines().some(m => m.online && m.supportsAttachmentRead));
+    h.onCommand(envelope => h.refuseFile(envelope, "not_found"));
+    await expect(load()).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("生成它的电脑上也没有这个文件了") });
+  });
+
+  test("a late answer for an older version of a site does not take the files of the newer one away", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    /** One `index.html` in a ustar archive. */
+    const site = (html: string) => {
+      const file = new TextEncoder().encode(html);
+      const tar = new Uint8Array(2048);
+      const put = (at: number, text: string) => tar.set(new TextEncoder().encode(text), at);
+      put(0, "index.html"); put(100, "0000644\0"); put(124, `${file.length.toString(8).padStart(11, "0")}\0`); put(148, "        "); put(156, "0"); put(257, "ustar\x0000");
+      put(148, `${tar.subarray(0, 512).reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0")}\0 `);
+      tar.set(file, 512);
+      return { tar, sealed: sealBlob(tar) };
+    };
+    const sites = [site("<h1>one"), site("<h1>two")];
+    const record = (version: number) => {
+      const { tar, sealed: { reference: { size, ...kept } } } = sites[version - 1]!;
+      return {
+        item: "art_site", kind: "artifact" as const,
+        data: { artifact: "art_site", version, state: "active", title: "Site", artifactKind: "site", entry: "index.html", files: 1, bytes: size, sha256: b64u(sha256(tar)), ...kept, replies: false, updatedAt: Date.now() } as RecordBody["data"],
+      };
+    };
+    let answerFirst: (() => void) | undefined;
+    h.fetchStorage = async url => {
+      const [first, second] = sites.map(one => one.sealed);
+      const body = (sealed: typeof first) => new Response(new Uint8Array(sealed!.ciphertext));
+      if (!url.includes(first!.reference.blob)) return body(second);
+      return await new Promise(resolve => { answerFirst = () => resolve(body(first)); });
+    };
+    for (const one of sites) h.blobs.set(one.sealed.reference.blob, one.sealed.ciphertext);
+    h.append(record(1));
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => h.items(session).includes("art_site"));
+    const late = session.loadArtifactPreview(h.thread, "art_site");
+    await until(() => answerFirst !== undefined);
+    h.publish(record(2));
+    await until(() => session.thread(h.thread)!.items.some(item => item.id === "art_site" && (item as { version?: number }).version === 2));
+    await session.loadArtifactPreview(h.thread, "art_site");
+    expect(session.artifactSite(h.thread, "art_site")?.version).toBe(2);
+    answerFirst!();
+    await late;
+    expect(session.artifactSite(h.thread, "art_site")?.version).toBe(2);
+  });
+
+  test("a load that the connection ends says so, also when it is back before the load has failed", async () => {
+    const { h, session, load } = await unreadableMarkdown();
+    let end!: () => void;
+    h.fetchStorage = () => new Promise((_, reject) => { end = () => reject(new TypeError("Failed to fetch")); });
+    const loading = load().then(() => undefined, error => error);
+    await until(() => end !== undefined);
+    h.drop();
+    await until(() => session.connection() !== "connected");
+    await until(() => session.connection() === "connected", 10_000);
+    end();
+    expect(await loading).toMatchObject({ code: "disconnected" });
+  });
+
+  test("storage that stays silent does not hold up the copy of the machine, and its late answer changes nothing", async () => {
+    const { h, session, page, text, load, shown } = await unreadableMarkdown();
+    h.announce({ attachmentRead: true });
+    await until(() => session.machines().some(m => m.online && m.supportsAttachmentRead));
+    let downloads = 0;
+    let abandoned = false;
+    h.fetchStorage = (url, signal) => {
+      downloads++;
+      signal?.addEventListener("abort", () => { abandoned = true; });
+      return new Promise(() => {});
+    };
+    let asked = 0;
+    h.onCommand(envelope => { asked++; h.replyFile(envelope, "blob", page); });
+    const started = performance.now();
+    await Promise.all([load(), load(), load()]);
+    expect(performance.now() - started).toBeLessThan(2_500);
+    expect(shown().previewText).toBe(text);
+    expect({ downloads, asked, abandoned }).toEqual({ downloads: 1, asked: 1, abandoned: true });
   });
 
   test("a picture that the storage does not have comes from its machine, once that is there", async () => {

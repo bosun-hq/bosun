@@ -1,4 +1,5 @@
-//! Puts an HTML artifact or a static site on here.now, with the person's own key for that service.
+//! Puts an HTML artifact or a static site on here.now, with the person's own key for that service. `website_service` does
+//! it without one.
 //! The key and the state of an upload stay in the system's credential store. An error is only ever one of the codes below:
 //! neither the key nor a signed upload address gets into one.
 
@@ -21,8 +22,8 @@ pub(crate) type Code = &'static str;
 
 const HOST: &str = "here.now";
 const ORIGIN: &str = "https://here.now";
-const API_TIMEOUT: Duration = Duration::from_secs(30);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Holds the upload links of 2000 files.
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -33,7 +34,14 @@ pub struct PublishFile {
     pub size: usize,
     pub content_type: &'static str,
     #[serde(skip)]
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// A site of the same artifact in the account of Bosun: of another version, or from before the person had a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EarlierSite {
+    pub digest: String,
+    pub url: String,
 }
 
 /// What the person confirms before anything leaves this computer.
@@ -42,12 +50,23 @@ pub struct PublishFile {
 pub struct PublishPreview {
     pub id: &'static str,
     pub destination: &'static str,
+    /// Whose here.now account gets the site: `own` or `bosun`.
+    pub account: &'static str,
     pub access: &'static str,
     pub files: Vec<PublishFile>,
     /// Files of the site that stay here: hidden ones, ones that look like secrets, and kinds that no page needs.
     pub skipped: Vec<String>,
-    /// Binds the account, the artifact's version, the key and the files.
+    /// Binds the account, the artifact's version, the key or the service, and the files.
     pub digest: String,
+    /// The address, when exactly this is on the web already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Still public, and only this app can take them down.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<EarlierSite>,
+    /// Names the artifact, whatever its version.
+    #[serde(skip)]
+    pub(crate) artifact: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -167,7 +186,7 @@ struct PublishStatus {
 
 /// How far a site got, so that a second try goes on with the same one.
 #[derive(Serialize, Deserialize)]
-struct Site {
+pub(crate) struct Site {
     slug: String,
     version: String,
     done: Vec<String>,
@@ -175,12 +194,25 @@ struct Site {
     url: Option<String>,
 }
 
+/// A site in the account of Bosun. A second try names it again, so there is never a second one.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Hosted {
+    /// What the account service calls the site.
+    pub hosted: String,
+    /// Every file of this version is there. Only the service has to say that it is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-enum State {
+pub(crate) enum State {
     /// `"creating"`: the service was asked for a site, and nobody knows whether it made one.
     Asked(String),
     Site(Site),
+    Hosted(Hosted),
 }
 
 /// The person's here.now account on this computer. `scope` names the Bosun account and this device.
@@ -216,17 +248,17 @@ impl HereNow<'_> {
         self.vault.delete(&self.slot("credential")).map_err(|_| "local_storage")
     }
 
-    fn state(&self, digest: &str) -> Result<Option<State>, Code> {
+    pub(crate) fn state(&self, digest: &str) -> Result<Option<State>, Code> {
         let Some(bytes) = self.vault.get_bytes(&self.slot(digest)).map_err(|_| "local_storage")? else { return Ok(None) };
         serde_json::from_slice(&bytes).map(Some).map_err(|_| "local_storage")
     }
 
-    fn save(&self, digest: &str, state: &State) -> Result<(), Code> {
+    pub(crate) fn save(&self, digest: &str, state: &State) -> Result<(), Code> {
         let bytes = serde_json::to_vec(state).map_err(|_| "local_storage")?;
         self.vault.set_bytes(&self.slot(digest), &bytes).map_err(|_| "local_storage")
     }
 
-    fn forget(&self, digest: &str) -> Result<(), Code> {
+    pub(crate) fn forget(&self, digest: &str) -> Result<(), Code> {
         self.vault.delete(&self.slot(digest)).map_err(|_| "local_storage")
     }
 
@@ -245,11 +277,53 @@ impl HereNow<'_> {
         PublishPreview {
             id: HOST,
             destination: "here.now · 个人站点",
+            account: "own",
             access: "public_link",
             digest: b64u(&sha256(bound.to_string().as_bytes())),
             files,
             skipped,
+            url: None,
+            earlier: Vec::new(),
+            artifact: b64u(&sha256(json!([artifact[0], artifact[1]]).to_string().as_bytes())),
         }
+    }
+
+    /// The digests that `artifact` went to the account of Bosun under. Some of them may be gone.
+    fn hosted(&self, artifact: &str) -> Result<Vec<String>, Code> {
+        let Some(bytes) = self.vault.get_bytes(&self.slot(&format!("hosted:{artifact}"))).map_err(|_| "local_storage")? else { return Ok(Vec::new()) };
+        serde_json::from_slice(&bytes).map_err(|_| "local_storage")
+    }
+
+    /// Keeps `digest` findable after the artifact got a new version.
+    pub(crate) fn remember(&self, artifact: &str, digest: &str) -> Result<(), Code> {
+        let mut known = self.hosted(artifact)?;
+        if known.iter().any(|one| one == digest) {
+            return Ok(());
+        }
+        known.retain(|one| !matches!(self.state(one), Ok(None)));
+        known.push(digest.to_owned());
+        let bytes = serde_json::to_vec(&known).map_err(|_| "local_storage")?;
+        self.vault.set_bytes(&self.slot(&format!("hosted:{artifact}")), &bytes).map_err(|_| "local_storage")
+    }
+
+    /// What else of `artifact` is public in the account of Bosun.
+    pub fn earlier(&self, artifact: &str, digest: &str) -> Result<Vec<EarlierSite>, Code> {
+        let mut sites = Vec::new();
+        for one in self.hosted(artifact)?.into_iter().filter(|one| one != digest) {
+            if let Some(url) = self.published(&one)? {
+                sites.push(EarlierSite { digest: one, url });
+            }
+        }
+        Ok(sites)
+    }
+
+    /// The address of what was published under this digest.
+    pub fn published(&self, digest: &str) -> Result<Option<String>, Code> {
+        let url = match self.state(digest)? {
+            Some(State::Site(Site { url, .. }) | State::Hosted(Hosted { url, .. })) => url,
+            _ => None,
+        };
+        url.map(|url| self.address(&url, true).map(String::from).ok_or("local_storage")).transpose()
     }
 
     fn origin(&self) -> &str {
@@ -257,24 +331,20 @@ impl HereNow<'_> {
     }
 
     /// An address the service named, if it is one that it may name.
-    fn address(&self, value: &str, site: bool) -> Option<Url> {
+    pub(crate) fn address(&self, value: &str, site: bool) -> Option<Url> {
         let url = Url::parse(value).ok()?;
         let host = url.host_str()?;
-        let known = match &self.origin {
-            Some(origin) => url.origin().ascii_serialization() == *origin,
-            None => {
-                let suffix = if site { ".here.now" } else { ".r2.cloudflarestorage.com" };
-                url.scheme() == "https"
-                    && url.port().is_none()
-                    && host.strip_suffix(suffix).is_some_and(|name| !name.is_empty() && !(site && name.contains('.')))
-            }
-        };
+        let suffix = if site { ".here.now" } else { ".r2.cloudflarestorage.com" };
+        let known = self.origin.as_ref().is_some_and(|origin| url.origin().ascii_serialization() == *origin)
+            || (url.scheme() == "https"
+                && url.port().is_none()
+                && host.strip_suffix(suffix).is_some_and(|name| !name.is_empty() && !(site && name.contains('.'))));
         let plain = url.username().is_empty() && url.password().is_none() && url.fragment().is_none();
         (known && plain && !(site && (url.query().is_some() || url.path() != "/"))).then_some(url)
     }
 
     fn client(&self, timeout: Duration) -> Result<Client, Code> {
-        Client::builder().redirect(Policy::none()).https_only(self.origin.is_none()).timeout(timeout).build().map_err(|_| "unavailable")
+        client(timeout, self.origin.is_none())
     }
 
     async fn api<T: DeserializeOwned>(&self, path: &str, key: &str, body: &Value, failure: Code) -> Result<T, Code> {
@@ -353,6 +423,7 @@ impl HereNow<'_> {
                 return self.address(&url, true).map(String::from).ok_or("local_storage");
             }
             Some(State::Site(site)) => (site, None),
+            Some(State::Hosted(_)) => return Err("local_storage"),
             None => {
                 progress(PublishProgress { phase: "creating", uploaded: 0, total });
                 let (site, links) = self.create(key, digest, files).await?;
@@ -395,7 +466,11 @@ impl HereNow<'_> {
     }
 }
 
-async fn read(response: &mut Response) -> Option<Vec<u8>> {
+pub(crate) fn client(timeout: Duration, https_only: bool) -> Result<Client, Code> {
+    Client::builder().redirect(Policy::none()).https_only(https_only).timeout(timeout).build().map_err(|_| "unavailable")
+}
+
+pub(crate) async fn read(response: &mut Response) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if bytes.len() + chunk.len() > MAX_REPLY_BYTES {

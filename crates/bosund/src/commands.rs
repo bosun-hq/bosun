@@ -426,7 +426,7 @@ async fn settle_interrupted(
         "thread_create" | "thread_delete" | "thread_move" | "project_clone" | "task_send" | "task_ack" | "task_cancel"
             | "task_integrate" | "task_stages_set" | "task_merged" | "pr.checkout" => return false,
         op if is_secret_op(op) => return false,
-        "send" => {
+        "send" | "artifact_reply" => {
             let thread = body["thread"].as_str().unwrap_or_default();
             let Ok(item) = user_message_item_id(&sender.device, &shared.identity.device, id) else {
                 return false;

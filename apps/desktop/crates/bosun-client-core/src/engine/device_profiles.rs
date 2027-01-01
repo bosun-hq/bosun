@@ -48,6 +48,11 @@ impl DeviceProfiles {
         self.rows.get(device).map(|row| &row.profile)
     }
 
+    /// A setting came that this device has no key for yet.
+    pub(super) fn has_unread(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     fn insert(&mut self, device: String, row: Row) {
         let newer = self.rows.get(&device).is_none_or(|known| {
             // Revisions start again under a new account key.

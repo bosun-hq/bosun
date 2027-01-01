@@ -29,7 +29,7 @@ export const lanes = {
     "tests/integration", "crates/bosund", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "apps/relay", "apps/client", "packages",
     "scripts/local-blob-store.ts",
   ],
-  "desktop-sync-tests": ["tests/integration", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "crates/bosund", "packages"],
+  "desktop-sync-tests": ["tests/integration", "apps/desktop", "apps/web", "apps/bosund", "apps/api", "apps/relay", "crates/bosund", "packages"],
   "bosund-rust": ["crates/bosund", "apps/bosund/package.json", "apps/bosund/src/native-history/fixtures", "packages"],
   "bosund-macos": ["crates/bosund", "apps/bosund/package.json", "apps/bosund/src/native-history/fixtures", "packages"],
   // One test starts the TypeScript daemon.
@@ -62,7 +62,7 @@ export function selectLanes(files: readonly string[]): Lane[] {
   return allLanes.filter(lane => files.some(file => !file.endsWith(".md") && within(file, lanes[lane])));
 }
 
-const desktopSync = /^tests\/integration\/desktop-(mobile-sync|reinstall|rust-relay|sign-in)-live\.test\.ts$/;
+const desktopSync = /^tests\/integration\/desktop-(mobile-sync|reinstall|rust-relay|sign-in|website-publish)-live\.test\.ts$/;
 
 const rustDaemon = /^tests\/integration\/(rust-daemon-[a-z-]+|desktop-rust-(direct|invite|snapshots))\.test\.ts$/;
 

@@ -1,6 +1,7 @@
 /**
- * 发布网站: an HTML artifact or a site goes to the person's here.now account. The flow is the one of the earlier app
- * (`apps/client/src/data/publish-flow.ts`). Nothing leaves this computer before the person confirmed the list of files.
+ * 发布网站: an HTML artifact or a site goes to here.now, with the person's own key when there is one and otherwise through the
+ * account service. The flow is the one of the earlier app (`apps/client/src/data/publish-flow.ts`). No file leaves this
+ * computer before the person confirmed the list of files.
  */
 import { ProtocolError } from "@bosun/protocol";
 import type { ArtifactItem, ThreadId } from "../types.ts";
@@ -9,19 +10,33 @@ export interface PublishFile { path: string; size: number; contentType: string }
 export interface PublishPreview {
   id: string;
   destination: string;
+  /** Whose here.now account gets the site. */
+  account: "own" | "bosun";
   access: "public_link";
   files: PublishFile[];
   /** Files of the site that stay on this computer. */
   skipped: string[];
-  /** Binds the account, the artifact's version, the key and the files. */
+  /** Binds the account, the artifact's version, the key or the service, and the files. */
   digest: string;
+  /** The address, when exactly this is on the web already. */
+  url?: string;
+  /** Other versions of the artifact that are still public in the account of Bosun. Only `withdraw` takes them down. */
+  earlier?: EarlierSite[];
 }
+export interface EarlierSite { digest: string; url: string }
 export interface PublishProgress { phase: "creating" | "uploading" | "finalizing"; uploaded: number; total: number }
 
 export const publishFailureMessages = {
-  no_credentials: "请在本机发布设置中配置 here.now API 密钥。",
+  signed_out: "这台设备还没有登录账号。登录后可以用 Bosun 的账户发布，也可以填写自己的 here.now API 密钥。",
+  device_refused: "Bosun 服务端没有认可这台设备。请确认账号仍登录、系统时间准确，然后重试。",
+  service_unavailable: "Bosun 服务端还没有启用网站发布，这和你的密钥无关。可以稍后重试，也可以改用自己的 here.now API 密钥。",
+  service_failed: "Bosun 服务端暂时没能完成发布，请稍后重试。",
+  site_unknown: "Bosun 服务端认不出这个网站，可能更换过 here.now 密钥。网页可能仍能打开，请联系服务端的管理员撤下。",
+  rate_limited: "发布得太频繁了，请过一分钟再重试。",
+  offline: "连不上 Bosun 服务端。请检查网络，然后重试。",
+  settings_unread: "还没有读到账号的发布设置，无法确定用哪个 here.now 账户。请稍后重试，或更新 Bosun。",
   invalid_credential_format: "密钥格式不对：应为 16–256 位字母、数字、- 或 _。",
-  credentials_rejected: "请检查 here.now API 密钥和站点权限，然后重试。",
+  credentials_rejected: "here.now 没有接受你的 API 密钥，网站没有发布，也没有改用 Bosun 的账户。请更换或删除这个密钥。",
   interrupted: "上传中断。请检查网络，再重试续传。",
   finalize_retry: "站点确认未完成。请重试确认当前版本。",
   manifest_changed: "产物或发布配置已变化，请重新预览并确认。",
@@ -36,7 +51,7 @@ export type PublishFailureCode = keyof typeof publishFailureMessages;
 
 /** Fails with a `ProtocolError` whose code is a `PublishFailureCode`. */
 export interface WebsitePublishPort {
-  /** Whether this computer has a key for here.now. */
+  /** Whether this computer keeps a key for here.now. Publishing works without one. */
   configured(): Promise<boolean>;
   saveCredential(value: string): Promise<void>;
   deleteCredential(): Promise<void>;
@@ -45,6 +60,8 @@ export interface WebsitePublishPort {
   publish(thread: ThreadId, artifact: ArtifactItem, digest: string, progress?: (value: PublishProgress) => void): Promise<string>;
   /** The person saw that here.now made no site after `create_unknown`. */
   clearUnknownCreate(digest: string): Promise<void>;
+  /** Takes down a site in the account of Bosun. */
+  withdraw(digest: string): Promise<void>;
 }
 
 const PROGRESS_MS = 400;
@@ -61,6 +78,7 @@ export class DesktopWebsitePublisher implements WebsitePublishPort {
   async saveCredential(value: string): Promise<void> { await this.step("saveKey", { key: value }); }
   async deleteCredential(): Promise<void> { await this.step("deleteKey"); }
   async clearUnknownCreate(digest: string): Promise<void> { await this.step("clearUnknown", { digest }); }
+  async withdraw(digest: string): Promise<void> { await this.step("withdraw", { digest }); }
 
   async preview(threadId: ThreadId, { id, version }: ArtifactItem): Promise<PublishPreview> {
     return (await this.step("preview", { threadId, artifactId: id, version })).preview as PublishPreview;
@@ -80,20 +98,27 @@ export class DesktopWebsitePublisher implements WebsitePublishPort {
 }
 
 /** What a failure offers: `retry` publishes the same digest again; `repreview` goes back to a fresh preview and confirmation;
- * `settings` points at the local here.now key; `check_site` says to look on here.now first (no one-press retry); `wait` is another
+ * `service` starts again or leads to a key of one's own; `settings` points at the person's here.now key; `check_site` says to look on here.now first (no one-press retry); `wait` is another
  * publish in progress; `none` has nothing to offer but closing. */
-export type PublishNext = "retry" | "repreview" | "settings" | "check_site" | "wait" | "none";
+export type PublishNext = "retry" | "repreview" | "service" | "settings" | "check_site" | "wait" | "none";
 
 export function nextAfter(code: PublishFailureCode): PublishNext {
   switch (code) {
     case "interrupted":
     case "finalize_retry":
     case "local_storage":
+    case "offline":
+    case "rate_limited":
+    case "service_failed":
       return "retry";
     case "manifest_changed":
     case "unavailable":
       return "repreview";
-    case "no_credentials":
+    case "signed_out":
+    case "device_refused":
+    case "service_unavailable":
+    case "settings_unread":
+      return "service";
     case "invalid_credential_format":
     case "credentials_rejected":
       return "settings";
@@ -103,6 +128,7 @@ export function nextAfter(code: PublishFailureCode): PublishNext {
       return "wait";
     case "unsupported_file":
     case "too_large":
+    case "site_unknown":
       return "none";
   }
 }
@@ -114,24 +140,25 @@ export function versionKey(artifact: Pick<ArtifactItem, "id" | "version">): stri
 
 export type PublishFlow =
   | { step: "idle" }
-  /** Looking for the key and putting the files together. */
+  /** Finding out whose account it is and putting the files together. */
   | { step: "checking" }
-  /** No publisher is configured on this computer. */
-  | { step: "setup" }
-  /** The preview is on screen; nothing has left this computer. */
+  /** The preview is on screen; no file has left this computer. */
   | { step: "confirm"; preview: PublishPreview; key: string }
   | { step: "publishing"; preview: PublishPreview; key: string; progress: PublishProgress | null }
-  | { step: "published"; preview: PublishPreview; key: string; url: string }
+  | { step: "published"; preview: PublishPreview; key: string; url: string; /** Why it could not be taken down. */ problem?: string }
+  | { step: "withdrawing"; preview: PublishPreview; key: string; url: string }
+  | { step: "withdrawn" }
   /** A failure; `preview` is absent when it happened before there was one. */
   | { step: "failed"; preview?: PublishPreview; key?: string; code: PublishFailureCode; message: string; next: PublishNext };
 
 export type PublishEvent =
   | { type: "start" }
-  | { type: "no_key" }
   | { type: "previewed"; preview: PublishPreview; key: string }
   | { type: "confirm"; key: string }
   | { type: "progress"; progress: PublishProgress }
   | { type: "published"; url: string }
+  | { type: "withdraw" }
+  | { type: "withdrawn" }
   | { type: "failed"; code: PublishFailureCode; message: string }
   | { type: "reset" };
 
@@ -142,10 +169,12 @@ export function canPublish(flow: PublishFlow, key: string): boolean {
   return false;
 }
 
-/** Whether a new preview may be asked for (the first press, 重新预览, or after setting up the key). */
+/** Whether a new preview may be asked for (the first press or 重新预览). */
 export function canStart(flow: PublishFlow): boolean {
-  return flow.step !== "checking" && flow.step !== "publishing";
+  return !working(flow);
 }
+
+const working = (flow: PublishFlow) => flow.step === "checking" || flow.step === "publishing" || flow.step === "withdrawing";
 
 /** What a press of 发布网站 does: `show` the dialog where a flow already is (in progress, a result, a failure that must be read or
  * retried with the same digest), or `start` a fresh local preview first. */
@@ -153,6 +182,7 @@ export function pressAction(flow: PublishFlow, key: string): "start" | "show" {
   switch (flow.step) {
     case "checking":
     case "publishing":
+    case "withdrawing":
       return "show";
     case "confirm":
     case "published":
@@ -161,7 +191,7 @@ export function pressAction(flow: PublishFlow, key: string): "start" | "show" {
       if (flow.next === "check_site") return "show";
       return flow.next === "retry" && flow.key === key ? "show" : "start";
     case "idle":
-    case "setup":
+    case "withdrawn":
       return "start";
   }
 }
@@ -175,10 +205,11 @@ export function step(flow: PublishFlow, event: PublishEvent): PublishFlow {
   switch (event.type) {
     case "start":
       return canStart(flow) ? { step: "checking" } : flow;
-    case "no_key":
-      return flow.step === "checking" ? { step: "setup" } : flow;
-    case "previewed":
-      return flow.step === "checking" ? { step: "confirm", preview: event.preview, key: event.key } : flow;
+    case "previewed": {
+      if (flow.step !== "checking") return flow;
+      const { preview, key } = event;
+      return preview.url ? { step: "published", preview, key, url: preview.url } : { step: "confirm", preview, key };
+    }
     case "confirm":
       if (!canPublish(flow, event.key) || (flow.step !== "confirm" && flow.step !== "failed") || !flow.preview || !flow.key) return flow;
       return { step: "publishing", preview: flow.preview, key: flow.key, progress: null };
@@ -186,16 +217,23 @@ export function step(flow: PublishFlow, event: PublishEvent): PublishFlow {
       return flow.step === "publishing" ? { ...flow, progress: event.progress } : flow;
     case "published":
       return flow.step === "publishing" ? { step: "published", preview: flow.preview, key: flow.key, url: event.url } : flow;
+    case "withdraw":
+      return flow.step === "published" && flow.preview.account === "bosun"
+        ? { step: "withdrawing", preview: flow.preview, key: flow.key, url: flow.url } : flow;
+    case "withdrawn":
+      return flow.step === "withdrawing" ? { step: "withdrawn" } : flow;
     case "failed": {
       const next = nextAfter(event.code);
       const failure = { code: event.code, message: event.message };
       if (flow.step === "publishing") return { step: "failed", preview: flow.preview, key: flow.key, ...failure, next };
+      // The site is still there.
+      if (flow.step === "withdrawing") return { ...flow, step: "published", problem: event.message };
       // Before a preview there is no digest to retry: the way on is a fresh preview.
       if (flow.step === "checking") return { step: "failed", ...failure, next: next === "retry" ? "repreview" : next };
       return flow;
     }
     case "reset":
-      return flow.step === "publishing" || flow.step === "checking" ? flow : { step: "idle" };
+      return working(flow) ? flow : { step: "idle" };
   }
 }
 
@@ -216,7 +254,11 @@ export function totals(preview: PublishPreview): { files: number; bytes: number 
 }
 
 export const PUBLISH_ACCESS_TEXT = "知道链接的人都能访问，无需登录";
-export const PUBLISH_SIDE_EFFECT_TEXT = "发布后这些文件离开 Bosun 的加密链路；撤下或删除站点需要在 here.now 上操作。";
+export function publishSideEffect({ account }: PublishPreview): string {
+  return account === "bosun"
+    ? "发布后这些文件离开 Bosun 的加密链路，存放在 Bosun 的 here.now 账户里。发布这个版本后，可以在这里撤下它。"
+    : "发布后这些文件离开 Bosun 的加密链路；撤下或删除站点需要在 here.now 上操作。";
+}
 
 /**
  * One Artifact version's flow and the calls it makes. It outlives the panel and the dialog (a publish keeps going when either closes,
@@ -235,15 +277,12 @@ export function createPublishController(options: {
   const send = (event: PublishEvent) => set(step(flow, event));
   let run = 0;
 
-  /** The first press of 发布网站, 重新预览, or after setting up the key: nothing leaves this computer. */
+  /** The first press of 发布网站, or 重新预览: no file leaves this computer. */
   async function start(artifact: ArtifactItem): Promise<void> {
     if (!canStart(flow)) return;
     const mine = ++run;
     send({ type: "start" });
     try {
-      const configured = await options.port.configured();
-      if (mine !== run) return;
-      if (!configured) { send({ type: "no_key" }); return; }
       const preview = await options.port.preview(options.thread, artifact);
       if (mine !== run) return;
       send({ type: "previewed", preview, key: versionKey(artifact) });
@@ -252,7 +291,7 @@ export function createPublishController(options: {
     }
   }
 
-  /** 发布 (or 重试): the one call that leaves this computer, with the digest of the preview the person confirmed. */
+  /** 发布 (or 重试): the one call that sends files, with the digest of the preview the person confirmed. */
   async function confirm(artifact: ArtifactItem): Promise<void> {
     const key = versionKey(artifact);
     if (!canPublish(flow, key) || (flow.step !== "confirm" && flow.step !== "failed") || !flow.preview) return;
@@ -284,6 +323,31 @@ export function createPublishController(options: {
     await start(artifact);
   }
 
+  async function withdraw(): Promise<void> {
+    if (flow.step !== "published" || flow.preview.account !== "bosun") return;
+    const { digest } = flow.preview;
+    send({ type: "withdraw" });
+    try {
+      await options.port.withdraw(digest);
+      send({ type: "withdrawn" });
+    } catch (error) {
+      send({ type: "failed", ...failureOf(error) });
+    }
+  }
+
+  /** Takes down the site of another version, and answers why when it is still there. */
+  async function withdrawEarlier(digest: string): Promise<string | undefined> {
+    try {
+      await options.port.withdraw(digest);
+    } catch (error) {
+      return failureOf(error).message;
+    }
+    if ("preview" in flow && flow.preview?.earlier) {
+      set({ ...flow, preview: { ...flow.preview, earlier: flow.preview.earlier.filter(site => site.digest !== digest) } } as PublishFlow);
+    }
+    return undefined;
+  }
+
   return {
     flow: () => flow,
     subscribe(listener: (flow: PublishFlow) => void): () => void {
@@ -293,6 +357,8 @@ export function createPublishController(options: {
     start,
     confirm,
     clearUnknownCreate,
+    withdraw,
+    withdrawEarlier,
     /** Closing a finished flow forgets it; a flow in progress is kept (the dialog only hides). */
     reset: () => send({ type: "reset" }),
   };

@@ -972,6 +972,8 @@ enum PublishStep {
     Progress,
     /// The person looked at here.now: there is no site.
     ClearUnknown { digest: String },
+    /// Takes down a site in the account of Bosun.
+    Withdraw { digest: String },
 }
 
 impl std::fmt::Debug for PublishStep {
@@ -2645,6 +2647,7 @@ async fn website_publish(stream: &mut TcpStream, ctx: &HostContext, step: Publis
         }
         PublishStep::Progress => Ok(json!({ "progress": engine.publish_progress() })),
         PublishStep::ClearUnknown { digest } => engine.clear_unknown_publish(&digest).map(|()| json!({})),
+        PublishStep::Withdraw { digest } => engine.withdraw_website(&digest).await.map(|()| json!({})),
     };
     match answer {
         Ok(outcome) => write_json_response(stream, 200, "OK", &json!({ "ok": true, "outcome": outcome })).await,
@@ -4886,6 +4889,9 @@ mod tests {
         assert_eq!(configured(), true);
         assert_eq!(send(&token, json!({ "step": "deleteKey" })).0, 200);
         assert_eq!(configured(), false);
+        // Without one it is about the service, and never about a missing key.
+        let (status, resp) = send(&token, json!({ "step": "preview", "threadId": "thr_1", "artifactId": "art_1", "version": 1 }));
+        assert_eq!((status, serde_json::from_str::<Value>(&resp).unwrap()["code"].as_str()), (400, Some("offline")));
     }
 
     #[test]

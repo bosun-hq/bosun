@@ -286,6 +286,9 @@ Mount credentials and set `S3_ACCESS_KEY_ID_FILE`, `S3_SECRET_ACCESS_KEY_FILE` a
 `S3_SESSION_TOKEN_FILE` (environment fallbacks `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`,
 `S3_SESSION_TOKEN` are also accepted when secret files are not mounted). The S3 URL must be
 reachable over HTTPS by uploading and receiving devices.
+The web app reads and writes the bucket from the browser, so the bucket needs a CORS rule that allows `GET` and `PUT` and any
+request header from the address of the web app. Without it a browser refuses every download, and the web app can show a file
+only while the computer that made it is online. The desktop app does not need the rule.
 To check a deployment, open `/v0/capabilities`: `{"attachments":true}` means that the service started with a bucket. It does not
 test the credentials. The `listening` line in the log says the same, and `attachment_storage_off` names the `S3_*` settings that are
 set while `S3_BUCKET` is empty, never their values.
@@ -322,7 +325,8 @@ uploads if another application uses multipart uploads in the same bucket.
 
 Set `BOSUN_API_HERENOW_KEY_FILE` to a mounted file with a here.now API key (`BOSUN_API_HERENOW_KEY` is also accepted) to give
 the HTML pages of agents a public address in that here.now account. It is on for every account of the service that did not turn it
-off or set a key of its own, and it needs `S3_BUCKET`. `/v0/capabilities` then has `websites: true`. The key never leaves the
+off or set a key of its own, and it needs `S3_BUCKET`. The desktop app also uses it when a person publishes a page by hand
+without a key of their own, even when they turned automatic publishing off. `/v0/capabilities` then has `websites: true`. The key never leaves the
 service, and the files go from the machines straight to here.now. The log has `website_published`, `website_deleted` and
 `website_failed` with the account and the name of the site. An account can publish 20 times in a minute. The reverse proxy should
 allow `POST` requests up to 1 MiB at `/v0/websites`, `/v0/websites/finalize` and `/v0/websites/delete`.

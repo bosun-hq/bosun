@@ -73,6 +73,21 @@ fn website(value: Option<&Value>) -> (bool, Option<String>) {
     }
 }
 
+/// The account's own key for here.now, which pages that go out by themselves use too. An error when nobody can say yet
+/// whether there is one.
+pub(super) fn website_key(d: &EngineData) -> Result<Option<String>, ()> {
+    // It is set once every setting of the account was read.
+    let (Some(list), Some(_)) = (d.device_list.as_ref(), &d.state.settings.website) else { return Err(()) };
+    website_key_in(d.account_choices.value(list, WEBSITE), d.device_profiles.has_unread())
+}
+
+/// `unread`: a setting came that this device cannot open yet. It can be a newer one than `value`, with a key.
+fn website_key_in(value: Option<&Value>, unread: bool) -> Result<Option<String>, ()> {
+    let key = website(value).1;
+    let known = value.is_none_or(|value| value.is_null() || (value["v"] == 1 && value["key"].is_null()));
+    if key.is_none() && (unread || !known) { Err(()) } else { Ok(key) }
+}
+
 /// Puts the choices where the interface reads them.
 pub(super) fn show(d: &mut EngineData) {
     d.state.settings.usage_limit = d.device_list.as_ref().map(|list| d.account_choices.view(list));
@@ -163,6 +178,22 @@ mod tests {
         assert_eq!(website(Some(&json!({ "v": 1, "auto": false, "key": key }))), (false, Some(key)));
         for unknown in [json!({ "v": 2, "auto": true }), json!({ "v": 1, "auto": true, "key": "short" })] {
             assert_eq!(website(Some(&unknown)), (false, None));
+        }
+    }
+
+    #[test]
+    fn no_key_is_certain_only_when_every_setting_was_read() {
+        let key = "k".repeat(16);
+        let (none, own) = (json!({ "v": 1, "auto": false }), json!({ "v": 1, "auto": true, "key": key }));
+        for value in [None, Some(&Value::Null), Some(&none)] {
+            assert_eq!(website_key_in(value, false), Ok(None));
+            assert_eq!(website_key_in(value, true), Err(()), "a newer one can have a key: {value:?}");
+        }
+        for unread in [false, true] {
+            assert_eq!(website_key_in(Some(&own), unread), Ok(Some(key.clone())));
+            for odd in [json!({ "v": 2, "auto": true }), json!({ "v": 1, "auto": true, "key": "short" })] {
+                assert_eq!(website_key_in(Some(&odd), unread), Err(()));
+            }
         }
     }
 

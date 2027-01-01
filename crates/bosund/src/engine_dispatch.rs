@@ -1097,10 +1097,7 @@ async fn handle_send(
     if limited && parsed.delivery == SendDelivery::Steer {
         return session.send_rejected(shared, sender, cmd_id, "limited");
     }
-    let queued = limited
-        || shared.fork_seed_unsettled(thread)
-        || parsed.delivery == SendDelivery::Queue
-        || queue_engine.depth(thread).unwrap_or(0) > 0;
+    let queued = parsed.delivery == SendDelivery::Queue || must_wait(shared, queue_engine, thread);
     let mut payload = json!({
         "text": parsed.text, "item": item_id, "from": sender.device,
         "delivery": parsed.delivery.as_str(), "runtime": runtime.as_str(),
@@ -1130,21 +1127,32 @@ async fn handle_send(
         extra.insert("run".into(), json!(run));
         payload["run"] = json!(run);
     }
+    match enqueue_message(shared, queue_engine, thread, &payload, &item_id, queued) {
+        Ok(()) => session.send_accepted(shared, sender, cmd_id, if queued { "queued" } else { "dispatched" }, extra),
+        Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+    }
+}
+
+/// Whether a new message of a person waits in the queue. Ask under the queue's lock.
+fn must_wait(shared: &EngineShared, queue: &QueueEngine, thread: &str) -> bool {
+    shared.limits.is_waiting(thread) || shared.fork_seed_unsettled(thread) || queue.depth(thread).unwrap_or(0) > 0
+}
+
+/// Puts a person's message in the queue, and its record in the thread. The caller holds the queue's lock.
+fn enqueue_message(
+    shared: &EngineShared, queue: &Arc<QueueEngine>, thread: &str, payload: &Value, item: &str, queued: bool,
+) -> Result<(), &'static str> {
     // Do not wake the FIFO until the signed record and durable item agree. A pump
     // already running on this thread waits for the same lock before its next claim.
-    let stored = queue_engine
-        .store()
-        .enqueue_idempotent(thread, &payload.to_string(), QueueVia::User, &item_id, None);
-    let Ok((ack, true)) = stored else {
-        return session.send_rejected(shared, sender, cmd_id, "unavailable");
-    };
+    let stored = queue.store().enqueue_idempotent(thread, &payload.to_string(), QueueVia::User, item, None);
+    let Ok((ack, true)) = stored else { return Err("unavailable") };
     let (status, run) = if queued { ("pending", None) } else { ("completed", payload["run"].as_str()) };
-    if publish_message(shared, thread, &payload, ack.queue_seq, status, run).is_err() {
-        let _ = queue_engine.remove(thread, &ack.id);
-        return session.send_rejected(shared, sender, cmd_id, "unavailable");
+    if publish_message(shared, thread, payload, ack.queue_seq, status, run).is_err() {
+        let _ = queue.remove(thread, &ack.id);
+        return Err("unavailable");
     }
-    queue_engine.wake_pump(thread);
-    session.send_accepted(shared, sender, cmd_id, if queued { "queued" } else { "dispatched" }, extra);
+    queue.wake_pump(thread);
+    Ok(())
 }
 
 fn reject_queue(
@@ -1216,7 +1224,8 @@ pub(crate) fn publish_message(
     status: &str, run: Option<&str>,
 ) -> Result<(), &'static str> {
     let Some(item) = payload["item"].as_str() else { return Ok(()) };
-    if let Some(title) = title_of(payload["text"].as_str().unwrap_or_default()) {
+    // The text of an artifact's message begins with a fixed line.
+    if let Some(title) = title_of(payload["text"].as_str().unwrap_or_default()).filter(|_| payload["via"].is_null()) {
         name_thread(shared, thread, title);
     }
     let mut data = json!({
@@ -1237,7 +1246,7 @@ pub(crate) fn publish_message(
             data[field] = payload[field].clone();
         }
     }
-    for field in ["notAfter", "answers"] {
+    for field in ["notAfter", "answers", "via"] {
         if !payload[field].is_null() {
             data[field] = payload[field].clone();
         }
@@ -2428,52 +2437,32 @@ async fn handle_artifact_reply(
     let Ok(item_id) = user_message_item_id(&sender.device, &shared.identity.device, cmd_id) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
+    // From here on it is an ordinary message that names its artifact.
+    let thread = &parsed.thread;
+    let _guard = queue_engine.lock_mutation(thread).await;
+    let queued = must_wait(shared, queue_engine, thread);
     let now_ms = Utc::now().timestamp_millis();
-    let queued_behind = queue_engine.depth(&parsed.thread).unwrap_or(0) > 0;
-    let delivery = if queued_behind {
-        SendDelivery::Queue
-    } else {
-        SendDelivery::New
-    };
-    let outcome = match shared.artifacts.handle_reply(
-        &parsed,
-        &sender.device,
-        &item_id,
-        delivery,
-        now_ms,
-    ) {
+    let outcome = match shared.artifacts.handle_reply(&parsed, &sender.device, &item_id, now_ms) {
         Ok(o) => o,
         Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
     };
-
-    let _ = shared.emit_thread_record(&parsed.thread, &outcome.user_message_record);
-    let payload = json!({
-        "text": outcome.prompt,
-        "item": item_id,
-        "from": sender.device,
-        "delivery": delivery.as_str(),
+    let delivery = if queued { SendDelivery::Queue } else { SendDelivery::New };
+    let mut payload = json!({
+        "text": outcome.prompt, "item": item_id, "from": sender.device,
+        "delivery": delivery.as_str(), "via": outcome.via, "signedQueue": queued,
     });
-    if queue_engine
-        .enqueue(&parsed.thread, &payload, QueueVia::User)
-        .is_err()
-    {
-        return session.send_rejected(shared, sender, cmd_id, "unavailable");
-    }
-
     let mut extra = Map::new();
-    extra.insert("thread".into(), json!(parsed.thread));
+    extra.insert("thread".into(), json!(thread));
     extra.insert("item".into(), json!(item_id));
-    session.send_accepted(
-        shared,
-        sender,
-        cmd_id,
-        if queued_behind {
-            "queued"
-        } else {
-            "dispatched"
-        },
-        extra,
-    );
+    if !queued {
+        let run = gen_id("run");
+        extra.insert("run".into(), json!(run));
+        payload["run"] = json!(run);
+    }
+    match enqueue_message(shared, queue_engine, thread, &payload, &item_id, queued) {
+        Ok(()) => session.send_accepted(shared, sender, cmd_id, if queued { "queued" } else { "dispatched" }, extra),
+        Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+    }
 }
 
 fn handle_artifact_delete(

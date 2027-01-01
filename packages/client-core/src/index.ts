@@ -1,6 +1,7 @@
 export * from "./types.ts";
 export * from "./automation.ts";
 export * from "./artifact-bundle.ts";
+export { noteArtifactTiming } from "./artifact-source.ts";
 export * from "./machine-onboarding.ts";
 export { PAIRING_ERROR_TEXT } from "./desktop-machine-invite.ts";
 export * from "./pending-otp.ts";
@@ -97,8 +98,8 @@ export * from "./models/workspace-chip.ts";
 export * from "./desktop-bridge.ts";
 export * from "./s3-storage.ts";
 export {
-  credentialFormatOk, failureOf, phaseLabel, pressAction, PUBLISH_ACCESS_TEXT, PUBLISH_SIDE_EFFECT_TEXT, publishFlows, publishOffered,
-  stale, totals, versionKey, type PublishController, type PublishFlow, type PublishPreview, type PublishProgress, type WebsitePublishPort,
+  credentialFormatOk, failureOf, phaseLabel, pressAction, PUBLISH_ACCESS_TEXT, publishFlows, publishOffered, publishSideEffect,
+  stale, totals, versionKey, type EarlierSite, type PublishController, type PublishFlow, type PublishPreview, type PublishProgress, type WebsitePublishPort,
 } from "./models/website-publish.ts";
 export * from "./editors.ts";
 export * from "./native-history-consent.ts";

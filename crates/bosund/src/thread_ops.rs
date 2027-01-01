@@ -5168,8 +5168,6 @@ pub struct ArtifactReplyOutcome {
     pub prompt: String,
     /// Validated `user_message.data.via` object (`{ kind: "artifact", artifact, version }`).
     pub via: ArtifactMessageVia,
-    /// Client-compatible `user_message` record ready to append to the thread log.
-    pub user_message_record: RecordBody,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5392,14 +5390,12 @@ impl ArtifactStore {
     }
 
     /// Handles a validated `artifact_reply` command: validates state/version/replies flag,
-    /// builds the provenance-fenced continuation prompt, records the reply durably, and constructs
-    /// the client-compatible `user_message` record with `via: { kind: "artifact", artifact, version }`.
+    /// builds the provenance-fenced continuation prompt, and records the reply durably.
     pub fn handle_reply(
         &self,
         cmd: &ParsedArtifactReply,
         sender: &str,
         item_id: &str,
-        delivery: SendDelivery,
         now_ms: i64,
     ) -> Result<ArtifactReplyOutcome, ThreadOpError> {
         let mut state = self.state.lock().unwrap();
@@ -5434,25 +5430,6 @@ impl ArtifactStore {
             cmd.data.as_ref(),
         )?;
         let via = ArtifactMessageVia::new(&cmd.artifact, cmd.version)?;
-        let user_message_record = build_user_message_record(&UserMessageRecordInput {
-            item: item_id.to_owned(),
-            run: None,
-            ts: now_ms,
-            status: if delivery == SendDelivery::Queue {
-                "pending".to_owned()
-            } else {
-                "completed".to_owned()
-            },
-            text: prompt.clone(),
-            from: sender.to_owned(),
-            delivery,
-            origin: Some("user".to_owned()),
-            attachments: Vec::new(),
-            refs: Vec::new(),
-            not_after: None,
-            via: Some(via.clone()),
-            queue_position: None,
-        })?;
 
         let entry = ArtifactReplyEntry {
             item_id: item_id.to_owned(),
@@ -5465,6 +5442,8 @@ impl ArtifactStore {
             prompt: prompt.clone(),
             at: now_ms,
         };
+        // A repeat of a command that the daemon did not finish.
+        stored.reply_log.retain(|known| known.item_id != item_id);
         stored.reply_log.push(entry.clone());
         self.persist_locked(&state)?;
 
@@ -5472,7 +5451,6 @@ impl ArtifactStore {
             entry,
             prompt,
             via,
-            user_message_record,
         })
     }
 
@@ -5542,6 +5520,13 @@ impl ArtifactStore {
         self.get(thread, artifact)
             .map(|a| a.reply_log)
             .unwrap_or_default()
+    }
+
+    /// Every reply that was sent in `thread`, or in any thread.
+    pub(crate) fn all_replies(&self, thread: Option<&str>) -> Vec<ArtifactReplyEntry> {
+        let state = self.state.lock().unwrap();
+        let threads = state.threads.iter().filter(|(id, _)| thread.is_none_or(|thread| thread == id.as_str()));
+        threads.flat_map(|(_, artifacts)| artifacts.values()).flat_map(|artifact| artifact.reply_log.clone()).collect()
     }
 }
 
@@ -7381,7 +7366,7 @@ mod tests {
         }))
         .unwrap();
         let outcome = store
-            .handle_reply(&reply_cmd, "dev_client", "msg_art_1", SendDelivery::New, now + 10)
+            .handle_reply(&reply_cmd, "dev_client", "msg_art_1", now + 10)
             .unwrap();
         // Provenance banner + dynamic 4-backtick fence escaping ```
         assert!(outcome.prompt.starts_with("[artifact reply] Sent from your published artifact"));
@@ -7389,7 +7374,7 @@ mod tests {
         assert!(outcome.prompt.contains("```json\n"));
         assert_eq!(outcome.via.artifact, published.artifact);
         assert_eq!(
-            outcome.user_message_record.data["via"],
+            serde_json::to_value(&outcome.via).unwrap(),
             json!({ "kind": "artifact", "artifact": published.artifact, "version": 1 })
         );
 
@@ -7426,7 +7411,7 @@ mod tests {
         // Replying after delete returns `artifact_deleted`
         assert_eq!(
             reloaded
-                .handle_reply(&reply_cmd, "dev_client", "msg_art_2", SendDelivery::New, now + 40)
+                .handle_reply(&reply_cmd, "dev_client", "msg_art_2", now + 40)
                 .unwrap_err()
                 .code(),
             "artifact_deleted"

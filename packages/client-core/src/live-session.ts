@@ -6,6 +6,7 @@ import {
   BlobQuotaError,
   BlobStorageUnavailableError,
   ThreadBlobTransfers,
+  type BlobReadStage,
 } from "@bosun/crypto/blob-transfer";
 import { S3ClientError, UserS3Client } from "@bosun/crypto/s3-client";
 import {
@@ -121,6 +122,7 @@ import {
   MAX_WEB_SINGLE_ARTIFACT_BYTES,
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
+import { ArtifactReadFailure, noteArtifactTiming, readStorageOrMachine } from "./artifact-source.ts";
 import { DevelopmentPorts } from "./development-ports.ts";
 import { DirectLink } from "./direct-link.ts";
 import { LiveTerminalTransport, type TerminalRouteState, type TerminalTarget } from "./live-terminal.ts";
@@ -325,6 +327,7 @@ export interface WebLiveSessionOptions {
 }
 
 /** What a machine is called until its own name is here. */
+const STORAGE_UNREACHED_TEXT = "没能从中继存储下载该产物";
 const UNNAMED_MACHINE = "电脑";
 const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
 /** Stands in until the conversation's own title or its first message has been read. */
@@ -6298,10 +6301,12 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
     if (!data.storageId && this.state !== "connected") {
       throw new ProtocolError("disconnected", "未连接中继，恢复连接后可加载产物");
     }
-    const inFlight = this.artifactPreviewLoads.get(artKey);
+    // A new version is another file, so it does not join the load of the one before.
+    const loadKey = `${artKey}:${data.version}`;
+    const inFlight = this.artifactPreviewLoads.get(loadKey);
     if (inFlight) return inFlight;
 
-    const fromStorage = async (): Promise<Uint8Array> => {
+    const fromStorage = async (options: { signal: AbortSignal; onStage: (stage: BlobReadStage) => void }): Promise<Uint8Array> => {
       if (data.storageId) {
         const s3Client = this.userS3Client(data.storageId);
         if (!s3Client) {
@@ -6316,7 +6321,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
             blob: data.blob,
             fileKey: data.fileKey,
             storageId: data.storageId,
-          });
+          }, { signal: options.signal });
         } catch (err) {
           if (err instanceof ProtocolError) throw err;
           if (err instanceof S3ClientError) {
@@ -6345,7 +6350,7 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
             size: data.bytes,
             blob: data.blob,
             fileKey: data.fileKey,
-          });
+          }, options);
         } catch (err) {
           if (err instanceof ProtocolError) throw err;
           if (err instanceof BlobIntegrityError) {
@@ -6357,38 +6362,53 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
           if (err instanceof BlobQuotaError) {
             throw new ProtocolError("unavailable", "产物存储配额受限，暂无法加载");
           }
-          if (err instanceof BlobStorageUnavailableError || err instanceof BlobNetworkError) {
-            throw new ProtocolError("unavailable", "暂无法从中继存储下载该产物，请稍后重试");
-          }
-          throw new ProtocolError("unavailable", err instanceof Error ? err.message : "产物下载失败");
+          throw new ProtocolError(
+            "unavailable",
+            err instanceof BlobNetworkError ? STORAGE_UNREACHED_TEXT : "暂无法从中继存储下载该产物，请稍后重试",
+          );
         }
       }
     };
     const loadTask = (async () => {
+      const socket = this.socket;
       let plaintext: Uint8Array;
       try {
-        plaintext = await fromStorage();
-      } catch (missing) {
-        // The machine that made it may still have it.
-        const machine = this.machinesMap.get(this.writerOf(threadId));
-        if (!this.online || !machine?.online || !machine.supportsAttachmentRead) throw missing;
-        plaintext = await this.readProjectFile(threadId, "fs.readAttachment", `${artifactId}/${artifactId}`)
-          .then(file => file.bytes, () => { throw missing; });
-      }
-
-      if (plaintext.byteLength !== data.bytes || b64u(sha256(plaintext)) !== data.sha256) {
-        throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
+        const read = await readStorageOrMachine({
+          bytes: data.bytes,
+          storage: fromStorage,
+          // The machine that made it may still have it.
+          machine: () => {
+            const machine = this.machinesMap.get(this.writerOf(threadId));
+            if (!this.online || !machine?.online || !machine.supportsAttachmentRead) return undefined;
+            return () => this.readProjectFile(threadId, "fs.readAttachment", `${artifactId}/${artifactId}`).then(file => file.bytes);
+          },
+          verify: bytes => {
+            if (bytes.byteLength !== data.bytes || b64u(sha256(bytes)) !== data.sha256) {
+              throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
+            }
+          },
+        });
+        plaintext = read.plaintext;
+        noteArtifactTiming("bosun:artifact-read", read.timing.totalMs, read.timing);
+      } catch (error) {
+        if (!(error instanceof ArtifactReadFailure)) throw error;
+        // The connection went away under the load, which says nothing about the file.
+        if (!data.storageId && this.socket !== socket) {
+          throw new ProtocolError("disconnected", "未连接中继，恢复连接后可加载产物");
+        }
+        throw this.artifactReadError(threadId, error);
       }
       if (this.closed) return;
 
       let previewHtml: string | undefined;
       let previewText: string | undefined;
+      let site: ArtifactSite | undefined;
       if (isSite) {
         const compiled = await compileStaticSiteBundle(plaintext, {
           ...(data.entry ? { entry: data.entry } : {}),
         });
         previewHtml = compiled.html;
-        rememberSite(this.artifactSites, artKey, { version: data.version, archive: plaintext, entry: compiled.entry });
+        site = { version: data.version, archive: plaintext, entry: compiled.entry };
       } else if (isHtml) {
         previewHtml = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
       } else {
@@ -6403,6 +6423,8 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       if (!latestItem || latestItem.state !== "active" || latestItem.version !== data.version) {
         return;
       }
+      // Only now: a late answer for an older version does not push out the files of the newer one.
+      if (site) rememberSite(this.artifactSites, artKey, site);
       if (previewHtml !== undefined) {
         latestItem.previewHtml = previewHtml;
       } else if (previewText !== undefined) {
@@ -6411,14 +6433,30 @@ export class WebLiveSession extends MachineAutomation implements BosunDataSource
       this.emit({ type: "thread", threadId });
     })();
 
-    this.artifactPreviewLoads.set(artKey, loadTask);
+    this.artifactPreviewLoads.set(loadKey, loadTask);
     try {
       await loadTask;
     } finally {
-      if (this.artifactPreviewLoads.get(artKey) === loadTask) {
-        this.artifactPreviewLoads.delete(artKey);
+      if (this.artifactPreviewLoads.get(loadKey) === loadTask) {
+        this.artifactPreviewLoads.delete(loadKey);
       }
     }
+  }
+
+  /** What the storage said, and where that leaves it open, why the machine that made the file did not help either. */
+  private artifactReadError(threadId: ThreadId, { storage, machine: asked }: ArtifactReadFailure): unknown {
+    // A damaged copy is worth more to know than a missing object.
+    if (asked?.error instanceof ProtocolError && asked.error.code === "integrity") return asked.error;
+    if (!(storage instanceof ProtocolError) || storage.message !== STORAGE_UNREACHED_TEXT) return storage;
+    const machine = this.machinesMap.get(this.writerOf(threadId));
+    const reason = asked
+      ? asked.error instanceof ProtocolError && asked.error.code === "not_found"
+        ? "生成它的电脑上也没有这个文件了"
+        : "从生成它的电脑读取也没有成功"
+      : !machine?.online
+        ? "生成它的电脑不在线，上线后可以从那里读取"
+        : "生成它的电脑上的 Bosun 版本较旧，更新后可以从那里读取";
+    return new ProtocolError(storage.code, `${STORAGE_UNREACHED_TEXT}，${reason}。如果每次都这样，请检查中继的存储桶是否允许这个网址跨域读取（CORS）`);
   }
 
   async replyArtifact(threadId: ThreadId, reply: ArtifactReply): Promise<ArtifactReplyReceipt> {
