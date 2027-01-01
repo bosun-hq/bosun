@@ -34,7 +34,6 @@ use crate::approvals::{
 };
 use crate::config::user_home;
 use crate::protocol::{LimitWindowKind, PermissionMode, RuntimeId};
-use crate::prs::RuntimeBillingMode;
 use crate::runtimes::billing::{claude_payer, BillingGate, Payer};
 use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
 use crate::runtimes::discovery::find_runtime_binary;
@@ -65,8 +64,8 @@ fn claude_config_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| user_home().join(".claude"))
 }
 
-/// The key that the operator gave this daemon. Claude Code gets it only after a person chose to pay with it.
-pub(crate) fn api_key() -> Option<String> {
+/// The key in the environment of this daemon. Claude Code gets it only after a person chose to pay with it.
+pub(crate) fn environment_key() -> Option<String> {
     std::env::var("ANTHROPIC_API_KEY").ok().filter(|key| !key.trim().is_empty())
 }
 
@@ -107,6 +106,9 @@ pub fn claude_permission_flag(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// Tells Claude Code that the address and the key in its environment win over the person's settings files.
+pub(crate) const MANAGED_PROVIDER: &str = "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST";
+
 /// Claude Code's own mode in which its safety check decides instead of Bosun.
 const REVIEWED_MODE: &str = "auto";
 
@@ -120,9 +122,13 @@ fn has_auto_review(hello: &Value) -> bool {
     hello["account"]["apiProvider"] == "firstParty" && version.is_some_and(|version| version >= FIRST_AUTO_REVIEW)
 }
 
-/// Whether the person's settings send requests through a gateway. Few pass the check on, and without it Claude Code
-/// refuses each call that needs one.
-fn uses_gateway(state: &Path, cwd: &Path) -> bool {
+/// Whether requests go through a gateway, from Bosun's settings or the person's own. Few pass the check on, and
+/// without it Claude Code refuses each call that needs one.
+fn uses_gateway(env: &HashMap<String, String>, state: &Path, cwd: &Path) -> bool {
+    if env.contains_key(MANAGED_PROVIDER) {
+        // Claude Code then ignores an address in the settings files.
+        return env.contains_key("ANTHROPIC_BASE_URL");
+    }
     [state.join("settings.json"), cwd.join(".claude/settings.json"), cwd.join(".claude/settings.local.json")]
         .iter()
         .filter_map(|file| serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok())
@@ -2231,10 +2237,10 @@ impl ClaudeAdapter {
         (g.interaction_ctx.clone(), g.extras.clone(), g.mode_override)
     }
 
-    fn chosen_billing(&self) -> Option<(Arc<BillingGate>, RuntimeBillingMode)> {
+    /// The gate, if the CLI has to say who pays before it gets a message.
+    fn checked_billing(&self) -> Option<Arc<BillingGate>> {
         let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone()?;
-        let mode = gate.chosen()?;
-        Some((gate, mode))
+        gate.must_know().then_some(gate)
     }
 
     fn take_attachments(&self) -> Vec<PathBuf> {
@@ -2246,18 +2252,26 @@ impl ClaudeAdapter {
     fn launch(&self, config: &RuntimeSessionConfig) -> Result<kept::Launch, AdapterError> {
         let binary = Self::resolve_binary(config)?;
         let file = std::fs::canonicalize(&binary).unwrap_or_else(|_| binary.clone());
-        let (interaction_ctx, extras, mode_override) = self.snapshot_hooks();
+        let (interaction_ctx, mut extras, mode_override) = self.snapshot_hooks();
         let mut config = RuntimeSessionConfig { native_session_id: None, ..config.clone() };
         if let Some(mode) = mode_override {
             config.mode = mode;
         }
+        let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
+        let (gateway, key) = gate.map_or((None, None), |gate| {
+            (gate.prefs.gateway_in_use(RuntimeId::Claude), gate.prefs.claude_key_env())
+        });
+        if let Some(gateway) = gateway {
+            config.model = Some(gateway.model_for(config.model.as_deref()));
+            // Nobody knows which levels its models have.
+            extras.effort = None;
+            extras.fast = None;
+        }
         let args = build_claude_args_with_extras(&config, &extras, interaction_ctx.is_some());
         let mut env = claude_launch_env_with_extra(&extras.extra_env);
-        if self.chosen_billing().is_some_and(|(_, mode)| mode == RuntimeBillingMode::ApiKey) {
-            env.extend(api_key().map(|key| ("ANTHROPIC_API_KEY".to_owned(), key)));
-        }
+        env.extend(key.into_iter().flatten());
         // Without this the text of a file can arrive all at once, after the model has written it. A gateway may refuse it.
-        if !uses_gateway(&self.config_dir, &config.cwd) {
+        if !uses_gateway(&env, &self.config_dir, &config.cwd) {
             env.insert("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING".to_owned(), "1".to_owned());
         }
         Ok(kept::Launch { binary, file, args, env, cwd: config.cwd, account: signed_in_account() })
@@ -2360,7 +2374,7 @@ impl ClaudeAdapter {
                 },
             });
             write_claude_stdin(&stdin, &initialize).await;
-            if uses_gateway(&self.config_dir, &launch.cwd) {
+            if uses_gateway(&launch.env, &self.config_dir, &launch.cwd) {
                 self.unreviewed.store(true, Ordering::SeqCst);
             }
             // Before the first message, since the check belongs to the request. A CLI that knows no such mode, or
@@ -2548,8 +2562,8 @@ impl RuntimeAdapter for ClaudeAdapter {
             let runtime_gen = process.runtime_gen.clone();
             let binary = process.launch.binary.clone();
 
-            // With a chosen way to pay, the message waits until the CLI has said which account it uses.
-            let mut held = self.chosen_billing().map(|(gate, _)| (gate, user_msg.clone()));
+            // With a chosen way to pay or a gateway, the message waits until the CLI has said which account it uses.
+            let mut held = self.checked_billing().map(|gate| (gate, user_msg.clone()));
             if again {
                 *self.active_stdin.lock().await = process.stdin.clone();
                 // This process has said it already.
@@ -2697,13 +2711,14 @@ impl RuntimeAdapter for ClaudeAdapter {
                             self.leave_review(process.stdin.as_ref(), fallback_mode).await;
                         }
                         let account = &message["response"]["response"]["account"];
+                        let gateway = process.launch.env.get("ANTHROPIC_BASE_URL");
                         if !account.is_object() {
                             continue;
                         }
-                        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer = claude_payer(account);
+                        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer = claude_payer(account, gateway);
                         let Some((gate, user_msg)) = held.take() else { continue };
                         limit = None;
-                        if let Err(err) = gate.admit(claude_payer(account)) {
+                        if let Err(err) = gate.admit(claude_payer(account, gateway)) {
                             refused = Some(err);
                             break;
                         }
@@ -2823,7 +2838,7 @@ impl RuntimeAdapter for ClaudeAdapter {
             if !self.unanswered.is_open() {
                 return Err(ended());
             }
-            if let Some((gate, _)) = self.chosen_billing() {
+            if let Some(gate) = self.checked_billing() {
                 let payer = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).payer.clone();
                 gate.admit(payer)?;
             }

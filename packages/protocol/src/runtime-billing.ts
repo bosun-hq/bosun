@@ -2,6 +2,8 @@ import { ProtocolError } from "./errors.ts";
 import { isPolicyRevision } from "./task-policy.ts";
 
 export const RUNTIME_BILLING_SET = "runtime_billing_set";
+/** Signs Codex or Claude Code in on a machine (§5.19). */
+export const RUNTIME_SIGN_IN = "runtime_sign_in";
 export const MAX_RUNTIME_BILLING_TTL_MS = 60_000;
 export const RUNTIME_BILLING_RUNTIMES = ["claude", "codex"] as const;
 

@@ -43,6 +43,7 @@ import type { RunUsage } from "./models/run-usage.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
 import type { PrCheckoutResult, PrDiffTarget, TicketMark, WorkStatus } from "@bosun/protocol";
 import type { GitHubPreviewSource } from "./github/previews.ts";
+import type { RuntimeSignIn, RuntimeSignInCode } from "./machine-settings.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { ThreadLink } from "./models/thread-links.ts";
@@ -179,6 +180,8 @@ export interface Machine {
   supportsCheckoutDetails?: boolean;
   /** The machine can start a new thread from a message of one of its threads. */
   supportsFork?: boolean;
+  /** Codex and Claude Code can be signed in from here. */
+  supportsRuntimeSignIn?: boolean;
   /** What the machine does with tasks from other machines. */
   taskPolicy?: MachineTaskPolicy;
   /** What the machine does with tasks that its own threads start in their project. Older ones don't say. */
@@ -1386,6 +1389,8 @@ export interface BosunDataSource {
   readonly editors?: EditorPort | undefined;
   /** Absent without an account. */
   readonly machineTools?: MachineTools | undefined;
+  /** Signs Codex or Claude Code in on a machine. For ChatGPT it returns the code that the person enters on OpenAI's page. */
+  signInRuntime?(machineId: MachineId, runtime: RuntimeId, how: RuntimeSignIn): Promise<RuntimeSignInCode | undefined>;
   renameMachine?(machineId: MachineId, name: string): Promise<void>;
   /** Signs a device out of the account for good. */
   removeDevice?: ((device: string) => Promise<DeviceRemovalOutcome>) | undefined;

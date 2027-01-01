@@ -58,7 +58,7 @@ export {
   validateRecoveryPassphrase, VAULT_ARGON2_DEFAULT, verifyRecoveryVaultEnvelope,
   type RecoveryVaultEnvelope, type RecoveryVaultKdf, type RecoveryVaultSummary,
 } from "./recovery-vault.ts";
-export { RUNTIME_BUILD_STATES, LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, type RuntimeBuildState, QUOTA_ERROR_REASONS, readRuntimeModels, readRuntimeQuotaError, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeQuotaError, type RuntimeQuotaGroup, type RuntimeQuotaWindow, type RuntimeSummary } from "./runtime-inventory.ts";
+export { RUNTIME_BUILD_STATES, LIMIT_WINDOWS, MODEL_EFFORTS, RUNTIME_IDS, type RuntimeBuildState, QUOTA_ERROR_REASONS, readApiKeyHost, readRuntimeModels, readRuntimeQuotaError, readRuntimeSummaries, runtimeLimitIsCurrent, runtimeVersion, type ModelEffort, type RuntimeLimitSummary, type RuntimeModel, type RuntimeQuotaError, type RuntimeQuotaGroup, type RuntimeQuotaWindow, type RuntimeSummary } from "./runtime-inventory.ts";
 export {
   AGY_UPDATE_MINIMUM_VERSION, CLAUDE_MINIMUM_VERSION, CANONICAL_VERSION, canonicalRuntimeVersion, compareCanonical, MAX_RUNTIME_UPDATE_BYTES,
   readRuntimeUpdate, RUNTIME_UPDATE_DOCS_RUNTIMES, RUNTIME_UPDATE_KINDS, RUNTIME_UPDATE_REASONS, RUNTIME_UPDATE_SKEW_MS,

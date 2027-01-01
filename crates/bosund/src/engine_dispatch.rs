@@ -51,6 +51,7 @@ use crate::prs::{
     RUNTIME_UPDATE_CHECKS_SET,
 };
 use crate::queue::QueueEngine;
+use crate::runtimes::sign_in_command::RUNTIME_SIGN_IN;
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::service;
 use crate::terminal::{
@@ -283,6 +284,13 @@ pub(crate) async fn dispatch_command(
         RUNTIME_BILLING_SET => {
             handle_runtime_billing_set(session, shared, sender, cmd_id, body).await
         }
+        RUNTIME_SIGN_IN => match crate::runtimes::sign_in_command::apply(shared, body).await {
+            Ok(extra) => {
+                let _ = session.publish_discovery(shared, true).await;
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+        },
         RUNTIME_UPDATE_CHECKS_SET => {
             handle_runtime_update_checks_set(session, shared, sender, cmd_id, body).await
         }
@@ -3143,6 +3151,10 @@ async fn handle_runtime_billing_set(
     };
     match shared.machine_prefs.set_runtime_billing(body, now_ms, busy) {
         Ok(_) => {
+            // An idle process may still use the gateway, or not use it yet.
+            if body["runtime"] == "codex" && shared.machine_prefs.has_key(RuntimeId::Codex) {
+                shared.supervisor.retire(RuntimeId::Codex).await;
+            }
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }

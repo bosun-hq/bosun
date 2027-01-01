@@ -6410,7 +6410,7 @@ impl ClientEngine {
                     (d.mode == EngineMode::Live).then_some(command)
                 };
                 if let Some(command) = command {
-                    self.change_machine(&machine_id, &command).await?;
+                    self.change_machine(&machine_id, command).await?;
                 }
                 self.mutate(|d| {
                     let machine = d
@@ -6430,7 +6430,7 @@ impl ClientEngine {
             }
 
             ClientAction::ChangeMachine { machine_id, command } => {
-                self.change_machine(&machine_id, &command).await.map(ActionOutcome::MachineAnswer)
+                self.change_machine(&machine_id, command).await.map(ActionOutcome::MachineAnswer)
             }
 
             ClientAction::RemoveDevice { device_id } => self.remove_device(&device_id).await,
@@ -8966,7 +8966,7 @@ impl ClientEngine {
     }
 
     /// The command names what the user sees now, so it reaches only a machine that is online, and is never sent again.
-    async fn change_machine(&self, machine_id: &str, command: &Value) -> Result<Value, EngineError> {
+    async fn change_machine(&self, machine_id: &str, mut command: Value) -> Result<Value, EngineError> {
         if !command["op"].as_str().is_some_and(|op| MACHINE_OPS.contains(&op)) {
             return Err(EngineError::InvalidInput("not a machine setting".into()));
         }
@@ -8984,8 +8984,18 @@ impl ClientEngine {
             if !machine.online {
                 return Err(EngineError::CommandRejected("target_offline".into()));
             }
+            if let Some(Value::String(key)) = command.as_object_mut().and_then(|command| command.remove("key")) {
+                let key = Zeroizing::new(key);
+                let sealed = seal_secret_answer(&active_machine_box_key(&d, machine_id)?, machine_id, RUNTIME_SIGN_IN, &key)
+                    .map_err(|_| EngineError::CommandRejected("sign_in_failed".into()))?;
+                command["sealed"] = json!(sealed);
+            }
         }
-        let (_, answer) = self.send_live_command_and_await_ack_opts(machine_id, command, false).await?;
+        let (_, answer) = if command["op"] == RUNTIME_SIGN_IN {
+            self.send_live_command_within(machine_id, &command, false, RUNTIME_SIGN_IN_TIMEOUT).await?
+        } else {
+            self.send_live_command_and_await_ack_opts(machine_id, &command, false).await?
+        };
         Ok(answer)
     }
 
@@ -12798,8 +12808,14 @@ fn github_command_timeout(op: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
+/// Signs Codex or Claude Code in on a machine. Its `key` is sealed here, before anything else sees the command.
+const RUNTIME_SIGN_IN: &str = "runtime_sign_in";
+/// The machine starts the CLI, and may ask its login shell for a key first.
+const RUNTIME_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// What a user may change or list on a machine from its settings, each a signed command of its own.
 const MACHINE_OPS: &[&str] = &[
+    RUNTIME_SIGN_IN,
     "machine_runtime_set",
     "machine_rename",
     "machine_usage_consent_set",
@@ -12856,6 +12872,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "machineSettings",
     "runtimeUpdateChecks",
     "runtimeBilling",
+    "runtimeSignIn",
     "developmentPorts",
     "terminalInstance",
     "terminalPolicy",
@@ -12879,7 +12896,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "homeDirectory",
 ];
 
-const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];
+const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions", "apiKeyHost"];
 
 fn report_of(source: &Value, keys: &[&str]) -> Option<Value> {
     let found: serde_json::Map<String, Value> = keys

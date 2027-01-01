@@ -21,6 +21,9 @@ pub(crate) struct Payer {
     pub mode: RuntimeBillingMode,
     /// Bosun's hashed ID of the subscription account, when the runtime names it.
     pub account: Option<String>,
+    /// The address of a gateway. None for OpenAI or Anthropic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 pub struct BillingGate {
@@ -36,17 +39,35 @@ impl BillingGate {
         self.prefs.chosen_billing(self.runtime.as_str())
     }
 
+    /// Whether the running process has to say who pays before it gets a message. A gateway is never left or
+    /// entered within one session.
+    pub(crate) fn must_know(&self) -> bool {
+        self.chosen().is_some()
+            || self.prefs.gateway_in_use(self.runtime).is_some()
+            || self.events.session_payer(&self.thread).map_or(true, |payer| payer.is_some_and(|payer| payer.gateway.is_some()))
+    }
+
     /// Allows one message to be sent, and first keeps who pays for this session.
     pub(crate) fn admit(&self, payer: Option<Payer>) -> Result<(), AdapterError> {
         let refused = || AdapterError::Failed(self.runtime, unverified());
         let chosen = self.chosen();
         let Some(payer) = payer else {
-            return if chosen.is_some() { Err(refused()) } else { Ok(()) };
+            return if chosen.is_some() || self.prefs.gateway_in_use(self.runtime).is_some() {
+                Err(refused())
+            } else if self.must_know() && self.has_session()? {
+                Err(AdapterError::SessionLost(self.runtime, SessionLoss::ResumeFailed))
+            } else {
+                Ok(())
+            };
         };
         if chosen.is_some_and(|mode| mode != payer.mode) {
             return Err(refused());
         }
         let before = self.events.session_payer(&self.thread).map_err(|_| refused())?;
+        if before.as_ref().and_then(|before| before.gateway.as_ref()) != payer.gateway.as_ref() && self.has_session()? {
+            // The other server did not write this session, and the person did not send it there.
+            return Err(AdapterError::SessionLost(self.runtime, SessionLoss::ResumeFailed));
+        }
         if let Some(before) = &before {
             let same_account = before.account.is_none() || payer.account.is_none() || before.account == payer.account;
             if before.mode != payer.mode && chosen.is_some() {
@@ -58,8 +79,7 @@ impl BillingGate {
             }
         } else if chosen.is_some() && payer.mode == RuntimeBillingMode::ApiKey {
             // Nobody knows who paid for a session from before; a key must not take it over.
-            let native = self.events.get_thread(&self.thread).map_err(|_| refused())?;
-            if native.is_some_and(|thread| thread.native_session_id.is_some()) {
+            if self.has_session()? {
                 return Err(refused());
             }
         }
@@ -67,6 +87,11 @@ impl BillingGate {
             self.events.set_session_payer(&self.thread, &payer).map_err(|_| refused())?;
         }
         Ok(())
+    }
+
+    fn has_session(&self) -> Result<bool, AdapterError> {
+        let thread = self.events.get_thread(&self.thread).map_err(|_| AdapterError::Failed(self.runtime, unverified()))?;
+        Ok(thread.is_some_and(|thread| thread.native_session_id.is_some()))
     }
 }
 
@@ -88,16 +113,21 @@ pub(super) fn codex_payer(account: &Value, provider: Option<&str>, config: &Valu
         "chatgpt" => Some(Payer {
             mode: RuntimeBillingMode::Subscription,
             account: super::codex::failure::active_account(account).map(|(id, _)| id),
+            gateway: None,
         }),
-        "apiKey" => Some(Payer { mode: RuntimeBillingMode::ApiKey, account: None }),
+        "apiKey" => Some(Payer { mode: RuntimeBillingMode::ApiKey, account: None, gateway: None }),
         _ => None,
     }
 }
 
-/// Reads the account in Claude Code's answer to `initialize`.
-pub(super) fn claude_payer(account: &Value) -> Option<Payer> {
+/// Reads the account in Claude Code's answer to `initialize`. `gateway` is the address it was started with.
+pub(super) fn claude_payer(account: &Value, gateway: Option<&String>) -> Option<Payer> {
     if account["apiProvider"].as_str().is_some_and(|provider| provider != "firstParty") {
         return None;
+    }
+    if gateway.is_some() {
+        let ours = account["apiKeySource"] == "ANTHROPIC_API_KEY" || account["tokenSource"] == "ANTHROPIC_AUTH_TOKEN";
+        return ours.then(|| Payer { mode: RuntimeBillingMode::ApiKey, account: None, gateway: gateway.cloned() });
     }
     let mode = match account["apiKeySource"].as_str() {
         Some("ANTHROPIC_API_KEY" | "/login managed key") => RuntimeBillingMode::ApiKey,
@@ -113,7 +143,7 @@ pub(super) fn claude_payer(account: &Value) -> Option<Payer> {
         }
         Some(_) => return None,
     };
-    Some(Payer { mode, account: None })
+    Some(Payer { mode, account: None, gateway: None })
 }
 
 impl EventStore {
@@ -153,7 +183,7 @@ mod tests {
         assert_eq!(codex_payer(&chatgpt, Some("custom"), &own), None);
         assert_eq!(codex_payer(&json!({ "account": null }), Some("openai"), &own), None);
 
-        let claude = |account: Value| claude_payer(&account).map(|payer| payer.mode);
+        let claude = |account: Value| claude_payer(&account, None).map(|payer| payer.mode);
         assert_eq!(claude(json!({ "tokenSource": "none", "apiKeySource": "ANTHROPIC_API_KEY", "apiProvider": "firstParty" })),
             Some(RuntimeBillingMode::ApiKey));
         assert_eq!(claude(json!({ "subscriptionType": "max", "apiProvider": "firstParty" })),
@@ -171,8 +201,8 @@ mod tests {
         let events = Arc::new(EventStore::open_in_memory().unwrap());
         events.ensure_thread("thr", RuntimeId::Codex, Some("native")).unwrap();
         let gate = BillingGate { prefs: Arc::clone(&prefs), events: Arc::clone(&events), thread: "thr".into(), runtime: RuntimeId::Codex };
-        let subscription = |account: &str| Some(Payer { mode: RuntimeBillingMode::Subscription, account: Some(account.into()) });
-        let key = Payer { mode: RuntimeBillingMode::ApiKey, account: None };
+        let subscription = |account: &str| Some(Payer { mode: RuntimeBillingMode::Subscription, account: Some(account.into()), gateway: None });
+        let key = Payer { mode: RuntimeBillingMode::ApiKey, account: None, gateway: None };
         let choose = |mode: &str, revision: u64| {
             prefs.handle_runtime_billing_set(&json!({ "op": "runtime_billing_set", "runtime": "codex", "mode": mode,
                 "ifRevision": revision, "expiresAt": 2_000 }), 1_000).unwrap();
@@ -207,5 +237,45 @@ mod tests {
         refused(gate.admit(subscription("a")));
         events.clear_native_session("thr").unwrap();
         gate.admit(subscription("a")).unwrap();
+
+        // A new sign-in takes the choice back, so the conversation goes on with whoever pays now.
+        prefs.let_sign_in_decide(RuntimeId::Codex).unwrap();
+        assert_eq!(gate.chosen(), None);
+        assert!(matches!(gate.admit(Some(Payer { mode: RuntimeBillingMode::ApiKey, account: None, gateway: None })),
+            Err(AdapterError::SessionLost(..))));
+    }
+
+    #[test]
+    fn a_session_never_moves_to_or_from_a_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = Arc::new(MachinePreferencesStore::open(dir.path()).unwrap());
+        let events = Arc::new(EventStore::open_in_memory().unwrap());
+        events.ensure_thread("thr", RuntimeId::Claude, Some("native")).unwrap();
+        let gate = BillingGate { prefs: Arc::clone(&prefs), events: Arc::clone(&events), thread: "thr".into(), runtime: RuntimeId::Claude };
+        let payer = |gateway: Option<&str>| {
+            let gateway = gateway.map(str::to_owned);
+            claude_payer(&json!({ "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY" }), gateway.as_ref())
+        };
+        let lost = |result| assert!(matches!(result, Err(AdapterError::SessionLost(..))));
+        assert!(!gate.must_know());
+        lost(gate.admit(payer(Some("https://a.example.com"))));
+
+        events.clear_native_session("thr").unwrap();
+        gate.admit(payer(Some("https://a.example.com"))).unwrap();
+        events.ensure_thread("thr", RuntimeId::Claude, Some("at-a")).unwrap();
+        gate.admit(payer(Some("https://a.example.com"))).unwrap();
+        lost(gate.admit(payer(Some("https://b.example.com"))));
+        // Without the gateway the next process still has to say who pays, because of where the session is.
+        assert!(gate.must_know());
+        lost(gate.admit(payer(None)));
+        lost(gate.admit(None));
+        let gateway = crate::runtimes::gateway::Gateway::parse(RuntimeId::Claude, "https://a.example.com", &json!(["m"]));
+        prefs.save_key(RuntimeId::Claude, Some((crate::secrets::SecretBytes::new(b"sk-test".to_vec()), gateway))).unwrap();
+        assert!(matches!(gate.admit(None), Err(AdapterError::Failed(..))));
+
+        let bearer = json!({ "apiProvider": "firstParty", "tokenSource": "ANTHROPIC_AUTH_TOKEN" });
+        assert_eq!(claude_payer(&bearer, None), None);
+        assert_eq!(claude_payer(&bearer, Some(&"https://a.example.com".to_owned())), payer(Some("https://a.example.com")));
+        assert_eq!(claude_payer(&json!({ "tokenSource": "claude.ai" }), Some(&"https://a.example.com".to_owned())), None);
     }
 }

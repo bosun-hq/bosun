@@ -486,3 +486,52 @@ async fn an_mcp_server_that_fails_is_named_once() {
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].0 == "mcp_server_failed" && notices[0].1.contains("“search”"), "{notices:?}");
 }
+
+#[tokio::test]
+async fn a_gateway_gets_its_own_threads_and_models_and_no_key_in_an_argument() {
+    use crate::secrets::SecretBytes;
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let prefs = Arc::new(crate::prs::MachinePreferencesStore::open(home.path()).unwrap());
+    let gateway = Gateway::parse(RuntimeId::Codex, "https://gateway.example/v1", &json!(["m1"])).unwrap();
+    prefs.save_key(RuntimeId::Codex, Some((SecretBytes::new(b"sk-gateway".to_vec()), Some(gateway)))).unwrap();
+    let gate = || Arc::new(BillingGate {
+        prefs: Arc::clone(&prefs),
+        events: Arc::new(crate::store::EventStore::open_in_memory().unwrap()),
+        thread: "thr_1".into(),
+        runtime: RuntimeId::Codex,
+    });
+    let cases = |provider: &str| format!(r#"
+    *'"method":"thread/start"'*|*'"method":"thread/resume"'*) reply '{{"thread":{{"id":"native-1"}},"modelProvider":"{provider}"}}';;
+    *'"method":"turn/start"'*) {START}; {DONE};;"#);
+    let config = RuntimeSessionConfig { model: Some("gpt-5".to_owned()), ..fake(dir.path(), &cases("bosun")) };
+    let adapter = CodexAdapter::new();
+    adapter.set_billing_gate(gate());
+    adapter.set_session_extras(RuntimeSessionExtras { effort: Some(crate::runtimes::ModelEffort::High), fast: Some(true), ..Default::default() });
+    adapter.start_or_resume(config).await.unwrap();
+    turn(&adapter).await.0.unwrap();
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    assert!(args.contains(r#"base_url="https://gateway.example/v1""#) && !args.contains("sk-gateway"), "{args}");
+    let sent = trace(dir.path());
+    let params = |method: &str| &sent.iter().find(|frame| frame["method"] == method).unwrap()["params"];
+    assert_eq!((&params("thread/start")["model"], &params("turn/start")["model"]), (&json!("m1"), &json!("m1")));
+    assert!(params("turn/start")["effort"].is_null() && params("turn/start")["serviceTier"].is_null());
+
+    // A thread from before would still go to OpenAI, with the sign-in of Codex.
+    let dir = tempfile::tempdir().unwrap();
+    let config = RuntimeSessionConfig { native_session_id: Some("native-1".to_owned()), ..fake(dir.path(), &cases("openai")) };
+    let adapter = CodexAdapter::new();
+    adapter.set_billing_gate(gate());
+    adapter.start_or_resume(config).await.unwrap();
+    assert!(matches!(turn(&adapter).await.0, Err(AdapterError::SessionLost(..))));
+    assert!(!trace(dir.path()).iter().any(|frame| frame["method"] == "turn/start"));
+}
+
+#[tokio::test]
+async fn a_thread_of_a_gateway_is_lost_with_another_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = fake(dir.path(), r#"
+    *'"method":"thread/resume"'*) refuse '{"code":-32600,"message":"This chat uses model provider “bosun”, which is no longer configured.","data":{"type":"modelProviderNotConfigured","modelProvider":"bosun"}}';;"#);
+    let config = RuntimeSessionConfig { native_session_id: Some("native-1".to_owned()), ..config };
+    assert!(matches!(CodexAdapter::new().start_or_resume(config).await, Err(AdapterError::SessionLost(..))));
+}

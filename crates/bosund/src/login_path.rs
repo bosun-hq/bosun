@@ -26,6 +26,7 @@ const FRAME: &[u8] = b"\0BOSUN_LOGIN_PATH\0";
 /// How long the start waits for the shell. A slower one goes on by itself for `PROBE_LIMIT`.
 const START_WAIT: Duration = Duration::from_secs(2);
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
+const VARIABLE_WAIT: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: usize = 64 * 1024;
 
 /// PATH for the daemon: the login shell's directories, the inherited ones, then well-known tool directories.
@@ -39,7 +40,7 @@ pub fn daemon_path(inherited: &OsStr) -> OsString {
     }
     let all = inherited.to_owned();
     let found = within(START_WAIT, &LATE, move || {
-        let login = probe(&account.shell, &account.homedir, &account.username, PROBE_LIMIT)?;
+        let login = probe(&account.shell, &account.homedir, &account.username, PRINT_PATH, PROBE_LIMIT)?;
         Some(join([login.as_os_str(), &all], &home))
     });
     found.unwrap_or_else(|| join([inherited], &user_home()))
@@ -92,9 +93,25 @@ fn join<const N: usize>(paths: [&OsStr; N], home: &Path) -> OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| paths[0].to_owned())
 }
 
-fn probe(shell: &str, home: &str, user: &str, timeout: Duration) -> Option<OsString> {
+/// The first of `names` that the login shell sets. It is asked only when the person wants the value used.
+pub(crate) fn shell_variable(names: &[&'static str]) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt;
+    let account = unix_account();
+    // Another HOME must not read the operator's startup files.
+    if user_home() != Path::new(&account.homedir) {
+        return None;
+    }
+    // The command line of a process is public, so it holds only the names.
+    let print: String = names
+        .iter()
+        .map(|name| format!(r#"if [ -n "${name}" ]; then printf '\000BOSUN_LOGIN_PATH\000%s\000' "${name}"; exit; fi; "#))
+        .collect();
+    probe(&account.shell, &account.homedir, &account.username, &print, VARIABLE_WAIT).map(OsString::into_vec)
+}
+
+fn probe(shell: &str, home: &str, user: &str, print: &str, timeout: Duration) -> Option<OsString> {
     let mut child = Command::new(shell)
-        .args(["-i", "-l", "-c", PRINT_PATH])
+        .args(["-i", "-l", "-c", print])
         .current_dir(home)
         .env_clear()
         .envs([
@@ -161,7 +178,7 @@ mod tests {
         let home = dir.path().to_str().unwrap();
         let sh = shell(dir.path(), "echo welcome; [ -z \"$BOSUN_HOME\" ] || exit 1; PATH=/opt/mine:$PATH; eval \"$4\"; sleep 5 &");
         let started = Instant::now();
-        let path = probe(&sh, home, "me", START_WAIT).unwrap();
+        let path = probe(&sh, home, "me", PRINT_PATH, START_WAIT).unwrap();
         assert_eq!(path.to_str().unwrap(), format!("/opt/mine:{SYSTEM_PATH}"));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -187,10 +204,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path().to_str().unwrap();
         let started = Instant::now();
-        assert_eq!(probe(&shell(dir.path(), "sleep 30"), home, "me", Duration::from_millis(200)), None);
+        assert_eq!(probe(&shell(dir.path(), "sleep 30"), home, "me", PRINT_PATH, Duration::from_millis(200)), None);
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(probe(&shell(dir.path(), "exit 1"), home, "me", START_WAIT), None);
-        assert_eq!(probe("/nonexistent", home, "me", START_WAIT), None);
+        assert_eq!(probe(&shell(dir.path(), "exit 1"), home, "me", PRINT_PATH, START_WAIT), None);
+        assert_eq!(probe("/nonexistent", home, "me", PRINT_PATH, START_WAIT), None);
     }
 
     #[test]

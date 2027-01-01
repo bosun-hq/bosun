@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtimes::gateway::Gateway;
 use crate::approvals::{InteractionBroker, PermissionPolicyStore};
 use crate::runtimes::SessionLoss;
 
@@ -317,6 +318,38 @@ result u1 ok
             assert_eq!(failure(result).code, Some("billing_unverified"));
         }
     }
+}
+
+#[tokio::test]
+async fn a_process_gets_the_saved_key_until_the_subscription_is_back() {
+    let f = Fixture::new("exit 0", None).await;
+    let prefs = Arc::new(crate::prs::MachinePreferencesStore::open(f.dir.path()).unwrap());
+    f.adapter.set_billing_gate(Arc::new(BillingGate {
+        prefs: Arc::clone(&prefs),
+        events: Arc::new(crate::store::EventStore::open_in_memory().unwrap()),
+        thread: "thr".into(),
+        runtime: RuntimeId::Claude,
+    }));
+    let config = f.adapter.state.lock().await.config.clone().unwrap();
+    let key = || f.adapter.launch(&config).unwrap().env.get("ANTHROPIC_API_KEY").cloned();
+    assert_eq!(key(), None);
+    prefs.save_key(RuntimeId::Claude, Some((crate::secrets::SecretBytes::new(b"sk-ant-test".to_vec()), None))).unwrap();
+    assert_eq!(key().as_deref(), Some("sk-ant-test"));
+    let gateway = Gateway::parse(RuntimeId::Claude, "https://gateway.example/v1", &json!(["m1", "m2"])).unwrap();
+    let asked = RuntimeSessionConfig { model: Some("opus".to_owned()), ..config.clone() };
+    for (bearer, with, without) in [(false, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), (true, "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY")] {
+        let secret = crate::secrets::SecretBytes::new(b"sk-gateway".to_vec());
+        prefs.save_key(RuntimeId::Claude, Some((secret, Some(Gateway { bearer, ..gateway.clone() })))).unwrap();
+        let launch = f.adapter.launch(&asked).unwrap();
+        let value = |name: &str| launch.env.get(name).map(String::as_str);
+        assert_eq!((value(with), value(without)), (Some("sk-gateway"), None));
+        assert_eq!(value("ANTHROPIC_BASE_URL"), Some("https://gateway.example"));
+        assert_eq!((value(MANAGED_PROVIDER), value("ANTHROPIC_DEFAULT_HAIKU_MODEL")), (Some("1"), Some("m1")));
+        assert_eq!(value("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"), None);
+        assert!(launch.args.windows(2).any(|pair| pair == ["--model", "m1"]), "{:?}", launch.args);
+    }
+    prefs.save_key(RuntimeId::Claude, None).unwrap();
+    assert_eq!(key(), None);
 }
 
 /// `$steered` is the second message. The first result names the first message, as the CLI does.
@@ -718,11 +751,17 @@ fn a_gateway_in_the_settings_keeps_automatic_mode_with_bosun() {
     let (state, cwd) = (dir.path().join("state"), dir.path().join("project"));
     std::fs::create_dir_all(cwd.join(".claude")).unwrap();
     std::fs::create_dir_all(&state).unwrap();
-    assert!(!uses_gateway(&state, &cwd));
+    let none = HashMap::new();
+    assert!(!uses_gateway(&none, &state, &cwd));
     for (url, gateway) in [("https://api.anthropic.com/", false), ("", false), ("https://gateway.example", true)] {
         for file in [state.join("settings.json"), cwd.join(".claude/settings.json"), cwd.join(".claude/settings.local.json")] {
             std::fs::write(&file, json!({ "env": { "ANTHROPIC_BASE_URL": url } }).to_string()).unwrap();
-            assert_eq!(uses_gateway(&state, &cwd), gateway, "{url} {}", file.display());
+            assert_eq!(uses_gateway(&none, &state, &cwd), gateway, "{url} {}", file.display());
+            // With a sign-in from Bosun's settings, only the address there counts.
+            let mut env = HashMap::from([(MANAGED_PROVIDER.to_owned(), "1".to_owned())]);
+            assert!(!uses_gateway(&env, &state, &cwd));
+            env.insert("ANTHROPIC_BASE_URL".to_owned(), "https://other.example".to_owned());
+            assert!(uses_gateway(&env, &state, &cwd));
             std::fs::remove_file(file).unwrap();
         }
     }

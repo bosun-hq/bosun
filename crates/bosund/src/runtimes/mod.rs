@@ -12,7 +12,9 @@ pub mod claude;
 pub mod codex;
 pub mod discovery;
 mod effort_caps;
+pub(crate) mod gateway;
 pub(crate) mod sign_in;
+pub(crate) mod sign_in_command;
 pub(crate) mod watch;
 
 use serde::{Deserialize, Serialize};
@@ -1087,6 +1089,8 @@ struct ManagedSession {
     native_session_id: Option<String>,
     last_activity: Instant,
     in_turn: bool,
+    /// Its process ends with its turn.
+    retired: bool,
 }
 
 /// How many threads keep a Claude process between their turns. Each one is a whole CLI with the person's MCP
@@ -1148,6 +1152,7 @@ impl IdleSupervisor {
                 native_session_id,
                 last_activity: Instant::now(),
                 in_turn: false,
+                retired: false,
             },
         );
     }
@@ -1169,7 +1174,11 @@ impl IdleSupervisor {
                 s.native_session_id = Some(sid);
             }
         }
-        let surplus = surplus_claude(&map);
+        let mut surplus = surplus_claude(&map);
+        if let Some(s) = map.get_mut(thread_id).filter(|s| s.retired) {
+            s.retired = false;
+            surplus.push(Arc::clone(&s.adapter));
+        }
         drop(map);
         if !surplus.is_empty() {
             tokio::spawn(async move {
@@ -1178,6 +1187,31 @@ impl IdleSupervisor {
                 }
             });
         }
+    }
+
+    /// Ends the processes of `runtime`, whose sign-in changed: idle ones now, the others after their turn.
+    /// The sessions go on in new processes.
+    pub(crate) async fn retire(&self, runtime: RuntimeId) {
+        let idle: Vec<Arc<dyn RuntimeAdapter>> = {
+            let mut map = self.sessions.lock().await;
+            let mut idle = Vec::new();
+            for session in map.values_mut().filter(|session| session.runtime == runtime) {
+                session.retired = session.in_turn;
+                if !session.in_turn {
+                    idle.push(Arc::clone(&session.adapter));
+                }
+            }
+            idle
+        };
+        let mut stopping = tokio::task::JoinSet::new();
+        for adapter in idle {
+            stopping.spawn(async move {
+                if let Err(err) = adapter.release().await {
+                    warn!(runtime = %adapter.runtime_id(), error = %err, "failed to end a process after a sign-in");
+                }
+            });
+        }
+        while stopping.join_next().await.is_some() {}
     }
 
     pub async fn get_adapter(&self, thread_id: &str) -> Option<(Arc<dyn RuntimeAdapter>, Option<String>)> {
@@ -1365,6 +1399,29 @@ mod tests {
         // The running one does not count, and the one used last stays.
         assert_eq!(claude.iter().filter(|a| alive(a)).count(), KEPT_CLAUDE + 1);
         assert!(alive(&claude[0]) && alive(&claude[1]) && alive(&codex));
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_ends_idle_processes_at_once_and_running_ones_after_their_turn() {
+        let sup = IdleSupervisor::default_five_minutes();
+        let adapters = [RuntimeId::Codex, RuntimeId::Codex, RuntimeId::Claude].map(|id| FakeAdapter::new(id, "s"));
+        for (thread, adapter) in ["idle", "busy", "claude"].into_iter().zip(&adapters) {
+            sup.register(thread, adapter.clone(), Some("s".into())).await;
+        }
+        sup.mark_turn_started("busy").await;
+        sup.retire(RuntimeId::Codex).await;
+        let alive = || adapters.each_ref().map(|a| a.alive.load(Ordering::SeqCst));
+        assert_eq!(alive(), [false, true, true]);
+        assert_eq!(sup.remembered_native_session("idle").await.as_deref(), Some("s"));
+        sup.mark_turn_finished("busy", None).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alive()[1] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(alive()[2]);
     }
 
     #[tokio::test]

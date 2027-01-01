@@ -4,7 +4,7 @@ import { runtimeMeta } from "./runtime-visibility.ts";
 
 /** Which subscription or key the agents run on, shown wherever they are listed. */
 export const RUNTIME_CREDENTIAL_STATEMENT =
-  "智能体使用你自己的订阅或 API 密钥，凭据只由运行时保存在它所在的机器上；Bosun 不代理、不保存、也不转售模型访问。";
+  "智能体使用你自己的订阅或 API 密钥，凭据只保存在它所在的机器上；Bosun 不代理、也不转售模型访问。";
 
 /** One way a CLI is updated, named by install kind and channel as a machine reports them. */
 type UpdateRoute =
@@ -17,6 +17,19 @@ export interface RuntimeSetup {
   /** The command a person types to run the CLI. */
   cli?: string;
   signIn: readonly { command: string; note?: string }[];
+  /** Signing in from the settings (§5.19), for the CLIs that can. */
+  settingsSignIn?: {
+    /** Where a key comes from when the person set one on the machine. */
+    variable: string;
+    /** What signing in with a key changes, one fact per line. */
+    key: readonly string[];
+    /** What an address of the person's own looks like. */
+    address: string;
+    /** What using one changes. */
+    custom: readonly string[];
+    /** The way back to the subscription from a key. */
+    back: { method: "chatgpt" | "own"; label: string };
+  };
   install?: string;
   routes: readonly UpdateRoute[];
   /** The vendor's install and update page. */
@@ -33,6 +46,20 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
   claude: {
     cli: "claude",
     signIn: [{ command: "claude" }, { command: "/login", note: "启动后在 Claude Code 里输入" }],
+    settingsSignIn: {
+      variable: "ANTHROPIC_API_KEY",
+      address: "https://gateway.example.com",
+      key: [
+        "只有 Bosun 启动的 Claude Code 使用这把密钥。它保存在那台机器上，只有运行 Bosun 的系统用户能读取。",
+        "订阅账号的登录会保留，可以随时改回。改回时会删除保存的密钥。",
+      ],
+      custom: [
+        "这个地址要支持 Anthropic Messages 接口。Bosun 启动的 Claude Code 会忽略它自己设置文件里的地址和密钥。",
+        "自动模式不使用 Claude Code 自带的审查，由 Bosun 的审批规则决定。",
+        "订阅账号的登录会保留，可以随时改回。改回时会删除保存的地址和密钥。",
+      ],
+      back: { method: "own", label: "改回订阅账号" },
+    },
     install: "npm install -g @anthropic-ai/claude-code",
     routes: [
       { kind: "native", channel: null, command: "claude update", directory: ".local/bin" },
@@ -45,6 +72,20 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
   codex: {
     cli: "codex",
     signIn: [{ command: "codex login" }, { command: "codex login --device-auth", note: "没有浏览器的机器上用这一条" }],
+    settingsSignIn: {
+      variable: "OPENAI_API_KEY",
+      address: "https://gateway.example.com/v1",
+      key: [
+        "密钥由 Codex 保存，会替换它现在的登录。那台机器终端里的 Codex 也会改用它。",
+        "改回订阅时，需要重新登录 ChatGPT 账号。",
+      ],
+      custom: [
+        "这个地址要支持 OpenAI Responses 接口，只支持 Chat Completions 的不能用。",
+        "自动模式不使用 Codex 自带的审查，由 Bosun 的审批规则决定。",
+        "只有 Bosun 启动的 Codex 使用这个地址，它自己的登录会保留。改回时会删除保存的地址和密钥。",
+      ],
+      back: { method: "chatgpt", label: "用 ChatGPT 账号登录" },
+    },
     install: "npm install -g @openai/codex",
     routes: [
       { kind: "npm_global", channel: "latest", package: "@openai/codex" },

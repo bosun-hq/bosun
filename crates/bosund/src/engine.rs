@@ -524,6 +524,7 @@ pub async fn start_daemon(
             .unwrap_or_else(|_| ArtifactStore::in_memory()),
     );
     let machine_prefs = Arc::new(MachinePreferencesStore::open(&paths.home)?);
+    usage_store.follow_sign_ins(Arc::clone(&machine_prefs));
     machine_prefs.set_local_update_checks_off(cfg.update_checks_off());
     let usage_sources = Arc::new(UsageSourceStore::open(&paths.home)?);
     let user_s3 = Arc::new(DaemonUserS3Storage::new(
@@ -669,6 +670,7 @@ pub async fn start_daemon(
         usage_scan_gate: Arc::new(tokio::sync::Mutex::new(())),
         usage_scan_due: Default::default(),
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
+        sign_in_command: Default::default(),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
         runtime_watch: Default::default(),
@@ -904,6 +906,11 @@ pub async fn start_daemon(
             *detach_shared.upgraded_account.lock().unwrap() = None;
             let _ = detach_shared.user_s3.set_config(None);
             detach_shared.websites.forget_account();
+            for runtime in [RuntimeId::Claude, RuntimeId::Codex] {
+                if let Err(err) = detach_shared.machine_prefs.save_key(runtime, None) {
+                    warn!(%runtime, error = %err, "failed to forget a key of the account");
+                }
+            }
             detach_shared.detach_notify.notify_one();
         }));
 
@@ -1638,6 +1645,7 @@ pub(crate) struct EngineShared {
     pub(crate) usage_scan_gate: Arc<tokio::sync::Mutex<()>>,
     usage_scan_due: std::sync::atomic::AtomicBool,
     pub(crate) agy_probe_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) sign_in_command: crate::runtimes::sign_in_command::SignInCommand,
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
     pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
     scratch_streams: ScratchStreams,
@@ -1808,9 +1816,18 @@ impl EngineShared {
             &crate::runtimes::sign_in::codex_auth_file(),
             self.permissions.path().parent(),
         );
+        let prefs = &self.machine_prefs;
+        let codex_gateway = runtime.id == RuntimeId::Codex && prefs.gateway_in_use(RuntimeId::Codex).is_some();
+        if runtime.installed && (codex_gateway || (runtime.id == RuntimeId::Claude && prefs.claude_key_env().is_some())) {
+            // The CLI itself does not know the key before it gets it with a process.
+            runtime.summary.login = if codex_gateway { LoginState::Unknown } else { LoginState::LoggedIn };
+            runtime.summary.login_probe_failed = None;
+            runtime.summary.api_key_auth = Some(true);
+            runtime.summary.account_count = Some(1);
+        }
         let key = runtime.summary.api_key_auth == Some(true)
-            || (runtime.id == RuntimeId::Claude && crate::runtimes::claude::api_key().is_some());
-        self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
+            || prefs.has_key(runtime.id);
+        prefs.set_api_key_available(runtime.id, runtime.installed && key);
     }
 
     pub(crate) fn create_runtime_adapter(
@@ -7778,7 +7795,8 @@ impl EngineSession {
             if self.runtime_probe_override.is_none() {
                 shared.apply_sign_in(rt);
             }
-            if usage_allowed {
+            // A key has no plan. The numbers known are those of a subscription that it does not use.
+            if usage_allowed && rt.summary.api_key_auth != Some(true) {
                 let active_acct = active_accounts_snapshot.get(&rt.id).map(String::as_str);
                 if let Ok(Some(cached)) = shared.usage_store.load_quota(rt.id) {
                     if !cached.quota_groups.is_empty() {
@@ -7860,6 +7878,7 @@ impl EngineSession {
         }
         crate::context_usage::describe(shared, &mut inventory);
         crate::quota::describe(shared, &mut inventory);
+        crate::runtimes::gateway::describe(shared, &mut inventory);
         shared.use_account_ids(self.route, &mut inventory);
         if self.left {
             inventory["leftAccount"] = json!(true);
@@ -10902,6 +10921,11 @@ async fn ask_codex(shared: Arc<EngineShared>, manual: bool) -> Answer {
         .lock()
         .unwrap()
         .is_usage_allowed(RuntimeId::Codex);
+    if shared.machine_prefs.gateway_in_use(RuntimeId::Codex).is_some() {
+        // Its own sign-in has nothing to do with the gateway, which tells no quota.
+        shared.discovery_notify.notify_one();
+        return if codex_usage_allowed { Answer::NoPlan } else { Answer::NoQuota };
+    }
     let live = probe_codex_live_with_usage(&bin, CODEX_PROBE_TIMEOUT_SECS, codex_usage_allowed).await;
     let codex_usage_allowed = codex_usage_allowed
         && shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Codex);
@@ -10966,14 +10990,17 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
     }) else {
         return Answer::Failed(QuotaErrorReason::Failed);
     };
-    let claude_usage_allowed = shared
-        .config
-        .lock()
-        .unwrap()
-        .is_usage_allowed(RuntimeId::Claude);
+    let key = shared.machine_prefs.claude_key_env();
+    let usage_allowed = shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Claude);
+    if shared.machine_prefs.gateway_in_use(RuntimeId::Claude).is_some() {
+        shared.discovery_notify.notify_one();
+        return if usage_allowed { Answer::NoPlan } else { Answer::NoQuota };
+    }
+    // The CLI would tell the quota of the subscription, which the key does not use.
+    let claude_usage_allowed = usage_allowed && key.is_none();
     let mut changed = false;
     let mut models_saved = false;
-    let mut answer = Answer::NoQuota;
+    let mut answer = if usage_allowed && key.is_some() { Answer::NoPlan } else { Answer::NoQuota };
     // When usage is allowed, `probe_claude_usage` already sends `initialize` and receives
     // `models` in the same Claude CLI process, saving a full redundant CLI startup!
     if claude_usage_allowed {
@@ -11048,7 +11075,7 @@ async fn ask_claude(shared: Arc<EngineShared>, manual: bool) -> Answer {
         }
     }
     if !models_saved {
-        if let Some(models) = probe_claude_models(&bin, CLAUDE_PROBE_TIMEOUT_SECS).await {
+        if let Some(models) = probe_claude_models(&bin, key, CLAUDE_PROBE_TIMEOUT_SECS).await {
             if !models.is_empty()
                 && shared
                     .usage_store
@@ -11561,6 +11588,7 @@ fn build_discovery_inventory_with_extras(
         "taskRefCopies": true,
         "taskIntegration": crate::task_integration::git_can_merge(),
         "threadFork": true,
+        "runtimeSignIn": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
         "taskPolicyPeerReset": true,
@@ -13667,6 +13695,11 @@ pub(crate) mod tests {
         assert_eq!(rbs["outcome"], "accepted");
         assert_eq!(rbs["disposition"], "applied");
         assert_eq!(rbs.as_object().unwrap().len(), 6);
+
+        // Only Codex signs in with ChatGPT.
+        let sign_in = json!({ "op": "runtime_sign_in", "runtime": "claude", "method": "chatgpt", "expiresAt": exp_30s });
+        let refused = call_client_cmd(&mut client, &bundle, &daemon, "cmd_rsi_1", sign_in).await;
+        assert_eq!((&refused["outcome"], &refused["reason"]), (&json!("rejected"), &json!("invalid")));
 
         // 6. runtime_update_checks_set (STRICT closed 6-key reply)
         let ruc = call_client_cmd(

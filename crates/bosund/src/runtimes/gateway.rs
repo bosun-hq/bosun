@@ -1,0 +1,423 @@
+//! A server of the person's own that Codex or Claude Code sends its requests to instead of OpenAI or
+//! Anthropic (docs/protocol.md §5.19). For Codex it has to speak the Responses API, for Claude Code the
+//! Messages API. The key is only ever sent to the address it was saved with.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+use crate::engine::EngineShared;
+use crate::protocol::{RuntimeId, RuntimeModel};
+use crate::runtimes::catalog::is_valid_model_id;
+use crate::runtimes::claude::{claude_launch_env, MANAGED_PROVIDER};
+use crate::runtimes::codex::codex_launch_env;
+use crate::secrets::SecretBytes;
+use crate::usage_history::escape_curl_config_value;
+
+/// What Codex calls the gateway. Its threads belong to the provider that they started with.
+pub(crate) const PROVIDER: &str = "bosun";
+
+const MAX_URL_BYTES: usize = 2048;
+const MAX_MODELS: usize = 16;
+/// Two of these and the refresh after them fit into the time that the clients wait.
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_ANSWER_BYTES: u64 = 256 * 1024;
+
+pub(crate) const UNREACHABLE: &str = "gateway_unreachable";
+pub(crate) const REFUSED_KEY: &str = "gateway_refused_key";
+pub(crate) const REFUSED_REQUEST: &str = "gateway_refused_request";
+pub(crate) const INCOMPATIBLE: &str = "gateway_incompatible";
+pub(crate) const BUSY: &str = "gateway_busy";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Gateway {
+    /// Without a slash at the end. Codex adds `/responses`, Claude Code `/v1/messages`.
+    pub(crate) url: String,
+    /// As the person typed them. The first one is the default.
+    pub(crate) models: Vec<String>,
+    /// Claude Code only: the key goes into `Authorization` instead of `x-api-key`.
+    #[serde(default)]
+    pub(crate) bearer: bool,
+}
+
+/// The key that a runtime is signed in with from the settings, and where it may go.
+#[derive(Debug)]
+pub(crate) struct SavedKey {
+    pub(crate) key: SecretBytes,
+    /// None for OpenAI or Anthropic.
+    pub(crate) gateway: Option<Gateway>,
+    /// Codex reads the key of a gateway from this file, because it would pass a variable on to commands.
+    pub(crate) file: Option<PathBuf>,
+}
+
+impl SavedKey {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(self.key.as_bytes()).into_owned()
+    }
+
+    /// What `claude` is started with. It then ignores an address or a key in the person's settings files, which
+    /// would otherwise win and get this key, or replace it.
+    pub(crate) fn claude_env(&self) -> HashMap<String, String> {
+        let mut env = HashMap::from([(MANAGED_PROVIDER.to_owned(), "1".to_owned())]);
+        let bearer = self.gateway.as_ref().is_some_and(|gateway| gateway.bearer);
+        env.insert(if bearer { "ANTHROPIC_AUTH_TOKEN" } else { "ANTHROPIC_API_KEY" }.to_owned(), self.text());
+        if let Some(gateway) = &self.gateway {
+            env.insert("ANTHROPIC_BASE_URL".to_owned(), gateway.url.clone());
+            // Claude Code asks for these by itself, for small tasks and for its own agents.
+            for family in ["OPUS", "SONNET", "HAIKU"] {
+                env.insert(format!("ANTHROPIC_DEFAULT_{family}_MODEL"), gateway.default_model().to_owned());
+            }
+        }
+        env
+    }
+
+    /// What `codex app-server` is started with, if it is to use a gateway.
+    pub(crate) fn codex_args(&self) -> Vec<String> {
+        let (Some(gateway), Some(file)) = (&self.gateway, &self.file) else { return Vec::new() };
+        // A JSON string is a TOML string too. Without a refresh, a turn that runs while the key changes can end.
+        let text = |value: &str| json!(value).to_string();
+        let provider = format!(
+            "model_providers.{PROVIDER}={{name=\"Bosun\",base_url={},wire_api=\"responses\",auth={{command=\"/bin/cat\",args=[{}],refresh_interval_ms=0}}}}",
+            text(&gateway.url),
+            text(&file.to_string_lossy()),
+        );
+        let settings = [format!("model_provider=\"{PROVIDER}\""), format!("model={}", text(gateway.default_model())), provider];
+        settings.into_iter().flat_map(|setting| ["-c".to_owned(), setting]).collect()
+    }
+}
+
+impl Gateway {
+    /// Reads what the person typed. `runtime` decides where the path ends.
+    pub(crate) fn parse(runtime: RuntimeId, url: &str, models: &Value) -> Option<Self> {
+        let mut url = usable_url(url)?;
+        if runtime == RuntimeId::Claude {
+            // People copy the address with the part that Claude Code adds itself.
+            url = url.strip_suffix("/v1").unwrap_or(&url).to_owned();
+        }
+        let models: Vec<String> = models.as_array()?.iter().map(|id| id.as_str().map(str::to_owned)).collect::<Option<_>>()?;
+        let unique = models.iter().enumerate().all(|(at, id)| !models[..at].contains(id));
+        let usable = (1..=MAX_MODELS).contains(&models.len()) && unique && models.iter().all(|id| is_valid_model_id(id));
+        usable.then_some(Self { url, models, bearer: false })
+    }
+
+    pub(crate) fn default_model(&self) -> &str {
+        &self.models[0]
+    }
+
+    /// A conversation from before may name a model that only OpenAI or Anthropic has.
+    pub(crate) fn model_for(&self, wanted: Option<&str>) -> String {
+        wanted.filter(|wanted| self.models.iter().any(|id| id == wanted)).unwrap_or(self.default_model()).to_owned()
+    }
+
+    pub(crate) fn catalog(&self) -> Vec<RuntimeModel> {
+        self.models.iter().enumerate().map(|(at, id)| RuntimeModel {
+            id: id.clone(),
+            label: id.clone(),
+            description: None,
+            default: (at == 0).then_some(true),
+            efforts: None,
+            default_effort: None,
+            no_efforts: None,
+            fast: None,
+        }).collect()
+    }
+
+    /// The name and port of the server, for the clients.
+    pub(crate) fn host(&self) -> &str {
+        let rest = self.url.split_once("://").map_or(self.url.as_str(), |(_, rest)| rest);
+        rest.split('/').next().unwrap_or(rest)
+    }
+
+    /// Sends one short message with the first model, the way the runtime would. Returns the gateway with
+    /// the address and the header that worked.
+    pub(crate) async fn test(&self, runtime: RuntimeId, key: &SecretBytes) -> Result<Self, &'static str> {
+        let second = match runtime {
+            // Some gateways take the key only as a token.
+            RuntimeId::Claude => Self { bearer: true, ..self.clone() },
+            // The version belongs to the address, and it is easily left out.
+            _ => Self { url: format!("{}/v1", self.url), ..self.clone() },
+        };
+        let first = self.ask(runtime, key).await;
+        let again = match (&first, runtime) {
+            (Err(REFUSED_KEY), RuntimeId::Claude) => true,
+            (Err(INCOMPATIBLE), RuntimeId::Codex) => !self.url.ends_with("/v1"),
+            _ => false,
+        };
+        if !again {
+            return first.map(|()| self.clone());
+        }
+        second.ask(runtime, key).await.map(|()| second)
+    }
+
+    async fn ask(&self, runtime: RuntimeId, key: &SecretBytes) -> Result<(), &'static str> {
+        let key = String::from_utf8_lossy(key.as_bytes());
+        let model = self.default_model();
+        let (path, mark, headers, body, env) = match runtime {
+            RuntimeId::Claude => (
+                "/v1/messages",
+                "message_start",
+                vec![
+                    "anthropic-version: 2023-06-01".to_owned(),
+                    if self.bearer { format!("Authorization: Bearer {key}") } else { format!("x-api-key: {key}") },
+                ],
+                json!({ "model": model, "max_tokens": 16, "stream": true,
+                    "messages": [{ "role": "user", "content": "Reply with OK." }] }),
+                claude_launch_env(),
+            ),
+            _ => (
+                "/responses",
+                "response.created",
+                vec![format!("Authorization: Bearer {key}")],
+                json!({ "model": model, "stream": true, "store": false, "instructions": "Reply with OK.",
+                    "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "OK?" }] }] }),
+                codex_launch_env(),
+            ),
+        };
+        let answer = post(&format!("{}{path}", self.url), &headers, &body, &env).await.ok_or(UNREACHABLE)?;
+        judge(&answer, mark)
+    }
+}
+
+/// An address that a key may go to: encrypted, or on this machine or its private network. Without a slash at the end.
+fn usable_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.len() > MAX_URL_BYTES || !raw.bytes().all(|b| b.is_ascii_graphic() && !b"?#\\\"<>^`{|}".contains(&b)) {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let authority = authority.to_ascii_lowercase();
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(inner) => inner.split_once(']')?,
+        None => authority.split_at(authority.find(':').unwrap_or(authority.len())),
+    };
+    let port_fits = port.is_empty() || port.strip_prefix(':').is_some_and(|port| {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0)
+    });
+    let name_fits = if authority.starts_with('[') {
+        host.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        host.len() <= 253 && host.split('.').all(|label| {
+            !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+    };
+    let near = host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || crate::direct_lan::is_private_direct_address(host);
+    if !port_fits || !name_fits || !(scheme == "https" || (scheme == "http" && near)) {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    let climbs = path.split('/').any(|part| matches!(part, "." | ".."));
+    (!climbs).then(|| format!("{scheme}://{authority}{path}"))
+}
+
+struct Answer {
+    status: u16,
+    body: String,
+}
+
+/// What an answer says about the gateway. None of its words reach a person, because they could quote the key.
+fn judge(answer: &Answer, mark: &str) -> Result<(), &'static str> {
+    match answer.status {
+        200 if answer.body.contains(mark) => Ok(()),
+        401 | 403 => Err(REFUSED_KEY),
+        402 | 429 | 500.. => Err(BUSY),
+        // Without the model a gateway answers as it does without the whole path.
+        404 if answer.body.contains("model") && serde_json::from_str::<Value>(&answer.body).is_ok() => Err(REFUSED_REQUEST),
+        400 | 413 | 422 => Err(REFUSED_REQUEST),
+        _ => Err(INCOMPATIBLE),
+    }
+}
+
+/// `curl` knows the proxy and the certificates of this machine, as the runtimes do. It follows no redirect, and
+/// gets the key through its input, where no other program sees it.
+async fn post(url: &str, headers: &[String], body: &Value, env: &HashMap<String, String>) -> Option<Answer> {
+    let mut child = Command::new("curl")
+        .args(["--disable", "--silent", "--no-buffer", "--include", "--globoff", "--suppress-connect-headers"])
+        .args(["--proto", "=http,https", "--max-time", &TEST_TIMEOUT.as_secs().to_string(), "--config", "-"])
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut config = format!("url = {}\n", escape_curl_config_value(url));
+    for header in headers.iter().map(String::as_str).chain(["Content-Type: application/json", "Accept: text/event-stream"]) {
+        config.push_str(&format!("header = {}\n", escape_curl_config_value(header)));
+    }
+    config.push_str(&format!("data-raw = {}\n", escape_curl_config_value(&body.to_string())));
+    let config = SecretBytes::new(config.into_bytes());
+    let mut stdin = child.stdin.take()?;
+    stdin.write_all(config.as_bytes()).await.ok()?;
+    drop(stdin);
+    let mut output = Vec::new();
+    // A slow model is no reason to refuse a gateway that has begun to answer.
+    let mut stdout = child.stdout.take()?.take(MAX_ANSWER_BYTES);
+    let _ = tokio::time::timeout(TEST_TIMEOUT + Duration::from_secs(1), stdout.read_to_end(&mut output)).await;
+    read_answer(&String::from_utf8_lossy(&output))
+}
+
+fn read_answer(output: &str) -> Option<Answer> {
+    let mut rest = output;
+    loop {
+        let (head, body) = rest.split_once("\r\n\r\n").or_else(|| rest.split_once("\n\n"))?;
+        let status = head.strip_prefix("HTTP/")?.split_whitespace().nth(1)?.parse().ok()?;
+        if status >= 200 {
+            return Some(Answer { status, body: body.to_owned() });
+        }
+        rest = body;
+    }
+}
+
+/// Names the server in the rows of runtimes that use a gateway.
+pub(crate) fn describe(shared: &EngineShared, inventory: &mut Value) {
+    for row in inventory["runtimes"].as_array_mut().into_iter().flatten() {
+        let Some(runtime) = row["id"].as_str().and_then(|id| id.parse::<RuntimeId>().ok()) else { continue };
+        if row["apiKeyAuth"] != true {
+            continue;
+        }
+        if let Some(gateway) = shared.machine_prefs.gateway_in_use(runtime) {
+            row["apiKeyHost"] = json!(gateway.host());
+        }
+    }
+}
+
+/// Where the keys of gateways for Codex are. Each has a name of its own, so that a process that still runs
+/// with an earlier address can't read a later key.
+pub(crate) const KEY_FILE_PREFIX: &str = "codex-gateway-key-";
+
+/// Deletes those files, except the one in use.
+pub(crate) fn remove_key_files(home: &Path, except: Option<&Path>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(home)?.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with(KEY_FILE_PREFIX) && Some(path.as_path()) != except {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gateway(runtime: RuntimeId, url: &str) -> Option<Gateway> {
+        Gateway::parse(runtime, url, &json!(["m1", "m2"]))
+    }
+
+    #[test]
+    fn a_key_goes_only_to_an_encrypted_or_a_near_address() {
+        let url = |runtime, raw: &str| gateway(runtime, raw).map(|gateway| gateway.url);
+        for (raw, codex, claude) in [
+            ("https://API.example.com/v1/", "https://api.example.com/v1", "https://api.example.com"),
+            (" https://example.com ", "https://example.com", "https://example.com"),
+            ("https://example.com:8443/a/V1", "https://example.com:8443/a/V1", "https://example.com:8443/a/V1"),
+            ("http://127.0.0.1:4000/v1", "http://127.0.0.1:4000/v1", "http://127.0.0.1:4000"),
+            ("http://localhost:4000", "http://localhost:4000", "http://localhost:4000"),
+            ("http://192.168.1.5", "http://192.168.1.5", "http://192.168.1.5"),
+            ("http://[::1]:80/x", "http://[::1]:80/x", "http://[::1]:80/x"),
+        ] {
+            assert_eq!(url(RuntimeId::Codex, raw).as_deref(), Some(codex));
+            assert_eq!(url(RuntimeId::Claude, raw).as_deref(), Some(claude));
+        }
+        for raw in [
+            "", "example.com", "http://example.com", "http://8.8.8.8", "http://127.0.0.1.example.com", "ftp://127.0.0.1",
+            "https://", "https:///v1", "https://me:pw@example.com", "https://example.com?key=1", "https://example.com/#a",
+            "https://example.com:0", "https://example.com:99999", "https://example.com:", "https://[::1", "https://a..b",
+            "https://example.com/../v1", "https://exa mple.com", "https://example.com\"\nurl = \"http://evil",
+        ] {
+            assert_eq!(url(RuntimeId::Codex, raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn models_are_named_by_the_person() {
+        let models = |models: Value| Gateway::parse(RuntimeId::Codex, "https://example.com", &models);
+        for wrong in [json!([]), json!("m"), json!([1]), json!(["a b"]), json!([""]), json!(["a", "a"]), json!(vec!["a"; 17])] {
+            assert_eq!(models(wrong.clone()), None, "{wrong}");
+        }
+        let gateway = models(json!(["big", "small"])).unwrap();
+        let catalog: Vec<_> = gateway.catalog().into_iter().map(|model| (model.id, model.default)).collect();
+        assert_eq!(catalog, [("big".to_owned(), Some(true)), ("small".to_owned(), None)]);
+        for (wanted, expected) in [(None, "big"), (Some("small"), "small"), (Some("claude-opus-5-6"), "big")] {
+            assert_eq!(gateway.model_for(wanted), expected);
+        }
+        assert_eq!(gateway.host(), "example.com");
+    }
+
+    #[test]
+    fn an_answer_shows_what_is_wrong() {
+        let judged = |output: &str| read_answer(output).ok_or(UNREACHABLE).and_then(|answer| judge(&answer, "message_start"));
+        for (output, expected) in [
+            ("HTTP/1.1 200 OK\r\nA: b\r\n\r\nevent: message_start\n", Ok(())),
+            ("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\n\r\ndata: {\"type\":\"message_start\"}", Ok(())),
+            ("HTTP/1.1 200 OK\r\n\r\n<html>", Err(INCOMPATIBLE)),
+            ("HTTP/1.1 302 Found\r\nLocation: https://example.com\r\n\r\n", Err(INCOMPATIBLE)),
+            ("HTTP/1.1 404 Not Found\r\n\r\nno such model page", Err(INCOMPATIBLE)),
+            ("HTTP/1.1 404 Not Found\r\n\r\n{\"error\":\"model not found\"}", Err(REFUSED_REQUEST)),
+            ("HTTP/1.1 400 Bad Request\r\n\r\n{}", Err(REFUSED_REQUEST)),
+            ("HTTP/1.1 401 Unauthorized\r\n\r\n", Err(REFUSED_KEY)),
+            ("HTTP/1.1 429 Too Many\r\n\r\n", Err(BUSY)),
+            ("HTTP/1.1 502 Bad Gateway\r\n\r\n", Err(BUSY)),
+            ("", Err(UNREACHABLE)),
+        ] {
+            assert_eq!(judged(output), expected, "{output}");
+        }
+    }
+
+    /// Answers each request with what `answer` makes of it, and returns the address.
+    async fn server(answer: fn(&str) -> (u16, &'static str)) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = String::new();
+                while !request.contains("\"model\":\"m1\"") {
+                    let mut part = [0; 4096];
+                    let read = stream.read(&mut part).await.unwrap();
+                    assert!(read > 0, "{request}");
+                    request.push_str(&String::from_utf8_lossy(&part[..read]));
+                }
+                let (status, body) = answer(&request);
+                let response = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn a_test_finds_the_header_and_the_path_that_work() {
+        let key = SecretBytes::new(b"sk-\"test\\".to_vec());
+        let bearer = server(|request| {
+            assert!(request.starts_with("POST /v1/messages HTTP/1.1\r\n"), "{request}");
+            if request.contains("Authorization: Bearer sk-\"test\\\r\n") { (200, "message_start") } else { (401, "") }
+        }).await;
+        let found = gateway(RuntimeId::Claude, &bearer).unwrap().test(RuntimeId::Claude, &key).await.unwrap();
+        assert!(found.bearer && found.url == bearer);
+
+        let plain = server(|request| if request.contains("x-api-key: sk-") { (200, "message_start") } else { (401, "") }).await;
+        assert!(!gateway(RuntimeId::Claude, &plain).unwrap().test(RuntimeId::Claude, &key).await.unwrap().bearer);
+
+        let versioned = server(|request| if request.starts_with("POST /v1/responses ") { (200, "response.created") } else { (404, "") }).await;
+        for typed in [versioned.clone(), format!("{versioned}/v1/")] {
+            let found = gateway(RuntimeId::Codex, &typed).unwrap().test(RuntimeId::Codex, &key).await.unwrap();
+            assert_eq!(found.url, format!("{versioned}/v1"));
+        }
+        // It speaks Chat Completions only.
+        let other = server(|request| if request.contains("/chat/completions") { (200, "") } else { (404, "") }).await;
+        assert_eq!(gateway(RuntimeId::Codex, &other).unwrap().test(RuntimeId::Codex, &key).await, Err(INCOMPATIBLE));
+        let gone = gateway(RuntimeId::Codex, "http://127.0.0.1:1").unwrap();
+        assert_eq!(gone.test(RuntimeId::Codex, &key).await, Err(UNREACHABLE));
+    }
+}
