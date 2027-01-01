@@ -119,8 +119,9 @@ jobs:
           umask 022
           export CARGO_TARGET_DIR="$signing/cargo"
           mkdir -p dist/release/daemons
-          # The last crate of the daemon takes most of its time and one core. The app compiles on the others meanwhile.
-          bun scripts/package-desktop-gpui.ts --compile-only --target macos \
+          # The last crate of the daemon takes most of its time and one core. The app compiles on the others meanwhile,
+          # at a low priority so that it does not slow the daemon down.
+          nice -n 19 bun scripts/package-desktop-gpui.ts --compile-only --target macos \
             --api-origin "$BOSUN_PRODUCTION_API_ORIGIN" --release-storage > "$signing/desktop.log" 2>&1 &
           desktop=$!
           # The app replaces the running daemon of an earlier version when this differs.
