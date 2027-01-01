@@ -709,5 +709,12 @@ pub(crate) async fn run_login(binary: &Path, value: &[u8]) -> bool {
         drop(stdin);
         child.wait().await.ok()
     };
-    matches!(tokio::time::timeout(LOGIN_TIMEOUT, run).await, Ok(Some(status)) if status.success())
+    match tokio::time::timeout(LOGIN_TIMEOUT, run).await {
+        Ok(status) => status.is_some_and(|status| status.success()),
+        Err(_) => {
+            // It must not write a sign-in after this has said that there is none.
+            let _ = child.kill().await;
+            false
+        }
+    }
 }

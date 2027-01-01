@@ -23,6 +23,8 @@ export interface RuntimeSetup {
     variable: string;
     /** What signing in with a key changes, one fact per line. */
     key: readonly string[];
+    /** The key takes the place of the sign-in that the CLI has, so a person confirms it. */
+    replaces?: true;
     /** What an address of the person's own looks like. */
     address: string;
     /** What using one changes. */
@@ -62,7 +64,9 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
       address: "https://gateway.example.com",
       key: [
         "只有 Bosun 启动的 Claude Code 使用这把密钥。它保存在那台机器上，只有运行 Bosun 的系统用户能读取。",
+        "保存之前会先向 Anthropic 确认密钥可用。",
         "订阅账号的登录会保留，可以随时改回。改回时会删除保存的密钥。",
+        "在用量页按账号查看时，密钥的用量可能算在订阅账号下。对账时请看 Claude Console 的账单。",
       ],
       custom: [
         "这个地址要支持 Anthropic Messages 接口。Bosun 启动的 Claude Code 会忽略它自己设置文件里的地址和密钥。",
@@ -88,8 +92,10 @@ const SETUP: Partial<Record<RuntimeId, RuntimeSetup>> = {
       address: "https://gateway.example.com/v1",
       key: [
         "密钥由 Codex 保存，会替换它现在的登录。那台机器终端里的 Codex 也会改用它。",
+        "替换之前会先向 OpenAI 确认密钥可用。密钥不被接受，或者连不上 OpenAI 时，现在的登录不变。",
         "改回订阅时，需要重新登录 ChatGPT 账号。",
       ],
+      replaces: true,
       custom: [
         "这个地址要支持 OpenAI Responses 接口，只支持 Chat Completions 的不能用。",
         "自动模式不使用 Codex 自带的审查，由 Bosun 的审批规则决定。",
