@@ -37,6 +37,7 @@
   --ui-button-destructive-bg-active: #8a1a14;
   --ui-badge-default-bg-hover: #333130;
   --dt-header-bg: #f6f0ec;
+  --chart: #2a78d6;
   --elevated-blur: #fbfaf9d1;
   --sidebar: #f6f0ec;
   --sidebar-foreground: #1d1d1c;
@@ -87,6 +88,7 @@
   --ui-button-default-bg-active: #ebe3e0;
   --ui-badge-default-bg-hover: #f6f0ec;
   --dt-header-bg: #2b2a29;
+  --chart: #3987e5;
   --elevated-blur: #1d1d1ccc;
   --sidebar: #161616;
   --sidebar-foreground: #e5dcd9;

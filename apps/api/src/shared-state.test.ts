@@ -323,7 +323,7 @@ describe.skipIf(!testRedisUrl || !testPostgresUrl)("two account services", () =>
     return { sent, sides: await Promise.all(urls.map(async url => {
       const cluster = await join(prefix, undefined, url);
       const service = relayAccounts(store, options, {
-        cluster, now: Date.now, disable() {}, sponsorOnline: () => false, announce: () => undefined,
+        cluster, now: Date.now, load: () => { throw new Error("unexpected load lookup"); }, disable() {}, sponsorOnline: () => false, announce: () => undefined,
         async listOf(account) {
           const list = new DeviceList(account);
           for (const row of await store.devEntries(account)) list.append(JSON.parse(row.envelope));

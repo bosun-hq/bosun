@@ -9717,6 +9717,7 @@ On restart the client resumes from the staged step. Without a session, `dev` app
 
 **Admin page.**
 - It is for the admin, who sees, invites and disables users. Anyone else can only add a passkey and sign out there.
+- It shows the admin the HTTP requests and WebSocket messages of each of the last 300 seconds and the open connections, added up over all API replicas. These are counts of the whole server, without accounts or devices, and are kept in memory and, with replicas, for seconds in Redis.
 - It does not show devices. The client apps do, since device names are encrypted (§11.5) and a change needs a client signature.
 - Banning a user closes every socket of the account, deletes its web sessions, refuses new sockets (`4403 disabled`), and stops queued writes for the account from committing. It refuses new sign-ins too, also of a user who has no account yet. Nothing of the account is deleted, and lifting the ban lets its devices connect again. The admin cannot be banned.
 - An invitation can be taken back until its email signs in.
@@ -10263,7 +10264,7 @@ Account HTTPS API, preserving the existing request and response schemas:
   `POST /v0/join-announcements` retains the session, expiry, rate and room checks
   in §11.8. Pairing still requires device confirmation and signed membership.
 - `GET /admin`, `GET /admin/sign-in`, `GET /admin/client.js`,
-  `GET /admin/client.css`, `GET /admin/users`,
+  `GET /admin/client.css`, `GET /admin/users`, `GET /admin/load`,
   `POST /admin/ban`, `POST /admin/unban`, `POST /admin/invite` and
   `POST /admin/uninvite` handle account administration.
   Browser mutations retain their session, origin and role checks (§11.10).

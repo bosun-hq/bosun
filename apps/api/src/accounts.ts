@@ -20,6 +20,7 @@ import { sqliteAuthSchema } from "./sqlite-accounts-schema.ts";
 import { pgAuthAdapter } from "./pg-auth-adapter.ts";
 import { RECOVERY_ROTATE_ABORT_PATH, RECOVERY_ROTATE_PATH, recoveryError } from "./recovery-admission.ts";
 import { machineSignIn } from "./machine-sign-in.ts";
+import type { Load } from "./load.ts";
 import { adminAsset, adminPage, isAdminAsset } from "./admin-page.ts";
 import { adminUsers, parseUsersQuery } from "./admin-users.ts";
 import { parseDevice, validated } from "./wire.ts";
@@ -84,6 +85,7 @@ interface Services {
   redeemCloudTicket?(ticket: unknown, device: string): Promise<{ id: string; account: string } | undefined>;
   /** Shares sign-in state and limits with the other replicas. `withAccount` must then hold the shared account turn. */
   cluster?: Cluster;
+  load(): Promise<Load>;
   now(): number;
 }
 
@@ -1697,6 +1699,9 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       if (!(await mayManage(user.id))) return reject("forbidden", 403);
       const query = parseUsersQuery(new URL(req.url).searchParams);
       return query ? json(await adminUsers(store, query)) : reject("invalid", 400);
+    }
+    if (path === "/admin/load" && req.method === "GET") {
+      return await mayManage(user.id) ? json(await services.load()) : reject("forbidden", 403);
     }
     if (["/admin/ban", "/admin/unban", "/admin/invite", "/admin/uninvite"].includes(path) && req.method === "POST") {
       if (!(await mayManage(user.id)) || req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);

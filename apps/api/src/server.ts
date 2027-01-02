@@ -15,6 +15,7 @@ import { InProcessActorHost, type ActorHost } from "./actor.ts";
 import { LOGIN_METHODS_PATH, parseBootstrapEmail, relayAccount, relayAccounts, type AccountOptions } from "./accounts.ts";
 import { AccountSettingsRelay, PgAccountSettingsRelay } from "./account-settings.ts";
 import { applyCorsHeaders, corsPreflightResponse, normalizeWebOrigins } from "./cors.ts";
+import { LoadMeter, serverLoad } from "./load.ts";
 import { localJoinAnnouncements, sharedJoinAnnouncements, type JoinAnnouncement } from "./join-announcements.ts";
 import { Pairings, type PairHooks } from "./pair.ts";
 import { SharedPairings } from "./shared-pair.ts";
@@ -426,6 +427,9 @@ export function serveRelay(
     checkpoint_busy_total: 0,
     checkpoint_errors_total: 0,
   };
+
+  const meter = new LoadMeter();
+  const load = serverLoad(meter, () => ({ connections: connections.size, authenticated }), cluster);
 
   function trackWrite<T>(work: Promise<T>): Promise<T> {
     writes.add(work);
@@ -2047,7 +2051,7 @@ export function serveRelay(
     ...opts.accountAuth,
     ...(webOrigins.length > 0 && { webOrigins }),
   }, {
-    listOf, now,
+    listOf, now, load: load.read,
     ...(cluster && { cluster }),
     ...(webPushPublicKey && { webPushPublicKey }),
     redeemCloudTicket: async (ticket, device) => cloud?.redeem(ticket, device),
@@ -2706,6 +2710,8 @@ export function serveRelay(
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === "/health/live" || url.pathname === "/health/ready") return health(url.pathname);
+      // What only watches the server is not its load.
+      if (url.pathname !== "/health" && url.pathname !== "/metrics" && url.pathname !== "/admin/load") meter.count("http");
       if (!initialized) return unavailable();
       if (!serving && isWork(req, url.pathname)) return activate().then(active => active ? handle(req, srv, url) : retryLater(), failure);
       return handle(req, srv, url);
@@ -2732,6 +2738,7 @@ export function serveRelay(
       async message(ws, raw) {
         if (!canRead(ws)) return;
         stats.messages_total++;
+        meter.count("messages");
         if (ws.data.mode) {
           deferHeartbeat(ws);
           const admitted = ws.data.mode === "pair"
@@ -3051,6 +3058,7 @@ export function serveRelay(
       clearInterval(pushSweeper);
       clearInterval(checkpointer);
       clearInterval(servingCheck);
+      load.stop();
     };
     const delay = initialized && serving ? opts.shutdownDelayMs ?? 0 : 0;
     if (!delay) shutDown();
