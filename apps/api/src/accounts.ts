@@ -15,11 +15,14 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { emailOTP } from "better-auth/plugins";
 import { Store } from "./store.ts";
 import type { PgStore } from "./pg-store.ts";
-import { pgAccountDb } from "./pg-account-db.ts";
+import { BANNED, pgAccountDb } from "./pg-account-db.ts";
 import { sqliteAuthSchema } from "./sqlite-accounts-schema.ts";
 import { pgAuthAdapter } from "./pg-auth-adapter.ts";
 import { RECOVERY_ROTATE_ABORT_PATH, RECOVERY_ROTATE_PATH, recoveryError } from "./recovery-admission.ts";
 import { machineSignIn } from "./machine-sign-in.ts";
+import type { Load } from "./load.ts";
+import { adminAsset, adminPage, isAdminAsset } from "./admin-page.ts";
+import { adminUsers, parseUsersQuery } from "./admin-users.ts";
 import { parseDevice, validated } from "./wire.ts";
 import { isPrivateStagingOtp, isStagingAccountOrigin, randomEmailOtp, stagingDeletionFixtureEmail, stagingEmails, stagingOtp, type StagingOtpConfig } from "./staging-otp.ts";
 import { stagingOtpState, testerAttemptWindowMs } from "./staging-otp-state.ts";
@@ -68,7 +71,6 @@ interface Services {
   sponsorOnline(account: string): Awaitable<boolean>;
   sponsorReachable?(account: string): Awaitable<boolean>;
   listOf(account: string): Awaitable<DeviceList>;
-  online(account: string, device: string): Awaitable<boolean>;
   notifyReset?(account: string): Awaitable<void>;
   disable(account: string): Awaitable<void>;
   withAccount?<T>(account: string, fn: () => Promise<T>): Promise<T>;
@@ -83,6 +85,7 @@ interface Services {
   redeemCloudTicket?(ticket: unknown, device: string): Promise<{ id: string; account: string } | undefined>;
   /** Shares sign-in state and limits with the other replicas. `withAccount` must then hold the shared account turn. */
   cluster?: Cluster;
+  load(): Promise<Load>;
   now(): number;
 }
 
@@ -139,13 +142,6 @@ const testerSensitiveAuthPaths = new Set([
 const noStore = { "Cache-Control": "no-store" };
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: noStore });
 const reject = (error: string, status: number) => json({ error }, status);
-const html = (body: string) => new Response(
-  `<!doctype html><html lang="en"><meta charset="utf-8"><title>Bosun relay</title><main>${body}<p role="status"></p></main><script type="module" src="/admin/client.js"></script></html>`,
-  { headers: { ...noStore, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" } },
-);
-const escape = (text: string) => text.replace(/[&<>"']/g, char =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
-const iso = (at: number | undefined) => at === undefined || at > 8.64e15 ? "—" : new Date(at).toISOString();
 
 export function relayAccount(store: Store, account: string): RelayAccount | null;
 export function relayAccount(store: Store | PgStore, account: string): Awaitable<RelayAccount | null>;
@@ -1506,46 +1502,35 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     detail: "请使用手机上的 Bosun 应用扫描终端里的二维码完成机器添加，或在终端按回车改用账号登录。",
   });
 
-  let script: Promise<Bun.BuildArtifact> | undefined;
-  async function serveClient() {
-    script ??= Bun.build({ entrypoints: [import.meta.dir + "/admin-client.ts"], target: "browser", minify: true }).then(result => {
-      if (!result.success || !result.outputs[0]) throw new Error("Could not build the relay admin client");
-      return result.outputs[0];
-    });
-    return new Response(await script, { headers: { ...noStore, "Content-Type": "text/javascript; charset=utf-8" } });
-  }
   const redirect = (path: string) => new Response(null, { status: 303, headers: { ...noStore, Location: path } });
-  const signIn = (machine = false) => html(`<h1>Sign in to Bosun relay</h1>${machine ? '<span id="machine-sign-in"></span>' : ""}
-    ${options.stagingFixedOtp || options.sendEmail ? `<p><label>Email <input id="email" type="email" autocomplete="username" required></label> <button id="send-code">Send code</button></p>
-      <p><label>One-time code <input id="code" autocomplete="one-time-code" inputmode="numeric" required></label> <button id="submit-code">Sign in</button></p>` : ""}
-    ${options.github ? '<button id="github">Sign in with GitHub</button>' : ""}
-    <button id="passkey-sign-in">Sign in with a passkey</button>`);
-  const profile = '<p><button id="passkey-add">Add a passkey</button> <button id="sign-out">Sign out</button></p>';
+  const signIn = (machine: boolean) => adminPage({
+    page: "sign-in", machine, email: !!(options.stagingFixedOtp || options.sendEmail), github: !!options.github, google: !!options.google,
+  });
+  const mayManage = async (userId: string) => !options.stagingFixedOtp && await isAdmin(userId);
 
-  async function adminPage(userId: string, account: RelayAccount | null): Promise<Response> {
-    let devices = "<p>No device list registered.</p>";
-    if (account) {
-      const lastSeen = await store.lastSeen(account.accountId);
-      const added = new Map<string, number>(), revoked = new Map<string, number>();
-      const entries = (await services.listOf(account.accountId)).entries;
-      for (const entry of entries) {
-        if (entry.op === "add") added.set(entry.device, entry.at);
-        if (entry.op === "revoke") revoked.set(entry.device, entry.at);
-      }
-      const online = new Set<string>();
-      for (const device of added.keys()) if (await services.online(account.accountId, device)) online.add(device);
-      const rows = entries.flatMap(entry => entry.op === "add" ? [
-        `<tr><td>${escape(entry.device)}</td><td>${entry.role}</td><td>${iso(added.get(entry.device))}</td><td>${iso(revoked.get(entry.device))}</td><td>${online.has(entry.device) ? "Online" : "Offline"}</td><td>${iso(lastSeen.get(entry.device))}</td></tr>`,
-      ] : []).join("");
-      devices = `<p>${escape(account.accountId)}</p><table><thead><tr><th>Device</th><th>Role</th><th>Added</th><th>Revoked</th><th>Presence</th><th>Last seen</th></tr></thead><tbody>${rows}</tbody></table>`;
-    }
-    if (options.stagingFixedOtp || !(await isAdmin(userId))) return html(`<h1>Your devices</h1>${profile}${devices}`);
-    const rows = pg ? await pg.adminAccounts() : sqlite!.db.query<RelayAccount & { email: string }, []>(
-      'SELECT r.*, u.email FROM relay_accounts r JOIN "user" u ON u.id = r.userId ORDER BY r.createdAt').all();
-    const users = rows.map(row => `<li>${escape(row.email)} · ${escape(row.accountId)} · ${row.disabled ? "Disabled" :
-      `<form method="post" action="/admin/disable"><button name="account" value="${escape(row.accountId)}">Disable</button></form>`}</li>`).join("");
-    return html(`<h1>Your devices</h1>${profile}${devices}<h2>Relay accounts</h2><ul>${users}</ul>
-      <form method="post" action="/admin/invite"><label>Email <input name="email" type="email" required></label> <button>Invite</button></form>`);
+  /**
+   * Ends the web sessions of a user and refuses new ones. Gives the account whose devices have to be disconnected. A user
+   * without an account gets a disabled row in its place, so that the same checks refuse the sign-in and a new account.
+   */
+  async function ban(userId: string): Promise<string | undefined> {
+    if (pg) return pg.ban(userId, services.now());
+    const { db } = sqlite!;
+    return db.transaction(() => {
+      db.query(`INSERT INTO relay_accounts (accountId, userId, createdAt, disabled) VALUES (?, ?, ?, 1)
+        ON CONFLICT (userId) DO UPDATE SET disabled = 1`).run(BANNED + userId, userId, services.now());
+      db.query('DELETE FROM "session" WHERE userId = ?').run(userId);
+      const { accountId } = db.query<RelayAccount, [string]>("SELECT * FROM relay_accounts WHERE userId = ?").get(userId)!;
+      return accountId.startsWith(BANNED) ? undefined : accountId;
+    })();
+  }
+
+  async function unban(userId: string): Promise<void> {
+    if (pg) return pg.unban(userId);
+    const { db } = sqlite!;
+    db.transaction(() => {
+      db.query("DELETE FROM relay_accounts WHERE accountId = ?").run(BANNED + userId);
+      db.query("UPDATE relay_accounts SET disabled = 0 WHERE userId = ?").run(userId);
+    })();
   }
 
   async function fetch(req: Request, path: string, clientIp: string): Promise<Response> {
@@ -1646,7 +1631,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       }
     }
     if (req.method === "GET" && path === "/admin/sign-in") return signIn(new URL(req.url).searchParams.get("machine") === "1");
-    if (req.method === "GET" && path === "/admin/client.js") return serveClient();
+    if (req.method === "GET" && isAdminAsset(path)) return adminAsset(req, path);
     const session = await loginSession(req.headers);
     if (!session) {
       if (req.method === "GET" && path === "/admin/machine-sign-in") return redirect("/admin/sign-in?machine=1");
@@ -1670,20 +1655,15 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     if (path === "/v0/join-announcements" && req.method === "POST") return announce(req, user.id);
     if (path === "/admin/machine-sign-in") {
-      if (!account) return reject("forbidden", 403);
-      if (req.method === "GET") return html(`<h1>Approve Bosun CLI sign-in</h1>
-        <p>Enter the code shown by the Bosun CLI you started. You will still need to approve machine pairing in Bosun.</p>
-        <form method="post"><label>CLI code <input name="code" autocomplete="off" maxlength="10" required></label>
-        <button>Approve CLI sign-in</button></form>`);
+      if (!account) return req.method === "GET" ? adminPage({ page: "machine", result: "no_account" }, 403) : reject("forbidden", 403);
+      if (req.method === "GET") return adminPage({ page: "machine" });
       if (req.method === "POST") {
         if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
         const body = await smallJson(req, "application/x-www-form-urlencoded");
         if (typeof body !== "object") return reject("invalid", 400);
         const code = new URLSearchParams(body.text).get("code");
         const failure = await machineAuth.approve(code ?? "", account.accountId, user.id);
-        if (failure === "rate_limit") return reject(failure, 429);
-        if (failure) return html('<h1>Invalid or expired code</h1><a href="/admin/machine-sign-in">Try again</a>');
-        return html("<h1>CLI sign-in approved</h1><p>Return to the terminal and complete pairing with an existing Bosun client.</p>");
+        return adminPage({ page: "machine", result: failure ?? "approved" }, failure === "rate_limit" ? 429 : 200);
       }
     }
     if (path === "/v0/accounts") {
@@ -1714,33 +1694,44 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         return createAccount(req, user);
       }
     }
-    if (path === "/admin" && req.method === "GET") return adminPage(user.id, account);
-    if ((path === "/admin/disable" || path === "/admin/invite") && req.method === "POST") {
-      if (options.stagingFixedOtp || !(await isAdmin(user.id)) || req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
-      const form = await req.formData();
-      if (path === "/admin/disable") {
-        const target = form.get("account");
-        if (typeof target !== "string") return reject("invalid", 400);
-        const disable = async () => {
-          const disabled = pg ? await pg.disable(target) : sqlite!.db.transaction(() => {
-            const { db } = sqlite!;
-            const row = relayAccount(sqlite!, target);
-            if (!row) return false;
-            db.query("UPDATE relay_accounts SET disabled = 1 WHERE accountId = ?").run(target);
-            db.query('DELETE FROM "session" WHERE userId = ?').run(row.userId);
-            return true;
-          })();
-          if (disabled) await services.disable(target);
-          return disabled;
-        };
-        const disabled = await (services.withAccount ? services.withAccount(target, disable) : disable());
-        if (!disabled) return reject("not_found", 404);
-      } else {
-        const email = form.get("email");
-        if (typeof email !== "string" || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) return reject("invalid", 400);
+    if (path === "/admin" && req.method === "GET") return adminPage({ page: "home", email: user.email, admin: await mayManage(user.id) });
+    if (path === "/admin/users" && req.method === "GET") {
+      if (!(await mayManage(user.id))) return reject("forbidden", 403);
+      const query = parseUsersQuery(new URL(req.url).searchParams);
+      return query ? json(await adminUsers(store, query)) : reject("invalid", 400);
+    }
+    if (path === "/admin/load" && req.method === "GET") {
+      return await mayManage(user.id) ? json(await services.load()) : reject("forbidden", 403);
+    }
+    if (["/admin/ban", "/admin/unban", "/admin/invite", "/admin/uninvite"].includes(path) && req.method === "POST") {
+      if (!(await mayManage(user.id)) || req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+      const email = (await req.formData()).get("email");
+      if (typeof email !== "string" || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) return reject("invalid", 400);
+      if (path === "/admin/invite") {
         if (pg) await pg.addInvite(email);
         else sqlite!.db.query("INSERT OR IGNORE INTO relay_invites VALUES (?)").run(email.toLowerCase());
+        return redirect("/admin");
       }
+      const target = await findUser(email);
+      if (path === "/admin/uninvite") {
+        // Whoever signed in already is banned instead.
+        if (target) return reject("not_found", 404);
+        if (pg) await pg.removeInvite(email);
+        else sqlite!.db.query("DELETE FROM relay_invites WHERE email = ?").run(email.toLowerCase());
+        return redirect("/admin");
+      }
+      if (!target) return reject("not_found", 404);
+      if (path === "/admin/unban") {
+        await unban(target.id);
+        return redirect("/admin");
+      }
+      if (await isAdmin(target.id)) return reject("forbidden", 403);
+      const change = async () => {
+        const banned = await ban(target.id);
+        if (banned) await services.disable(banned);
+      };
+      const bound = await webAccount(target.id);
+      await (bound && services.withAccount ? services.withAccount(bound.accountId, change) : change());
       return redirect("/admin");
     }
     return reject("not_found", 404);

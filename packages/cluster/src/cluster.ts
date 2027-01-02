@@ -175,6 +175,13 @@ export async function connectCluster(options: ClusterOptions) {
       return await link.call<string | null>("ZSCORE", members, target) !== null &&
         !(await link.script<string[]>(expired, [members])).includes(target);
     },
+    /** Every replica that is alive, with this one. */
+    async members(): Promise<string[]> {
+      const [all, dead] = await Promise.all([
+        link.call<string[]>("ZRANGE", members, 0, -1), link.script<string[]>(expired, [members]),
+      ]);
+      return all.filter(member => !dead.includes(member));
+    },
     /** The number of other replicas that are alive. */
     async others(): Promise<number> {
       const [total, dead] = await Promise.all([

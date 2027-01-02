@@ -79,8 +79,8 @@ test.skipIf(!testPostgresUrl)("SQLite import is atomic, repeatable, and preserve
       announce: () => { throw new Error("unexpected announcement"); },
       sponsorOnline: () => false,
       listOf: () => { throw new Error("unexpected device-list lookup"); },
-      online: () => false,
       disable: () => {},
+      load: () => { throw new Error("unexpected load lookup"); },
       now: Date.now,
     });
     await auth.ready;

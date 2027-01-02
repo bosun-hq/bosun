@@ -192,12 +192,6 @@ export class Store {
       ON CONFLICT(account, device) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)`).run(account, device, at);
   }
 
-  lastSeen(account: string): Map<string, number> {
-    const rows = this.db.query<{ device: string; last_seen: number }, [string]>(
-      "SELECT device, last_seen FROM relay_presence WHERE account = ?").all(account);
-    return new Map(rows.map(({ device, last_seen }) => [device, last_seen]));
-  }
-
   pairBurned(rv: string, now: number): boolean {
     return !!this.db.query("SELECT 1 FROM pair_burns WHERE rv = ? AND until > ?").get(rv, now);
   }

@@ -8,10 +8,22 @@ COPY packages/identity/package.json packages/identity/package.json
 COPY packages/protocol/package.json packages/protocol/package.json
 RUN bun install --frozen-lockfile --production --filter @bosun/api
 
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288 AS admin
+WORKDIR /app
+COPY package.json bun.lock tsconfig.base.json ./
+COPY apps/admin/package.json apps/admin/package.json
+COPY packages/crypto/package.json packages/crypto/package.json
+COPY packages/identity/package.json packages/identity/package.json
+COPY packages/protocol/package.json packages/protocol/package.json
+RUN bun install --frozen-lockfile --production --filter @bosun/admin
+COPY apps/admin apps/admin
+RUN bun apps/admin/build.ts
+
 FROM oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288
 WORKDIR /app
 COPY --from=dependencies /app/ ./
 COPY LICENSE ./
+COPY --from=admin /app/apps/admin/dist apps/admin/dist
 COPY apps/api/src apps/api/src
 COPY apps/api/drizzle apps/api/drizzle
 COPY packages/cluster/src packages/cluster/src

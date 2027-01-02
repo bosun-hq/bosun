@@ -2,7 +2,14 @@
 !LICENSE
 !package.json
 !bun.lock
+!tsconfig.base.json
 !apps/
+!apps/admin/
+!apps/admin/package.json
+!apps/admin/tsconfig.json
+!apps/admin/build.ts
+!apps/admin/src/
+!apps/admin/src/**
 !apps/api/
 !apps/api/package.json
 !apps/api/src/

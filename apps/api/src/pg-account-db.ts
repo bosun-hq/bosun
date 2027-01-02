@@ -1,8 +1,11 @@
-import { and, asc, count, eq, getTableColumns, lt, lte, sql } from "drizzle-orm";
+import { and, asc, count, eq, lt, lte, sql } from "drizzle-orm";
 import type { BunSQLDatabase } from "drizzle-orm/bun-sql";
 import { relayAccounts as relayAccountsTable } from "./pg-store-schema.ts";
 import { accountKeyVaults, relayAdmin, relayAuthPolicy, relayInvites, relayJoinAnnouncements, session, user } from "./pg-accounts-schema.ts";
 import type { Registration } from "./accounts.ts";
+
+/** The account ID, with the user ID behind it, of a banned user who has no account. */
+export const BANNED = "banned:";
 
 export const pgRelayAccount = async (db: BunSQLDatabase, accountId: string) =>
   (await db.select().from(relayAccountsTable).where(eq(relayAccountsTable.accountId, accountId)).limit(1))[0] ?? null;
@@ -35,19 +38,28 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
       return (await db.select({ id: user.id, emailVerified: user.emailVerified }).from(user)
         .where(eq(user.email, email.toLowerCase())).limit(1))[0] ?? null;
     },
-    adminAccounts() {
-      return db.select({ ...getTableColumns(relayAccountsTable), email: user.email }).from(relayAccountsTable)
-        .innerJoin(user, eq(user.id, relayAccountsTable.userId)).orderBy(relayAccountsTable.createdAt);
+    async removeInvite(email: string) {
+      await db.transaction(tx => tx.delete(relayInvites).where(eq(relayInvites.email, email.toLowerCase())));
     },
-    async disable(accountId: string) {
+    async ban(userId: string, now: number) {
       return db.transaction(async tx => {
+        // The lock of every new account and session, so that neither appears beside this.
         await tx.execute(sql`SELECT pg_advisory_xact_lock(11635456, 2)`);
+        const [bound] = await tx.select({ accountId: relayAccountsTable.accountId }).from(relayAccountsTable)
+          .where(eq(relayAccountsTable.userId, userId)).limit(1);
+        const accountId = bound?.accountId ?? BANNED + userId;
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('bosun:account:' || ${accountId}::text, 0))`);
-        const [row] = await tx.update(relayAccountsTable).set({ disabled: 1 })
-          .where(eq(relayAccountsTable.accountId, accountId)).returning({ userId: relayAccountsTable.userId });
-        if (!row) return false;
-        await tx.delete(session).where(eq(session.userId, row.userId));
-        return true;
+        await tx.insert(relayAccountsTable).values({ accountId, userId, createdAt: now, disabled: 1 })
+          .onConflictDoUpdate({ target: relayAccountsTable.userId, set: { disabled: 1 } });
+        await tx.delete(session).where(eq(session.userId, userId));
+        return accountId.startsWith(BANNED) ? undefined : accountId;
+      });
+    },
+    async unban(userId: string) {
+      await db.transaction(async tx => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(11635456, 2)`);
+        await tx.delete(relayAccountsTable).where(eq(relayAccountsTable.accountId, BANNED + userId));
+        await tx.update(relayAccountsTable).set({ disabled: 0 }).where(eq(relayAccountsTable.userId, userId));
       });
     },
     async claimAnnouncement(account: string, rv: string, at: number) {

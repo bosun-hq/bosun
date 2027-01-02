@@ -17,7 +17,7 @@ export const lanes = {
   // A test compares the policy for the pages of artifacts with the ones in the apps for macOS and iOS.
   "web": ["apps/web", "packages", "apps/desktop/crates/bosun-desktop/src/web_host.rs", "apps/ios/Sources/PageAssets.swift"],
   "daemon-tests": ["apps/bosund", "apps/api", "apps/client", "packages"],
-  "api-tests": ["apps/api", "apps/relay", "apps/client", "packages"],
+  "api-tests": ["apps/api", "apps/admin", "apps/relay", "apps/client", "packages"],
   // Several API and relay processes on real PostgreSQL, PgBouncer and Redis servers.
   "replica-tests": ["apps/api", "apps/relay", "apps/bosund", "packages", "tests/integration/replicas", "tests/integration/web-session.ts"],
   // These three start daemons, relays and clients together. The second needs the Rust daemon, and the third also the
