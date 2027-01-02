@@ -11,6 +11,7 @@
   --popover-foreground: #1d1d1c;
   --primary: #1d1d1c;
   --muted-foreground: #7a6f6b;
+  --muted: #f6f0ec;
   --text-body: #1d1d1c;
   --text-subtitle: #554f4c;
   --text-helper: #9f928e;
@@ -37,7 +38,10 @@
   --ui-button-destructive-bg-active: #8a1a14;
   --ui-badge-default-bg-hover: #333130;
   --dt-header-bg: #f6f0ec;
-  --chart: #2a78d6;
+  --chart-ink: #1d1d1c;
+  --chart-other: #c4b7b4;
+  --chart-grid: #60200010;
+  --chart-baseline: #49150031;
   --elevated-blur: #fbfaf9d1;
   --sidebar: #f6f0ec;
   --sidebar-foreground: #1d1d1c;
@@ -64,6 +68,7 @@
   --primary: #faf7f7;
   --primary-foreground: #000000;
   --muted-foreground: #ab9e9a;
+  --muted: #333130;
   --text-body: #dcd2ce;
   --text-subtitle: #d0c4c0;
   --text-helper: #877a76;
@@ -88,7 +93,10 @@
   --ui-button-default-bg-active: #ebe3e0;
   --ui-badge-default-bg-hover: #f6f0ec;
   --dt-header-bg: #2b2a29;
-  --chart: #3987e5;
+  --chart-ink: #e5dcd9;
+  --chart-other: #615a57;
+  --chart-grid: #ffdbc917;
+  --chart-baseline: #ffe8dc38;
   --elevated-blur: #1d1d1ccc;
   --sidebar: #161616;
   --sidebar-foreground: #e5dcd9;
