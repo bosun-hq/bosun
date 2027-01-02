@@ -80,6 +80,23 @@ const makeBridge = (initial: BridgeSnapshotPayload, reply: (action: Record<strin
 };
 
 describe("desktop bridge artifacts", () => {
+  test("unchanged tool rows are reused but new results with the same id replace the old view", () => {
+    const row = (status: string, output: string) => ({
+      id: "itm_status", kind: "tool_call", ts_ms: 5,
+      record: { kind: "tool_call", status, data: { server: "chrome-devtools", name: "click", output } },
+    });
+    const { bridge } = makeBridge(snapshot([row("running", "")]), () => ({}));
+    const first = bridge.thread(THREAD)?.items[0];
+    expect(first).toMatchObject({ kind: "tool_run", steps: [{ status: "running" }] });
+    expect(bridge.thread(THREAD)?.items[0]).toBe(first);
+    const updated = snapshot([row("completed", "done")]);
+    (bridge as unknown as { applySnapshot(value: BridgeSnapshotPayload): void }).applySnapshot(updated);
+    const last = bridge.thread(THREAD)?.items[0];
+    expect(last).not.toBe(first);
+    expect(last).toMatchObject({ kind: "tool_run", steps: [{ status: "ok", output: "done" }] });
+    bridge.close();
+  });
+
   test("a page's message and a deletion go to the thread's machine, and count only when it says so", async () => {
     const start = snapshot([card("art_html", { replies: true }), { kind: "user_message", id: "itm_1", text: "ok", ts_ms: 1, via: { artifact: "art_html", version: 2 } }]);
     Object.assign(start.state, { machines: [{ id: "dev_m1", name: "Mac Studio", platform: "macos", online: true, runtimes: [] }] });

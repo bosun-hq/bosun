@@ -3,6 +3,7 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   DemoDataSource,
+  DesktopBridgeDataSource,
   type ArtifactItem,
   type BosunDataSource,
 } from "@bosun/client-core";
@@ -106,6 +107,60 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
     // Deleted artifact must never open
     expect(openArtifactInSafeNewTab({ ...htmlItem, state: "deleted" })).toBe(false);
     expect(createObjUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the right preview usable during scrolling with a large screenshot in the thread", async () => {
+    setViewport(1440);
+    let mapped = 0;
+    const output = { content: [{ type: "text", text: "A/bC".repeat(196_201) }] };
+    const summary = {
+      id: "thr_art", title: "Preview", machineId: "dev_mac", machineName: "Mac", runtime: "codex",
+      permissionMode: "auto", workspaceMode: "main_dir", badge: "done", unreadCount: 0,
+      pendingAttentionCount: 0, pinned: false, archived: false, preview: "", updatedAtMs: 100,
+    };
+    const record = {
+      kind: "tool_call", status: "completed",
+      get data() { mapped++; return { server: "chrome-devtools", name: "take_screenshot", output }; },
+    };
+    const timeline = [
+      { kind: "user_message", id: "itm_req", text: "Preview", ts_ms: 1 },
+      { kind: "tool_call", id: "itm_screen", ts_ms: 2, record },
+      { kind: "artifact_card", id: "art_1", artifact_id: "art_1", title: "Example", artifact_kind: "html", version: 1, ts_ms: 3 },
+    ];
+    const snapshot = {
+      state: {
+        connectionState: "connected", authState: { kind: "signed_in", accountId: "acc_1", deviceId: "dev_1" },
+        machines: [{ id: "dev_mac", name: "Mac", online: true, isLocal: true, platform: "macos", runtimes: [] }],
+        projects: [], threads: [summary], attention: [], subtasks: [], settings: {}, toasts: [],
+        usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+      },
+      threadDetails: { thr_art: { summary, timeline, isRunning: false, queuedMessages: [] } },
+      artifactPreviews: { art_1: "<h1>Preview</h1>" },
+    };
+    const source = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:1", token: "t", client: "bosun-desktop" }, snapshot as never,
+      { fetchImpl: async () => new Response(JSON.stringify({ ok: true, outcome: { kind: "ok" } }), { status: 200 }) } as never,
+    );
+    const { unmount } = render(<App initialSource={source} />);
+    fireEvent.click(await screen.findByTestId("thread-row:thr_art"));
+    const scroller = screen.getByTestId("thread-screen").querySelector(".scroll-body") as HTMLDivElement;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 4500 });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 500 });
+    const scroll = (top: number) => { scroller.scrollTop = top; fireEvent.scroll(scroller); };
+    scroll(4000);
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "draft" } });
+    fireEvent.click(screen.getByTestId("artifact-card:art_1"));
+    expect(screen.getByTestId("artifact-right-pane")).toBeInTheDocument();
+    scroll(3900);
+    for (let i = 1; i <= 20; i++) scroll(3900 - 100 * i);
+    scroll(4000);
+    fireEvent.focus(window);
+    fireEvent.click(screen.getByTestId("artifact-pane-close"));
+    expect(screen.queryByTestId("artifact-right-pane")).not.toBeInTheDocument();
+    expect(screen.getByTestId("composer-input")).toHaveValue("draft");
+    expect(mapped).toBe(1);
+    unmount();
+    source.close();
   });
 
   it("opens HTML artifacts in the desktop RIGHT SplitPane at 1440px and 1024px (light & dark), preserves left draft/scroll and child tab/draft, and supports timeline, artifact list, and search entry", async () => {

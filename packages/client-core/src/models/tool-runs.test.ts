@@ -2,10 +2,30 @@ import { expect, test } from "bun:test";
 import type { RecordBody } from "@bosun/protocol";
 
 import { toolRunOf } from "./tool-runs.ts";
+import { redact, stepArgs, stepFailure, stepResult } from "./tool-steps.ts";
 
 const record = (item: string, kind: string, data: Record<string, unknown>, status = "completed") =>
   toolRunOf({ item, kind, status, run: "run_1", ts: 1, data } as RecordBody, 1);
 const command = (item: string, shell: string, status?: string, more = {}) => record(item, "command", { command: { shell }, ...more }, status)!;
+
+test("browser screenshots sent as long text stay hidden without formatting their payload", () => {
+  const image = "A/bC".repeat(196_201);
+  const output = { content: [{ type: "text", text: image }] };
+  const run = record("shot", "tool_call", { server: "chrome-devtools", name: "take_screenshot", output });
+  expect(run?.steps[0]?.output).toBe("结果已隐藏（784804 个字符）");
+  expect(stepResult("navigate", output)).toBe("结果已隐藏（784804 个字符）");
+  expect(stepFailure(output)).toBe("步骤失败（错误信息已隐藏，784804 个字符）");
+  expect(stepArgs({ code: "🌊灯塔" })).toEqual([["code", "（脚本，3 个字符）"]]);
+  expect(stepResult("evaluate_script", "🌊灯塔")).toBe("结果已隐藏（3 个字符）");
+});
+
+test("only short browser statuses are eligible for display and their URL details stay private", () => {
+  expect(stepResult("navigate", "x".repeat(160))).toBe("x".repeat(160));
+  expect(stepResult("navigate", "x".repeat(161))).toBe("结果已隐藏（161 个字符）");
+  expect(stepResult("click", "https://example.org/a?next=/b#fragment")).toBe("https://example.org/a");
+  expect(redact("go a.test?q=/a.b?x=1 then /docs#part")).toBe("go a.test then /docs");
+  expect(redact("a/bc".repeat(1024), 12)).toBe("a/bca/bca/b…");
+});
 
 test("a command shows what ran, its output and how it ended", () => {
   expect(command("a", "/bin/zsh -lc 'ls -la'", "completed", { output: "x\n", exitCode: 0, durationMs: 40 })).toMatchObject({

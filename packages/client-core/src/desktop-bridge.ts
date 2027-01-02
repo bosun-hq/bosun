@@ -984,6 +984,9 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
   /** The account and the machines whose plans, webhooks and shared browsers were asked for on this connection. */
   private automationAsked: { account: string; machines: Set<MachineId> } | null = null;
   private indexed: SnapshotIndex | null = null;
+  // The bridge retains unchanged timeline objects across deltas (see withChanges).
+  // Reuse their presentation while scrolling. A replacement, even with the same id, gets a fresh view.
+  private readonly toolViews = new WeakMap<Record<string, unknown>, ReturnType<typeof toolRunOf>>();
   /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
   private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
   private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
@@ -1888,7 +1891,11 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           ts,
         });
       } else if (kind === "tool_call" && raw.record && typeof raw.record === "object") {
-        const run = toolRunOf({ ...(raw.record as Pick<RecordBody, "kind" | "status" | "data">), item: id }, ts);
+        let run = this.toolViews.get(raw);
+        if (run === undefined) {
+          run = toolRunOf({ ...(raw.record as Pick<RecordBody, "kind" | "status" | "data">), item: id }, ts);
+          this.toolViews.set(raw, run);
+        }
         if (run) items.push(run);
       } else if (kind === "tool_call") {
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
