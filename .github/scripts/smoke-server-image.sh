@@ -49,6 +49,7 @@ for ((attempt = 0; attempt < 30; attempt++)); do
        if (root.status !== 200 || await root.text() !== "bosun-api\n") process.exit(1);
        const removedPush = await fetch("http://127.0.0.1:3000/v1/push", { method: "POST", signal: AbortSignal.timeout(2000) });
        if (removedPush.status !== 404) process.exit(1);
+       for (const file of ["client.js", "client.css"]) if (!await Bun.file("/app/apps/admin/dist/" + file).exists()) process.exit(1);
      }' "$service" >/dev/null 2>&1; then
     docker stop --time 15 "$container" >/dev/null
     [[ "$(docker inspect --format '{{.State.ExitCode}}' "$container")" == 0 ]]

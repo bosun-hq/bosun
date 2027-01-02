@@ -215,6 +215,10 @@ challenge. Terminate TLS at the ingress and forward `/ws`, `/api/auth/`,
 - **GitHub sign-in.** Set `BOSUN_API_GITHUB_CLIENT_ID` and
   `BOSUN_API_GITHUB_CLIENT_SECRET_FILE`. Register
   `<origin>/api/auth/callback/github` as the OAuth callback.
+- **Admin pages.** The admin sees the current load and manages the users of
+  the server at `/admin`.
+  Others can add a passkey there. Devices are managed in the Bosun apps. `apps/admin` holds the source. The image has the
+  built files, and a checkout builds them on the first request.
 - **Passkeys.** Users can enroll and sign in at `/admin`. The relying party
   uses the public origin's hostname.
 - **Registration.** The first verified user becomes admin and can bootstrap

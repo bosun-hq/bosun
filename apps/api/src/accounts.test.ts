@@ -92,7 +92,7 @@ test.skipIf(!testPostgresUrl)("PostgreSQL assigns exactly one first admin and en
       const proof = joinRequest(createDevice("client"), keys.account);
       const genesis = genesisEntry(keys, proof, 1);
       expect((await request("/v0/accounts", genesis, { headers: { cookie: member } })).status).toBe(201);
-      expect((await form("/admin/disable", { account: keys.account })).status).toBe(303);
+      expect((await form("/admin/ban", { email })).status).toBe(303);
       expect((await request("/v0/accounts", undefined, { headers: { cookie: member } })).status).toBe(401);
       expect((await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" })).status).toBe(200);
       const blocked = await request("/api/auth/sign-in/email-otp", { email, otp: auth.sent.get(email) });
@@ -140,7 +140,7 @@ test("CLI sign-in is browser-approved, redeemed once, and scoped to one machine 
     });
     expect((await approve(cookie, "https://example.test")).status).toBe(403);
     expect((await approve(other, auth.options.origin)).status).toBe(403);
-    expect((await (await approve(cookie, auth.options.origin)).text()).includes("CLI sign-in approved")).toBe(true);
+    expect((await (await approve(cookie, auth.options.origin)).text()).includes('"result":"approved"')).toBe(true);
     now += intervalMs;
     const binding = await (await pollCLI()).json();
     expect(binding.account).toBe(keys.account);
