@@ -1873,8 +1873,15 @@ test("HTTP registration verifies genesis, binds one account per user and disabli
   const post = webRequests(r);
   const signIn = await post("/admin", undefined, { redirect: "manual" });
   expect(signIn.headers.get("Location")).toBe("/admin/sign-in");
-  expect(await (await post("/admin/sign-in")).text()).toContain("Sign in with a passkey");
-  expect((await post("/admin/client.js")).status).toBe(200);
+  expect(await (await post("/admin/sign-in")).text()).toContain('"page":"sign-in"');
+  for (const [file, type] of [["client.js", "text/javascript"], ["client.css", "text/css"]] as const) {
+    const asset = await post("/admin/" + file);
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("Content-Type")).toStartWith(type);
+    expect((await asset.text()).length).toBeGreaterThan(1000);
+    const again = await post("/admin/" + file, undefined, { headers: { "If-None-Match": asset.headers.get("ETag")! } });
+    expect(again.status).toBe(304);
+  }
   const admin = sessionCookie(await emailSignIn(post, auth.sent, "admin@example.test"));
   const requestCode = (email: string) => post("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
   expect((await requestCode("blocked@example.test")).status).toBe(200);
@@ -1903,8 +1910,9 @@ test("HTTP registration verifies genesis, binds one account per user and disabli
   const recovery = await new Client(r.port!).signed(keys.account, keys.account, keys.root.seed);
   const html = await (await post("/admin", undefined, { headers: { cookie: member } })).text();
   expect(html).toContain(phone.device);
-  expect(html).toContain("Online");
-  expect(html).not.toContain("Disable</button>");
+  expect(html).toContain('"online":true');
+  expect(html).toContain('"admin":false');
+  expect((await post("/admin/users", undefined, { headers: { cookie: member } })).status).toBe(403);
   expect((await form("/admin/disable", member, { account: keys.account })).status).toBe(403);
   const closed = [waitClose(p), waitClose(recovery)];
   expect((await form("/admin/disable", admin, { account: keys.account })).status).toBe(303);

@@ -1,4 +1,4 @@
-import { and, asc, count, eq, getTableColumns, lt, lte, sql } from "drizzle-orm";
+import { and, asc, count, eq, lt, lte, sql } from "drizzle-orm";
 import type { BunSQLDatabase } from "drizzle-orm/bun-sql";
 import { relayAccounts as relayAccountsTable } from "./pg-store-schema.ts";
 import { accountKeyVaults, relayAdmin, relayAuthPolicy, relayInvites, relayJoinAnnouncements, session, user } from "./pg-accounts-schema.ts";
@@ -34,10 +34,6 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
     async findUser(email: string) {
       return (await db.select({ id: user.id, emailVerified: user.emailVerified }).from(user)
         .where(eq(user.email, email.toLowerCase())).limit(1))[0] ?? null;
-    },
-    adminAccounts() {
-      return db.select({ ...getTableColumns(relayAccountsTable), email: user.email }).from(relayAccountsTable)
-        .innerJoin(user, eq(user.id, relayAccountsTable.userId)).orderBy(relayAccountsTable.createdAt);
     },
     async disable(accountId: string) {
       return db.transaction(async tx => {

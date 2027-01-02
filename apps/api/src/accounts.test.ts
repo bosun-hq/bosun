@@ -140,7 +140,7 @@ test("CLI sign-in is browser-approved, redeemed once, and scoped to one machine 
     });
     expect((await approve(cookie, "https://example.test")).status).toBe(403);
     expect((await approve(other, auth.options.origin)).status).toBe(403);
-    expect((await (await approve(cookie, auth.options.origin)).text()).includes("CLI sign-in approved")).toBe(true);
+    expect((await (await approve(cookie, auth.options.origin)).text()).includes('"result":"approved"')).toBe(true);
     now += intervalMs;
     const binding = await (await pollCLI()).json();
     expect(binding.account).toBe(keys.account);

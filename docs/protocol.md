@@ -10263,6 +10263,7 @@ Account HTTPS API, preserving the existing request and response schemas:
   `POST /v0/join-announcements` retains the session, expiry, rate and room checks
   in §11.8. Pairing still requires device confirmation and signed membership.
 - `GET /admin`, `GET /admin/sign-in`, `GET /admin/client.js`,
+  `GET /admin/client.css`, `GET /admin/users`,
   `POST /admin/disable` and `POST /admin/invite` handle account administration.
   Browser mutations retain their session, origin and role checks (§11.10).
 - `PUT /v0/blobs/:blob` accepts ticketed ciphertext. The account service owns
