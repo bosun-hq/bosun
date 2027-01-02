@@ -1,8 +1,8 @@
 {
   "name": "Bosun",
   "id": "dev.bosun.client.dev",
-  "version": "0.1.21",
-  "build": 18000,
+  "version": "0.1.22",
+  "build": 19000,
   "nsh": ">=0.6.1, <0.7",
   "singleInstance": true,
   "appearance": "system",
