@@ -132,7 +132,7 @@ describe.skipIf(!hasRustDaemon)("Rust bosund login", () => {
     const approved = await fetch(`${auth.options.origin}/admin/machine-sign-in`, {
       method: "POST", headers, body: new URLSearchParams({ code: shown.exec(machine.screen())![1]! }),
     });
-    expect(await approved.text()).toContain("CLI sign-in approved");
+    expect(await approved.text()).toContain(`{"page":"machine","result":"approved"}`);
     await approve(machine);
     expect((await machine.exit()).code).toBe(0);
   }, 40_000);
