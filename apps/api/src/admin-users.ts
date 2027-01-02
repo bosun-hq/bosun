@@ -1,6 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { adminUserStatuses, type AdminUser, type AdminUsers, type AdminUserStatus } from "./admin-page.ts";
+import { BANNED } from "./pg-account-db.ts";
 import type { PgStore } from "./pg-store.ts";
 import { Store } from "./store.ts";
 
@@ -45,8 +46,8 @@ export async function adminUsers(store: Store | PgStore, query: Query): Promise<
     ? sql`CAST(strftime('%s', u."createdAt") AS INTEGER) * 1000`
     : sql`CAST(floor(extract(epoch FROM u."createdAt")) AS BIGINT) * 1000`;
   const people = sql`(
-    SELECT u.email AS email, r."accountId" AS account, CASE WHEN a."userId" IS NULL THEN 0 ELSE 1 END AS admin,
-      CASE WHEN r."accountId" IS NULL THEN 'signed_in' WHEN r.disabled = 0 THEN 'active' ELSE 'disabled' END AS status,
+    SELECT u.email AS email, CASE WHEN r."accountId" LIKE ${BANNED + "%"} THEN NULL ELSE r."accountId" END AS account, CASE WHEN a."userId" IS NULL THEN 0 ELSE 1 END AS admin,
+      CASE WHEN r."accountId" IS NULL THEN 'signed_in' WHEN r.disabled = 0 THEN 'active' ELSE 'banned' END AS status,
       ${created} AS created
     FROM "user" u LEFT JOIN relay_accounts r ON r."userId" = u.id LEFT JOIN relay_admin a ON a."userId" = u.id
     UNION ALL

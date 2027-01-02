@@ -1,5 +1,5 @@
 import type { ColumnDef } from "@tanstack/react-table";
-import { Ban, Calendar, Clock, Hash, Mail, MoreHorizontal, UserCheck, UserPlus, UserX } from "lucide-react";
+import { Ban, Calendar, Clock, Hash, Mail, MailX, MoreHorizontal, RotateCcw, UserCheck, UserPlus, UserX } from "lucide-react";
 import { parseAsArrayOf, parseAsInteger, parseAsString, useQueryState, useQueryStates } from "nuqs";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -24,7 +24,7 @@ const statuses: Record<AdminUserStatus, { label: string; icon: typeof Ban; class
   active: { label: "正常", icon: UserCheck, className: "[--ui-badge-outline-bg:var(--success-weak)] [--ui-badge-outline-border:transparent] [--ui-badge-outline-foreground:var(--success)]" },
   signed_in: { label: "未完成设置", icon: Clock, className: "[--ui-badge-outline-foreground:var(--muted-foreground)]" },
   invited: { label: "已邀请", icon: UserPlus, className: "[--ui-badge-outline-foreground:var(--muted-foreground)]" },
-  disabled: { label: "已停用", icon: UserX, className: "[--ui-badge-outline-bg:color-mix(in_srgb,var(--destructive)_10%,transparent)] [--ui-badge-outline-border:transparent] [--ui-badge-outline-foreground:var(--destructive)]" },
+  banned: { label: "已封禁", icon: UserX, className: "[--ui-badge-outline-bg:color-mix(in_srgb,var(--destructive)_10%,transparent)] [--ui-badge-outline-border:transparent] [--ui-badge-outline-foreground:var(--destructive)]" },
 };
 
 /** These forms answer with a redirect to the page, which is not followed. */
@@ -72,7 +72,12 @@ export function Users() {
   const { data, fetching, failed, reload } = useUsers(query);
 
   const [inviting, setInviting] = useState(false);
-  const [disabling, setDisabling] = useState<AdminUser | null>(null);
+  const [stopping, setStopping] = useState<AdminUser | null>(null);
+  const unban = useCallback(async (email: string) => {
+    if (await post("/admin/unban", { email })) toast.success(`已解封 ${email}`);
+    else toast.error("解封失败，请重试。");
+    reload();
+  }, [reload]);
 
   const columns = useMemo<ColumnDef<AdminUser>[]>(() => [
     {
@@ -111,17 +116,21 @@ export function Users() {
     },
     {
       id: "actions", size: 72, minSize: 72, header: () => <span className="sr-only">操作</span>,
-      cell: ({ row }) => row.original.status === "active" && !row.original.admin && (
+      cell: ({ row }) => !row.original.admin && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-32" aria-label={`${row.original.email} 的操作`}><MoreHorizontal /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => setDisabling(row.original)}><Ban />停用账户</DropdownMenuItem>
+            {row.original.status === "banned" ? <DropdownMenuItem onClick={() => void unban(row.original.email)}><RotateCcw />解封用户</DropdownMenuItem> : (
+              <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => setStopping(row.original)}>
+                {row.original.status === "invited" ? <><MailX />撤销邀请</> : <><Ban />封禁用户</>}
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       ),
       enableSorting: false, enableHiding: false,
     },
-  ], []);
+  ], [unban]);
 
   const { table } = useDataTable({
     data: data?.users ?? NO_USERS,
@@ -143,7 +152,7 @@ export function Users() {
       )}
       <DataTable table={table} isLoading={fetching && !data} isFetching={fetching}><DataTableToolbar table={table} /></DataTable>
       <InviteDialog open={inviting} onOpenChange={setInviting} onInvited={reload} />
-      <DisableDialog user={disabling} onClose={() => setDisabling(null)} onDisabled={reload} />
+      <StopDialog user={stopping} onClose={() => setStopping(null)} onStopped={reload} />
     </section>
   );
 }
@@ -184,23 +193,31 @@ function InviteDialog({ open, onOpenChange, onInvited }: { open: boolean; onOpen
   );
 }
 
-function DisableDialog({ user, onClose, onDisabled }: { user: AdminUser | null; onClose: () => void; onDisabled: () => void }) {
+/** Bans a user, or takes back the invitation of someone who has not signed in. */
+function StopDialog({ user, onClose, onStopped }: { user: AdminUser | null; onClose: () => void; onStopped: () => void }) {
+  // The words stay while the dialog closes.
+  const [shown, setShown] = useState(user);
+  if (user && user !== shown) setShown(user);
+  const invited = shown?.status === "invited";
   const confirm = async () => {
-    if (!user?.account) return;
-    if (await post("/admin/disable", { account: user.account })) toast.success(`已停用 ${user.email}`);
-    else toast.error("停用失败，请重试。");
-    onDisabled();
+    if (!user) return;
+    if (await post(invited ? "/admin/uninvite" : "/admin/ban", { email: user.email })) toast.success(invited ? `已撤销 ${user.email} 的邀请` : `已封禁 ${user.email}`);
+    else toast.error(invited ? "撤销失败，请刷新后重试。" : "封禁失败，请重试。");
+    onStopped();
   };
   return (
     <AlertDialog open={!!user} onOpenChange={open => { if (!open) onClose(); }}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>停用这个账户？</AlertDialogTitle>
-          <AlertDialogDescription><span className="break-all font-medium text-foreground">{user?.email}</span> 的所有设备会立刻断开，以后也不能再登录。后台里没有恢复的按钮。</AlertDialogDescription>
+          <AlertDialogTitle>{invited ? "撤销这个邀请？" : "封禁这个用户？"}</AlertDialogTitle>
+          <AlertDialogDescription>
+            <span className="break-all font-medium text-foreground">{shown?.email}</span>
+            {invited ? " 将不能再用这个邀请登录。之后可以重新邀请。" : " 的所有设备会立刻断开，也不能再登录。账户里的数据会保留，解封后重新登录就能继续使用。"}
+          </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>取消</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => void confirm()}>停用</AlertDialogAction>
+          <AlertDialogAction variant="destructive" onClick={() => void confirm()}>{invited ? "撤销邀请" : "封禁"}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

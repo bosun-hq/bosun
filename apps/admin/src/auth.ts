@@ -15,5 +15,5 @@ export function authErrorText(error: { code?: string; status?: number } | null |
     case "AUTH_CANCELLED": case "ERROR_CEREMONY_ABORTED": return "通行密钥验证已取消。";
     case "ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED": case "PREVIOUSLY_REGISTERED": return "这台设备已经添加过通行密钥。";
   }
-  return error?.status === 403 ? "这个账号不能登录，可能没有受邀，或者已被停用。" : fallback;
+  return error?.status === 403 ? "这个账号不能登录，可能没有受邀，或者已被封禁。" : fallback;
 }

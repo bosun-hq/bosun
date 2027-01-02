@@ -15,12 +15,12 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { emailOTP } from "better-auth/plugins";
 import { Store } from "./store.ts";
 import type { PgStore } from "./pg-store.ts";
-import { pgAccountDb } from "./pg-account-db.ts";
+import { BANNED, pgAccountDb } from "./pg-account-db.ts";
 import { sqliteAuthSchema } from "./sqlite-accounts-schema.ts";
 import { pgAuthAdapter } from "./pg-auth-adapter.ts";
 import { RECOVERY_ROTATE_ABORT_PATH, RECOVERY_ROTATE_PATH, recoveryError } from "./recovery-admission.ts";
 import { machineSignIn } from "./machine-sign-in.ts";
-import { adminAsset, adminPage, isAdminAsset, type AdminDevice } from "./admin-page.ts";
+import { adminAsset, adminPage, isAdminAsset } from "./admin-page.ts";
 import { adminUsers, parseUsersQuery } from "./admin-users.ts";
 import { parseDevice, validated } from "./wire.ts";
 import { isPrivateStagingOtp, isStagingAccountOrigin, randomEmailOtp, stagingDeletionFixtureEmail, stagingEmails, stagingOtp, type StagingOtpConfig } from "./staging-otp.ts";
@@ -70,7 +70,6 @@ interface Services {
   sponsorOnline(account: string): Awaitable<boolean>;
   sponsorReachable?(account: string): Awaitable<boolean>;
   listOf(account: string): Awaitable<DeviceList>;
-  online(account: string, device: string): Awaitable<boolean>;
   notifyReset?(account: string): Awaitable<void>;
   disable(account: string): Awaitable<void>;
   withAccount?<T>(account: string, fn: () => Promise<T>): Promise<T>;
@@ -1507,24 +1506,29 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   });
   const mayManage = async (userId: string) => !options.stagingFixedOtp && await isAdmin(userId);
 
-  async function home(user: { id: string; email: string }, account: RelayAccount | null): Promise<Response> {
-    const devices: AdminDevice[] = [];
-    if (account) {
-      const lastSeen = await store.lastSeen(account.accountId);
-      const { entries } = await services.listOf(account.accountId);
-      const revoked = new Map(entries.flatMap(entry => entry.op === "revoke" ? [[entry.device, entry.at] as const] : []));
-      for (const entry of entries) {
-        if (entry.op !== "add") continue;
-        const revokedAt = revoked.get(entry.device), seen = lastSeen.get(entry.device);
-        devices.push({
-          device: entry.device, role: entry.role, addedAt: entry.at, online: await services.online(account.accountId, entry.device),
-          ...(revokedAt !== undefined && { revokedAt }), ...(seen !== undefined && { lastSeen: seen }),
-        });
-      }
-    }
-    return adminPage({
-      page: "home", email: user.email, admin: await mayManage(user.id), devices, ...(account && { account: account.accountId }),
-    });
+  /**
+   * Ends the web sessions of a user and refuses new ones. Gives the account whose devices have to be disconnected. A user
+   * without an account gets a disabled row in its place, so that the same checks refuse the sign-in and a new account.
+   */
+  async function ban(userId: string): Promise<string | undefined> {
+    if (pg) return pg.ban(userId, services.now());
+    const { db } = sqlite!;
+    return db.transaction(() => {
+      db.query(`INSERT INTO relay_accounts (accountId, userId, createdAt, disabled) VALUES (?, ?, ?, 1)
+        ON CONFLICT (userId) DO UPDATE SET disabled = 1`).run(BANNED + userId, userId, services.now());
+      db.query('DELETE FROM "session" WHERE userId = ?').run(userId);
+      const { accountId } = db.query<RelayAccount, [string]>("SELECT * FROM relay_accounts WHERE userId = ?").get(userId)!;
+      return accountId.startsWith(BANNED) ? undefined : accountId;
+    })();
+  }
+
+  async function unban(userId: string): Promise<void> {
+    if (pg) return pg.unban(userId);
+    const { db } = sqlite!;
+    db.transaction(() => {
+      db.query("DELETE FROM relay_accounts WHERE accountId = ?").run(BANNED + userId);
+      db.query("UPDATE relay_accounts SET disabled = 0 WHERE userId = ?").run(userId);
+    })();
   }
 
   async function fetch(req: Request, path: string, clientIp: string): Promise<Response> {
@@ -1688,38 +1692,41 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         return createAccount(req, user);
       }
     }
-    if (path === "/admin" && req.method === "GET") return home(user, account);
+    if (path === "/admin" && req.method === "GET") return adminPage({ page: "home", email: user.email, admin: await mayManage(user.id) });
     if (path === "/admin/users" && req.method === "GET") {
       if (!(await mayManage(user.id))) return reject("forbidden", 403);
       const query = parseUsersQuery(new URL(req.url).searchParams);
       return query ? json(await adminUsers(store, query)) : reject("invalid", 400);
     }
-    if ((path === "/admin/disable" || path === "/admin/invite") && req.method === "POST") {
+    if (["/admin/ban", "/admin/unban", "/admin/invite", "/admin/uninvite"].includes(path) && req.method === "POST") {
       if (!(await mayManage(user.id)) || req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
-      const form = await req.formData();
-      if (path === "/admin/disable") {
-        const target = form.get("account");
-        if (typeof target !== "string") return reject("invalid", 400);
-        const disable = async () => {
-          const disabled = pg ? await pg.disable(target) : sqlite!.db.transaction(() => {
-            const { db } = sqlite!;
-            const row = relayAccount(sqlite!, target);
-            if (!row) return false;
-            db.query("UPDATE relay_accounts SET disabled = 1 WHERE accountId = ?").run(target);
-            db.query('DELETE FROM "session" WHERE userId = ?').run(row.userId);
-            return true;
-          })();
-          if (disabled) await services.disable(target);
-          return disabled;
-        };
-        const disabled = await (services.withAccount ? services.withAccount(target, disable) : disable());
-        if (!disabled) return reject("not_found", 404);
-      } else {
-        const email = form.get("email");
-        if (typeof email !== "string" || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) return reject("invalid", 400);
+      const email = (await req.formData()).get("email");
+      if (typeof email !== "string" || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) return reject("invalid", 400);
+      if (path === "/admin/invite") {
         if (pg) await pg.addInvite(email);
         else sqlite!.db.query("INSERT OR IGNORE INTO relay_invites VALUES (?)").run(email.toLowerCase());
+        return redirect("/admin");
       }
+      const target = await findUser(email);
+      if (path === "/admin/uninvite") {
+        // Whoever signed in already is banned instead.
+        if (target) return reject("not_found", 404);
+        if (pg) await pg.removeInvite(email);
+        else sqlite!.db.query("DELETE FROM relay_invites WHERE email = ?").run(email.toLowerCase());
+        return redirect("/admin");
+      }
+      if (!target) return reject("not_found", 404);
+      if (path === "/admin/unban") {
+        await unban(target.id);
+        return redirect("/admin");
+      }
+      if (await isAdmin(target.id)) return reject("forbidden", 403);
+      const change = async () => {
+        const banned = await ban(target.id);
+        if (banned) await services.disable(banned);
+      };
+      const bound = await webAccount(target.id);
+      await (bound && services.withAccount ? services.withAccount(bound.accountId, change) : change());
       return redirect("/admin");
     }
     return reject("not_found", 404);

@@ -2085,8 +2085,6 @@ export function serveRelay(
         });
       }
     },
-    online: async (account, device) => cluster ? registered(await accountView(account), device).length > 0
-      : [...socketsFor(account, device)].some(isOpen),
     async notifyReset(account) {
       try { await push?.notifyAccountClients(account, await listOf(account), "account_recovery"); }
       catch { stats.handler_errors_total++; }

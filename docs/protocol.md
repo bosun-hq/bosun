@@ -9716,10 +9716,10 @@ On restart the client resumes from the staged step. Without a session, `dev` app
 **Signing in on a later device.** If the user's relay account already has an `accountId`, the client never creates a second genesis. It offers sign-in approval (§11.8, `sas` mode) when another client of the account is online, and recovery with the recovery code (recovery mode) otherwise. The person is told that, without the recovery code and with every device lost, the data cannot be recovered by anyone.
 
 **Admin page.**
-- It shows the user's account: device ids, roles, added and revoked times from the list, presence and last seen.
-- Device names are encrypted (§11.5), so it shows ids unless opened in a client app.
-- It cannot add or revoke devices, since that needs a client signature.
-- Disabling a user closes every socket of the account, deletes its web sessions, refuses new sockets (`4403 disabled`), and stops queued writes for the account from committing.
+- It is for the admin, who sees, invites and disables users. Anyone else can only add a passkey and sign out there.
+- It does not show devices. The client apps do, since device names are encrypted (§11.5) and a change needs a client signature.
+- Banning a user closes every socket of the account, deletes its web sessions, refuses new sockets (`4403 disabled`), and stops queued writes for the account from committing. It refuses new sign-ins too, also of a user who has no account yet. Nothing of the account is deleted, and lifting the ban lets its devices connect again. The admin cannot be banned.
+- An invitation can be taken back until its email signs in.
 
 #### 11.10.1 Recovery-code rotation (#827)
 
@@ -10264,7 +10264,8 @@ Account HTTPS API, preserving the existing request and response schemas:
   in §11.8. Pairing still requires device confirmation and signed membership.
 - `GET /admin`, `GET /admin/sign-in`, `GET /admin/client.js`,
   `GET /admin/client.css`, `GET /admin/users`,
-  `POST /admin/disable` and `POST /admin/invite` handle account administration.
+  `POST /admin/ban`, `POST /admin/unban`, `POST /admin/invite` and
+  `POST /admin/uninvite` handle account administration.
   Browser mutations retain their session, origin and role checks (§11.10).
 - `PUT /v0/blobs/:blob` accepts ticketed ciphertext. The account service owns
   the ticket keys, authorization, quota, leases and storage configuration (§3.6).

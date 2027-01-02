@@ -52,7 +52,7 @@ export function SignIn({ machine, email: byEmail, github, google }: Extract<Admi
     <Centered
       title={sent ? "输入验证码" : machine ? "登录后批准命令行" : "登录管理后台"}
       detail={sent ? <>如果 <span className="break-all font-medium text-foreground">{email}</span> 可以登录，验证码已经发到这个邮箱。</>
-        : machine ? "登录后，输入终端里显示的代码。" : "查看你的设备。管理员还可以管理这个服务器上的用户。"}
+        : machine ? "登录后，输入终端里显示的代码。" : "管理员在这里管理能登录这个服务器的用户。"}
     >
       <div className="flex flex-col gap-3">
         {byEmail && (

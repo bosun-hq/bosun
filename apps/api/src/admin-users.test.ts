@@ -23,9 +23,10 @@ async function checkUsers(relay: Pick<ReturnType<typeof startRelay>, "ready" | "
     expect((await form("/admin/invite", { email })).status).toBe(303);
   }
   const accounts: string[] = [];
+  let withoutAccount = "";
   for (const email of ["a_b@example.test", "axb@example.test"]) {
     const member = sessionCookie(await emailSignIn(request, auth.sent, email));
-    if (email === "axb@example.test") continue;
+    if (email === "axb@example.test") { withoutAccount = member; continue; }
     const { keys } = createAccount();
     const genesis = genesisEntry(keys, joinRequest(createDevice("client"), keys.account), 1);
     expect((await request("/v0/accounts", genesis, { headers: { cookie: member } })).status).toBe(201);
@@ -54,8 +55,27 @@ async function checkUsers(relay: Pick<ReturnType<typeof startRelay>, "ready" | "
   expect(await emails("?status=invited,active&sort=email&order=asc")).toEqual(["a_b@example.test", "waiting@example.test"]);
   expect((await list(`?from=${before - 60_000}&to=${before + 60_000}`)).total).toBe(3);
   expect((await list(`?from=${before + 60_000}`)).total).toBe(0);
-  expect((await form("/admin/disable", { account: accounts[0]! })).status).toBe(303);
-  expect(await emails("?status=disabled")).toEqual(["a_b@example.test"]);
+
+  // A ban ends the session of someone without an account too, and refuses the next sign-in until it is lifted.
+  for (const email of ["a_b@example.test", "axb@example.test"]) expect((await form("/admin/ban", { email })).status).toBe(303);
+  const banned = async () => (await list("?status=banned&sort=email&order=asc")).users.map(({ email, account }) => ({ email, account }));
+  expect(await banned()).toEqual([{ email: "a_b@example.test", account: accounts[0]! }, { email: "axb@example.test", account: null }]);
+  expect((await request("/admin", undefined, { headers: { cookie: withoutAccount }, redirect: "manual" })).headers.get("Location")).toBe("/admin/sign-in");
+  auth.sent.delete("axb@example.test");
+  await request("/api/auth/email-otp/send-verification-otp", { email: "axb@example.test", type: "sign-in" });
+  expect(auth.sent.has("axb@example.test")).toBeFalse();
+  // Twice is the same as once.
+  expect((await form("/admin/ban", { email: "axb@example.test" })).status).toBe(303);
+  for (const email of ["a_b@example.test", "axb@example.test"]) expect((await form("/admin/unban", { email })).status).toBe(303);
+  expect(await banned()).toEqual([]);
+  expect((await list("?search=axb")).users[0]).toMatchObject({ account: null, status: "signed_in" });
+  expect((await emailSignIn(request, auth.sent, "axb@example.test")).status).toBe(200);
+  expect((await form("/admin/ban", { email: "admin@example.test" })).status).toBe(403);
+  expect((await form("/admin/ban", { email: "waiting@example.test" })).status).toBe(404);
+
+  expect((await form("/admin/uninvite", { email: "a_b@example.test" })).status).toBe(404);
+  expect((await form("/admin/uninvite", { email: "waiting@example.test" })).status).toBe(303);
+  expect(await emails("?status=invited")).toEqual([]);
 
   for (const query of ["?page=0", "?perPage=101", "?status=other", "?sort=admin", "?from=x"]) {
     expect((await request("/admin/users" + query, undefined, { headers })).status).toBe(400);

@@ -5,22 +5,13 @@ import { join } from "node:path";
  * show as JSON in it, and the script and styles.
  */
 
-export interface AdminDevice {
-  device: string;
-  role: string;
-  addedAt?: number;
-  revokedAt?: number;
-  online: boolean;
-  lastSeen?: number;
-}
-
 export type AdminPage =
   | { page: "sign-in"; machine: boolean; email: boolean; github: boolean; google: boolean }
-  | { page: "home"; email: string; admin: boolean; account?: string; devices: AdminDevice[] }
+  | { page: "home"; email: string; admin: boolean }
   | { page: "machine"; result?: "approved" | "invalid" | "rate_limit" | "no_account" };
 
-/** `invited` has not signed in yet, and `signed_in` has not set up Bosun yet. Neither has an account to disable. */
-export const adminUserStatuses = ["active", "signed_in", "invited", "disabled"] as const;
+/** `invited` has not signed in yet, and `signed_in` has not set up Bosun yet. Neither has an account. */
+export const adminUserStatuses = ["active", "signed_in", "invited", "banned"] as const;
 export type AdminUserStatus = (typeof adminUserStatuses)[number];
 
 export interface AdminUser {

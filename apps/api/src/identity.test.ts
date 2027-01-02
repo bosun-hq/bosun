@@ -1909,13 +1909,13 @@ test("HTTP registration verifies genesis, binds one account per user and disabli
   const p = await new Client(r.port!).signed(keys.account, phone.device, phone.sign.seed);
   const recovery = await new Client(r.port!).signed(keys.account, keys.account, keys.root.seed);
   const html = await (await post("/admin", undefined, { headers: { cookie: member } })).text();
-  expect(html).toContain(phone.device);
-  expect(html).toContain('"online":true');
+  // Devices are managed in the Bosun apps, and this page has none of them.
+  expect(html).not.toContain(phone.device);
   expect(html).toContain('"admin":false');
   expect((await post("/admin/users", undefined, { headers: { cookie: member } })).status).toBe(403);
-  expect((await form("/admin/disable", member, { account: keys.account })).status).toBe(403);
+  expect((await form("/admin/ban", member, { email: "invited@example.test" })).status).toBe(403);
   const closed = [waitClose(p), waitClose(recovery)];
-  expect((await form("/admin/disable", admin, { account: keys.account })).status).toBe(303);
+  expect((await form("/admin/ban", admin, { email: "invited@example.test" })).status).toBe(303);
   for (const close of await Promise.all(closed)) expect(close).toMatchObject({ code: 4403, reason: "disabled" });
   const refused = await openClient(r.port!), denied = waitClose(refused);
   const challenge = await begin(refused, keys.account, phone.device);
@@ -1937,6 +1937,12 @@ test("HTTP registration verifies genesis, binds one account per user and disabli
     expect(() => store.db.query(`INSERT INTO "session" (id, userId, token, createdAt, updatedAt, expiresAt)
       VALUES ('stale-login', ?, 'test-only-token', 1, 1, 10)`).run(userId)).toThrow("Account disabled");
   }
+  // The same account and device work again after the ban.
+  expect((await form("/admin/unban", admin, { email: "invited@example.test" })).status).toBe(303);
+  const back = sessionCookie(await emailSignIn(post, auth.sent, "invited@example.test"));
+  expect(await (await post("/v0/accounts", undefined, { headers: { cookie: back } })).json()).toMatchObject({ accountId: keys.account });
+  const again = await new Client(r.port!).signed(keys.account, phone.device, phone.sign.seed);
+  expect((await again.devices(keys.account)).entries).toHaveLength(1);
 });
 
 test("OTP delivery rate limits use the peer IP instead of arbitrary client forwarding headers", async () => {

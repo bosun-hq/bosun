@@ -4,7 +4,7 @@ import { canonicalize, matchesPreviousHash } from "@bosun/crypto";
 import { DeviceList, parseThreadDeleteStatus, parseThreadDeletions,
   THREAD_DELETION_PAGE_ROWS, verifyThreadDeleted } from "@bosun/identity";
 import { b64u, EMPTY_META_CURSOR, META_PAGE_ROWS, equalMetaCursor, extendMetaCursor, metaEnvelopeDigest, parseMetaCheckpoint, ProtocolError, type MetaStreamCursor } from "@bosun/protocol";
-import { devlist, discovery, grants, heads, keyCommits, mailbox, meta, metaCheckpoints, metaStream, pairBurns, records, recoveryRotationAborts, relayAccounts, relayPresence, threadDeletionJournal } from "./pg-store-schema.ts";
+import { devlist, discovery, grants, heads, keyCommits, mailbox, meta, metaCheckpoints, metaStream, pairBurns, records, recoveryRotationAborts, relayAccounts, threadDeletionJournal } from "./pg-store-schema.ts";
 import { chargeMetaTail, lockAccountStorage, META_LIMITS, pgOperation, type MetaTailLimits } from "./meta-retention.ts";
 import { MAILBOX_MAX_BYTES, MAILBOX_MAX_COUNT, type EnqueueResult } from "./store.ts";
 import { fenceThreadObjects } from "./thread-purge.ts";
@@ -229,12 +229,6 @@ export class PgStore {
     await this.db.execute(sql`INSERT INTO relay_presence (account, device, last_seen)
       SELECT ${account}, ${device}, ${at}::bigint WHERE ${this.owned ?? sql`true`}
       ON CONFLICT (account, device) DO UPDATE SET last_seen = greatest(relay_presence.last_seen, excluded.last_seen)`);
-  }
-
-  async lastSeen(account: string) {
-    const rows = await this.db.select({ device: relayPresence.device, lastSeen: relayPresence.lastSeen })
-      .from(relayPresence).where(eq(relayPresence.account, account));
-    return new Map(rows.map(row => [row.device, row.lastSeen]));
   }
 
   async pairBurned(rv: string, now: number) {
