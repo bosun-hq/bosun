@@ -1,7 +1,7 @@
 import React from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { DemoDataSource, type TimelineItem, type ThreadSnapshot, type ThreadSummary } from "@bosun/client-core";
+import { DemoDataSource, readPullRequest, type TimelineItem, type ThreadSnapshot, type ThreadSummary } from "@bosun/client-core";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { jumpIn } from "./state/jump.ts";
 import { PreferencesProvider } from "./state/preferences.tsx";
@@ -153,4 +153,82 @@ it("always shows a request that waits for the person", () => {
   shown = { ...shown, items };
   render(ui());
   expect(item("ask")).not.toBeNull();
+});
+
+const askAt = (index: number) => {
+  const items = turns();
+  const demo = new DemoDataSource();
+  const request = demo.threads().flatMap(t => demo.thread(t.id)?.items ?? []).find(i => i.kind === "approval" && i.state === "pending")!;
+  demo.close();
+  items.splice(index, 0, { ...request, id: "ask" } as TimelineItem);
+  shown = { ...shown, items };
+};
+
+it("keeps what the reader sees when an old request is answered", () => {
+  askAt(100);
+  const { rerender } = render(ui());
+  const { body } = layOut();
+  body.scrollTop = 3_500;
+  fireEvent.scroll(body);
+  expect(item("q60")).not.toBeNull();
+  shown = { ...shown, items: shown.items.map(i => (i.id === "ask" ? { ...i, state: "approved" } as TimelineItem : i)) };
+  tell();
+  rerender(ui());
+  expect(item("q60")).not.toBeNull();
+});
+
+it("leaves the view alone for an item that has no place of its own", () => {
+  const items = turns();
+  items.splice(10, 0, { kind: "reasoning", id: "thought", summary: "想", text: "想一想", durationMs: 5, ts: 1 } as TimelineItem);
+  shown = { ...shown, items };
+  render(ui());
+  layOut();
+  act(() => { jumpIn(thread.id, "thought"); });
+  expect(screen.queryByTestId("to-newest")).toBeNull();
+  act(() => { jumpIn(thread.id, "nothing"); });
+  expect(rows()).toBeLessThanOrEqual(ROWS_AT_FIRST);
+});
+
+it("does not bring in and drop older rows in turns on a very high screen", () => {
+  render(ui());
+  const body = document.querySelector<HTMLElement>(".scroll-body")!;
+  let top = 0;
+  const high = () => body.querySelectorAll(".timeline > [data-row]").length * 30;
+  Object.defineProperties(body, {
+    clientHeight: { get: () => 3_000 }, scrollHeight: { get: high }, scrollTop: { get: () => top, set: (to: number) => { top = Math.min(to, Math.max(0, high() - 3_000)); } },
+  });
+  const scroll = () => { top = Math.max(0, high() - 3_000); fireEvent.scroll(body); };
+  for (let i = 0; i < 6; i++) scroll();
+  const full = rows();
+  expect(full).toBeGreaterThan(ROWS_AT_FIRST);
+  drawn.messages = 0;
+  scroll();
+  expect(rows()).toBe(full);
+  expect(drawn.messages).toBe(0);
+});
+
+it("shows the newest state of a pull request that a message links to", () => {
+  const url = "https://github.com/acme/app/pull/7";
+  const pr = (state: string) => readPullRequest({ snapshot: { url, state, headSha: "a".repeat(40), checks: [{ name: "test", state: "PENDING" }] } })!;
+  shown = { ...shown, items: [{ kind: "assistant", id: "pr", md: `看 ${url}`, streaming: false, ts: 999 }], summary: { ...shown.summary, pullRequest: pr("OPEN") } };
+  const { rerender } = render(ui());
+  const icon = () => screen.getByTestId("pr-link").querySelector("svg")!;
+  expect(icon()).toHaveClass("bosun-pr-row__icon--checks_running");
+  shown = { ...shown, summary: { ...shown.summary, pullRequest: pr("MERGED") } };
+  tell();
+  rerender(ui());
+  expect(icon()).toHaveClass("bosun-pr-row__icon--merged");
+});
+
+it("opens the original of a fork the way the app does now", () => {
+  const from = source.threads().find(t => t.id !== thread.id && t.location.machineId === thread.location.machineId)!;
+  const forkedFrom = { sourceThread: from.id, anchor: "q1", through: "q1", method: "native", seed: "none" } as unknown as NonNullable<ThreadSummary["forkedFrom"]>;
+  const notice = { kind: "notice", id: "forked", title: "已分叉", ts: 1, fork: { code: "thread_forked", origin: forkedFrom, changesNotCopied: false } } as unknown as TimelineItem;
+  shown = { ...shown, items: [notice, ...turns().slice(0, 4)], summary: { ...shown.summary, forkedFrom } };
+  const before = vi.fn(), now = vi.fn();
+  const { rerender } = render(ui({ onOpenThread: before }));
+  rerender(ui({ onOpenThread: now }));
+  fireEvent.click(screen.getByTestId("fork-origin"));
+  expect(before).not.toHaveBeenCalled();
+  expect(now).toHaveBeenCalledWith(from.id, "q1");
 });

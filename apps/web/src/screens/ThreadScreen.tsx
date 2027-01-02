@@ -256,6 +256,7 @@ export function ThreadScreen({
   const opensGitHub = Boolean(openers.openGitHub);
   const machineInReach = source.machines().some(m => m.id === snapshot?.summary.location.machineId && m.online);
   const reach = `${source.connection()} ${machineInReach} ${snapshot?.attachmentsReady ?? 0}`;
+  // A link shows what the thread knows of its target, so it is drawn again when the source says that something changed.
   const messageLinks = useMemo(() => ({
     ...(openLinkedThread ? { openThread: (id: string) => openLinkedThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch" && !opensFiles, machine: machineName, reach },
@@ -281,7 +282,7 @@ export function ThreadScreen({
       };
     },
     phone: !desktop,
-  }), [openLinkedThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop, reach]);
+  }), [openLinkedThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop, reach, version]);
   const writing = snapshot?.items.findLast(item => item.kind === "assistant" && item.streaming)?.id;
   const followText = useMemo<FollowText | undefined>(() => writing === undefined ? undefined : onText => source.subscribe(event => {
     if (event.type !== "text" || event.threadId !== threadId || event.itemId !== writing) return;
@@ -418,7 +419,7 @@ export function ThreadScreen({
   const [, redraw] = useState(0);
   /** The row that stays where it is while others come in above it. */
   const keptPlace = useRef<{ row: HTMLElement; top: number } | null>(null);
-  const waitingJump = useRef<string | null>(null);
+  const waitingJump = useRef<{ id: string; followed: boolean } | null>(null);
   const jumping = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(jumping.current), []);
   const startAt = (index: number) => {
@@ -435,7 +436,10 @@ export function ThreadScreen({
    */
   const showEarlierNearTop = () => {
     const el = scrollRef.current;
-    if (el && onPage.current.first > 0 && jumping.current === undefined && el.scrollTop < el.clientHeight * 1.5) flushSync(showEarlier);
+    const { rows, first } = onPage.current;
+    // At the newest message, rows over the most would go again at once.
+    if (following.current && rows.length - first + ROWS_MORE > ROWS_AT_MOST) return;
+    if (el && first > 0 && jumping.current === undefined && el.scrollTop < el.clientHeight * 1.5) flushSync(showEarlier);
   };
   const endJump = () => {
     clearTimeout(jumping.current);
@@ -455,13 +459,11 @@ export function ThreadScreen({
     if (first > 0 && waitingJump.current === null && !document.getElementById(`timeline-item-${itemId}`)) {
       const answer = snapshot?.items.find(item => item.id === itemId);
       const shownAs = (answer?.kind === "question" && answer.answeredBy) || itemId;
-      const found = rows.findIndex(row => row.id === shownAs || row.id === itemId);
-      // What has no row of its own stands inside one of them.
-      const index = found < 0 && answer ? 0 : found;
+      const index = rows.findIndex(row => row.id === shownAs || row.id === itemId);
       if (index >= 0 && index < first) {
         // It is not on the page yet. The jump goes on when it is.
+        waitingJump.current = { id: itemId, followed: following.current };
         follow(false);
-        waitingJump.current = itemId;
         startAt(index - ROWS_MORE / 2);
         return;
       }
@@ -476,6 +478,8 @@ export function ThreadScreen({
         el = document.getElementById(`timeline-item-${itemId}`);
       }
     }
+    // Some rows have no place to jump to. The view stays as it was.
+    if (!el && waitingJump.current?.followed) follow(true);
     setHighlightedId(itemId);
     if (el && typeof el.scrollIntoView === "function") {
       // An item near the end does not take the view away from the newest message.
@@ -542,7 +546,7 @@ export function ThreadScreen({
     }
     const jump = waitingJump.current;
     if (jump !== null) {
-      jumpToItem(jump);
+      jumpToItem(jump.id);
       waitingJump.current = null;
     }
   });
@@ -740,6 +744,8 @@ export function ThreadScreen({
   for (const row of pendingApprovals.length > 0 ? rows.slice(0, first) : []) {
     if (row.kind !== "approval" || row.state !== "pending") continue;
     first = rows.indexOf(row);
+    // The reader may be among the rows after it, and they stay when it is answered.
+    if (!following.current) rowWindow.current.from = windowFrom(rows, first);
     break;
   }
   onPage.current = { rows, first };
@@ -919,7 +925,7 @@ export function ThreadScreen({
   const forkHeader = origin && {
     title: origin.title,
     chip: origin.chip,
-    open: origin.source && onOpenThread ? () => onOpenThread(origin.source!.id, origin.anchor) : undefined,
+    open: origin.source && openLinkedThread ? () => openLinkedThread(origin.source!.id, origin.anchor) : undefined,
   };
 
   // The rows are kept too, so what they call has to be the latest.
