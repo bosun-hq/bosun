@@ -73,3 +73,11 @@ test("a browser step never shows what was typed or what the page said", () => {
   expect(step.call).toMatchObject({ kind: "step", app: "browser" });
   expect(JSON.stringify(step)).not.toContain("hunter2");
 });
+
+test("hides secrets in time, also in text full of repeated marks", () => {
+  for (const piece of ["ab-", "a.", "a/"]) {
+    const started = performance.now();
+    redact(piece.repeat(40_000 * 3 / piece.length), 500);
+    expect(performance.now() - started, piece).toBeLessThan(1_000);
+  }
+});

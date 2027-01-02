@@ -52,8 +52,49 @@ const clip = (value: string, max: number) => value.length > max ? `${value.slice
 
 const SECRET_NAMES = "pass(?:word|wd|code)?|pwd|token|secret|api[-_]?key|key|auth\\w*|bearer|session\\w*|sid|cookie|jwt|otp|pin|credential\\w*|private\\w*";
 const PAIR = new RegExp(`\\b(${SECRET_NAMES})\\b(["']?\\s*[:=]\\s*)(?:(?:basic|bearer|token)\\s+)?(?:"[^"]*"|'[^']*'|[^\\s,;&]+)`, "gi");
-const ATTRIBUTE = /\[\s*(value|[\w-]*(?:pass|token|secret|key|auth|session|cookie|otp|pin)[\w-]*)\s*[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[^\]\s]*)\s*\]/gi;
+const ATTRIBUTE = /\[\s*(value|(?=[\w-]*(?:pass|token|secret|key|auth|session|cookie|otp|pin))[\w-]+)\s*[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[^\]\s]*)\s*\]/gi;
 const HIDDEN = "已隐藏";
+
+// The texts here can be whole pages or encoded files. Each of these looks at a run of characters once: a pattern that starts
+// again at every word inside a run takes time that grows with the square of its length.
+
+/** Whether the characters right before `end` are the scheme of a URL. */
+function endsWithScheme(text: string, end: number): boolean {
+  for (let i = end - 1; i >= 0 && /[a-z0-9+.-]/i.test(text[i]!); i--) {
+    if (/[a-z]/i.test(text[i]!) && (i === 0 || !/\w/.test(text[i - 1]!))) return true;
+  }
+  return false;
+}
+
+/** Masks each JWT: three parts with dots between them, the first of which starts with `eyJ`. */
+function maskJwts(text: string): string {
+  if (!text.includes("eyJ")) return text;
+  const runs = [...text.matchAll(/[\w-]+/g)].map(({ 0: run, index }) => ({ run, from: index, to: index + run.length }));
+  let out = "";
+  let done = 0;
+  for (let i = 0; i + 1 < runs.length; i++) {
+    const head = runs[i]!;
+    const body = runs[i + 1]!;
+    if (body.from !== head.to + 1 || body.run.length < 5 || text[head.to] !== "." || text[body.to] !== ".") continue;
+    const at = head.run.search(/\beyJ[\w-]{5,}/);
+    if (at < 0) continue;
+    const signature = runs[i + 2];
+    const signed = signature?.from === body.to + 1;
+    out += `${text.slice(done, head.from + at)}…`;
+    done = signed ? signature.to : body.to + 1;
+    i += signed ? 2 : 1;
+  }
+  return out + text.slice(done);
+}
+
+/** A run of letters, digits and dashes, masked when it is a token: 20 characters or more with a letter and a digit. */
+function maskToken(run: string): string {
+  let from = 0;
+  let to = run.length;
+  while (run[from] === "-") from++;
+  while (to > from && run[to - 1] === "-") to--;
+  return to - from >= 20 && /\d/.test(run) && /[A-Za-z]/.test(run) ? `${run.slice(0, from)}…${run.slice(to)}` : run;
+}
 
 /**
  * A string from the model or a page, safe to show: URL user, password, query and fragment are cut (anywhere in the text, with
@@ -63,7 +104,7 @@ const HIDDEN = "已隐藏";
  */
 export function redact(value: string, max = 120): string {
   let out = oneLine(value);
-  out = out.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, "$1");
+  out = out.replace(/:\/\/[^\s/?#@]*@/g, (found, at: number, all: string) => (endsWithScheme(all, at) ? "://" : found));
   out = out.replace(/(^|[\s(<"'[])[^\s/@:()<>"'[\]]+(?::[^\s/@()<>"'[\]]*)?@(?=[\w.-]+)/g, "$1");
   // Scan each word once. Retrying a greedy URL match at every offset stalls on encoded images.
   out = out.replace(/\S+/g, word => {
@@ -75,8 +116,8 @@ export function redact(value: string, max = 120): string {
   out = out.replace(/\b(bearer|basic)\s+[\w.~+/=-]{4,}/gi, `$1 ${HIDDEN}`);
   out = out.replace(PAIR, `$1$2${HIDDEN}`);
   out = out.replace(ATTRIBUTE, `[$1=${HIDDEN}]`);
-  out = out.replace(/\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*/g, "…");
-  out = out.replace(/\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{20,}\b/g, "…");
+  out = maskJwts(out);
+  out = out.replace(/[\w-]{20,}/g, maskToken);
   out = out.replace(/\b[0-9a-f]{20,}\b/gi, "…");
   return clip(out, max);
 }

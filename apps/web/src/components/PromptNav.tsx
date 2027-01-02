@@ -38,13 +38,15 @@ const MIN_GAP = 8;
 
 interface View { width: number; height: number; rows: number; first: number; last: number; /** The row of each prompt. */ at: readonly number[] }
 
-function measure(scroller: HTMLElement, prompts: readonly Prompt[]): View {
+/** `above` are the rows before the first one on the page. They count, so that the marks keep their places. */
+function measure(scroller: HTMLElement, prompts: readonly Prompt[], above: readonly { id: string }[]): View {
   const rows = [...scroller.querySelectorAll<HTMLElement>("[data-row]")];
   const box = scroller.getBoundingClientRect();
   let first = -1;
   let last = 0;
-  const rowOf = new Map<string, number>();
-  rows.forEach((row, index) => {
+  const rowOf = new Map(above.map((row, index) => [`timeline-item-${row.id}`, index]));
+  rows.forEach((row, position) => {
+    const index = above.length + position;
     if (row.id) rowOf.set(row.id, index);
     const { top, bottom } = row.getBoundingClientRect();
     if (bottom <= box.top || top >= box.bottom) return;
@@ -52,7 +54,7 @@ function measure(scroller: HTMLElement, prompts: readonly Prompt[]): View {
     last = index;
   });
   return {
-    width: scroller.clientWidth, height: scroller.clientHeight, rows: rows.length, first: Math.max(0, first), last,
+    width: scroller.clientWidth, height: scroller.clientHeight, rows: above.length + rows.length, first: Math.max(0, first), last,
     at: prompts.map(prompt => rowOf.get(`timeline-item-${prompt.id}`) ?? -1),
   };
 }
@@ -63,9 +65,10 @@ const time = (ts: number) => new Date(ts).toLocaleTimeString("zh-CN", { hour: "2
  * A mark for every message the person sent, beside the messages and never over them. The mark of the prompt being read is
  * longer; a dot follows one that something waits after. ⌥↑ and ⌥↓ step through them, also from an empty message field.
  */
-export function PromptNav({ scroller, items, active, onJump }: {
+export function PromptNav({ scroller, items, above, active, onJump }: {
   scroller: RefObject<HTMLElement | null>;
   items: readonly TimelineItem[];
+  above: readonly { id: string }[];
   /** The keys belong to this thread. */
   active: boolean;
   onJump: (itemId: string) => void;
@@ -75,13 +78,13 @@ export function PromptNav({ scroller, items, active, onJump }: {
   /** The prompt that was jumped to stays the current one until the person scrolls it out of view. */
   const [picked, setPicked] = useState<string | null>(null);
   const [hovered, setHovered] = useState<number | null>(null);
-  const latest = useRef(prompts);
-  latest.current = prompts;
+  const latest = useRef({ prompts, above });
+  latest.current = { prompts, above };
 
   const update = () => {
     const el = scroller.current;
     if (!el) return;
-    const next = measure(el, latest.current);
+    const next = measure(el, latest.current.prompts, latest.current.above);
     setView(before => (JSON.stringify(before) === JSON.stringify(next) ? before : next));
   };
   useLayoutEffect(update);

@@ -1,6 +1,7 @@
 /* Messages, tool calls and file changes of a thread (`apps/client/src/ui/Timeline.tsx`, `ui/cards`) */
 .timeline > [data-row] { min-width: 0; border-radius: 16px; }
 .timeline > :not([data-row], :empty) { margin-block: 10px; }
+.bosun-earlier-rows { display: flex; justify-content: center; }
 .timeline > [data-row="message"] { padding-block: 10px; }
 .timeline > [data-row="work"] { padding-block: 6px; }
 .timeline > [data-row="card"] { padding-block: 4px; }

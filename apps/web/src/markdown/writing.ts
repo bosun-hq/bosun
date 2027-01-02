@@ -44,15 +44,38 @@ function closeLine(line: string): string {
   return closeMarks(line, "");
 }
 
+/** Where the last line stops inside an image (`mark` is "![") or a link, and the end of its label if that is there already. */
+function openTarget(text: string, mark: "![" | "["): { from: number; label?: number } | undefined {
+  const lastClose = text.lastIndexOf(")");
+  let from = -1;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "]") {
+      if (from >= 0 && text[i + 1] === "(" && i + 1 > lastClose) return { from, label: i };
+      from = -1;
+    } else if (char === "`" && mark === "[") from = -1;
+    else if (from < 0 && text.startsWith(mark, i) && text[i - 1] !== "\\") from = i;
+  }
+  return from < 0 ? undefined : { from };
+}
+
+/** `text` without the image or the target of the link that it stops in. */
+function withoutOpenTarget(text: string): string {
+  const image = openTarget(text, "![");
+  if (image) text = text.slice(0, image.from);
+  let link = openTarget(text, "[");
+  if (link?.label !== undefined) {
+    text = text.slice(0, link.from) + text.slice(link.from + 1, link.label);
+    link = openTarget(text, "[");
+  }
+  return link && link.label === undefined ? text.slice(0, link.from) + text.slice(link.from + 1) : text;
+}
+
 /** `line` with its open emphasis and link closed. `code` stands at its end. */
 function closeMarks(line: string, code: string): string {
   let text = line;
   if (!code) {
-    text = text
-      .replace(/(?<![\w\\$])\$$/, "")
-      .replace(/(?<!\\)!\[[^\]\n]*(?:\]\([^)\n]*)?$/, "")
-      .replace(/(?<!\\)\[([^\]\n`]*)\]\([^)\n]*$/, "$1")
-      .replace(/(?<!\\)\[([^\]\n`]*)$/, "$1");
+    text = withoutOpenTarget(text.replace(/(?<![\w\\$])\$$/, ""));
   }
   const bare = text.replace(/(`+)[^`]+\1/g, found => " ".repeat(found.length)).replace(/\\./g, "  ");
   const strong = count(bare, "**") % 2 === 1;

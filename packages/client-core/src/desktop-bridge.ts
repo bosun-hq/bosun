@@ -987,6 +987,8 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
   // The bridge retains unchanged timeline objects across deltas (see withChanges).
   // Reuse their presentation while scrolling. A replacement, even with the same id, gets a fresh view.
   private readonly toolViews = new WeakMap<Record<string, unknown>, ReturnType<typeof toolRunOf>>();
+  /** The same for what the changes of a file edit or an approval say. Their paths are shown relative to the project. */
+  private readonly diffViews = new WeakMap<object, { projectPath: string | undefined; diffs: UnifiedFileDiff[] }>();
   /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
   private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
   private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
@@ -1836,6 +1838,18 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
     return this.index().deletedThreads.has(threadId);
   }
 
+  /** The changes in `raw`, a list of them or one. They are parsed once for as long as the bridge keeps the row. */
+  private diffsOf(raw: unknown, projectPath: string | undefined): UnifiedFileDiff[] {
+    if (!raw || typeof raw !== "object") return [];
+    const known = this.diffViews.get(raw);
+    if (known && known.projectPath === projectPath) return known.diffs;
+    const options = { ...(projectPath ? { projectPath } : {}) };
+    const single = Array.isArray(raw) ? null : parseSingleFileChange(raw, options);
+    const diffs = Array.isArray(raw) ? parseRecordFileChanges(raw, options) : single ? [single] : [];
+    this.diffViews.set(raw, { projectPath, diffs });
+    return diffs;
+  }
+
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
     if (!this.snapshot) return undefined;
     const detail = this.snapshot.threadDetails?.[threadId];
@@ -1930,12 +1944,7 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           : Array.isArray(raw.diffs)
             ? raw.diffs
             : null;
-        const parsedDiffs = rawList
-          ? parseRecordFileChanges(rawList, { ...(projectPath ? { projectPath } : {}) })
-          : (() => {
-              const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
-              return single ? [single] : [];
-            })();
+        const parsedDiffs = this.diffsOf(rawList ?? raw, projectPath);
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
         const stepStatus = statusRaw === "failed" || statusRaw === "error"
           ? "failed" as const
@@ -1992,10 +2001,9 @@ export class DesktopBridgeDataSource extends MachineAutomation implements BosunD
           by: "Bosun Desktop", at: ts, signaturePreview: decisionId.slice(0, 12),
         } : undefined);
         const rawDiffList = raw.diffs ?? raw.changes;
-        let approvalDiffs = parseRecordFileChanges(rawDiffList, { ...(projectPath ? { projectPath } : {}) });
+        let approvalDiffs = Array.isArray(rawDiffList) ? this.diffsOf(rawDiffList, projectPath) : [];
         if (approvalDiffs.length === 0 && typeof raw.diff === "string" && typeof raw.path === "string") {
-          const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
-          if (single) approvalDiffs = [single];
+          approvalDiffs = this.diffsOf(raw, projectPath);
         }
         const rawType = String(raw.approval_type ?? raw.type ?? raw.tool ?? "").toLowerCase();
         const approvalType: ApprovalItem["type"] =

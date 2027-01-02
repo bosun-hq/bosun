@@ -163,6 +163,39 @@ const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|avif|heic)$/i;
 /** How Antigravity names what the person gave it. */
 const GIVEN = /^(?:media__|uploaded_)/;
 
+/** What follows the label of a link. The second one stops where the address does. */
+const TARGET = /\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/y;
+const ADDRESS = /\]\(\s*<?[^)\s>]*/y;
+
+/** The links and images in a text as label and address. Reads it once, also when it is full of brackets that never close. */
+function linksIn(text: string): [label: string, href: string][] {
+  const out: [string, string][] = [];
+  let open = -1;
+  let failedTo = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "\n") open = -1;
+    else if (char === "[" && open < 0) open = i;
+    else if (char === "]") {
+      // What goes wrong after an address goes wrong for every link that starts inside it. One at its very end has an
+      // address of its own.
+      if (open >= 0 && text[i + 1] === "(" && i >= failedTo) {
+        TARGET.lastIndex = ADDRESS.lastIndex = i;
+        const found = TARGET.exec(text);
+        if (found) {
+          out.push([text.slice(open + 1, i), found[1]!]);
+          i = TARGET.lastIndex - 1;
+        } else {
+          ADDRESS.exec(text);
+          failedTo = ADDRESS.lastIndex - 2;
+        }
+      }
+      open = -1;
+    }
+  }
+  return out;
+}
+
 /**
  * The links to image files in a text, once per file. Addresses of the web, of Antigravity's folder and of what the person gave
  * are left out: these are no image that was drawn and saved by the agent.
@@ -170,7 +203,7 @@ const GIVEN = /^(?:media__|uploaded_)/;
 export function replyImages(md: string): ReplyImage[] {
   const out: ReplyImage[] = [];
   const seen = new Set<string>();
-  for (const [, label = "", href = ""] of withoutCode(md).matchAll(/!?\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"\n]*")?\s*\)/g)) {
+  for (const [label, href] of linksIn(withoutCode(md))) {
     const key = imageKey(href);
     if (key === undefined || seen.has(key)) continue;
     seen.add(key);
@@ -180,13 +213,48 @@ export function replyImages(md: string): ReplyImage[] {
 }
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-/** Code within a paragraph: a run of backticks to the same run, not over an empty line. */
-const CODE_SPAN = /(`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))*?[^`\n]\1(?!`)/g;
+
+/**
+ * A paragraph with each code span, a run of backticks to the next run of the same length, as one space. A run that nothing
+ * closes may still open a shorter one. Each run is looked up, not searched for, so a text full of backticks takes no longer.
+ */
+function withoutSpans(text: string): string {
+  const runs = [...text.matchAll(/`+/g)];
+  const closing = new Map<number, number[]>();
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const { index, 0: run } = runs[i]!;
+    if (index === 0 || text[index - 1] === "\n") continue;
+    const same = closing.get(run.length);
+    if (same) same.push(i);
+    else closing.set(run.length, [i]);
+  }
+  let out = "";
+  let at = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const end = runs[i]!.index + runs[i]![0].length;
+    for (let length = runs[i]![0].length; length > 0; length--) {
+      const later = closing.get(length);
+      while (later && later.length > 0 && later.at(-1)! <= i) later.pop();
+      const close = later?.at(-1);
+      if (close === undefined) continue;
+      out += `${text.slice(at, end - length)} `;
+      at = runs[close]!.index + length;
+      i = close;
+      break;
+    }
+  }
+  return out + text.slice(at);
+}
 
 /** A reply without its code. A link in a code block or in a code span is an example, and names no file. */
 function withoutCode(md: string): string {
   if (!md.includes("`") && !md.includes("~~~")) return md;
   const lines: string[] = [];
+  let paragraph: string[] = [];
+  const flush = () => {
+    if (paragraph.length > 0) lines.push(withoutSpans(paragraph.join("\n")));
+    paragraph = [];
+  };
   let fence: { char: string; len: number } | undefined;
   for (const line of md.replace(/\r\n?/g, "\n").split("\n")) {
     const mark = FENCE.exec(line);
@@ -195,10 +263,15 @@ function withoutCode(md: string): string {
       lines.push("");
     } else if (mark && !(mark[1]![0] === "`" && mark[2]!.includes("`"))) {
       fence = { char: mark[1]![0]!, len: mark[1]!.length };
+      flush();
       lines.push("");
-    } else lines.push(line);
+    } else if (/^[ \t]*$/.test(line)) {
+      flush();
+      lines.push(line);
+    } else paragraph.push(line);
   }
-  return lines.join("\n").replace(CODE_SPAN, " ");
+  flush();
+  return lines.join("\n");
 }
 
 /** The file that a link to a saved image names, the same however it is written; nothing for any other link. */
