@@ -225,10 +225,6 @@
   --ui-menu-item-foreground-active: var(--foreground);
   --ui-menu-item-border-active: transparent;
 
-  --ui-tabs-trigger-bg-active: var(--elevated-medium);
-  --ui-tabs-trigger-foreground-active: var(--foreground);
-  --ui-tabs-trigger-shadow-active: var(--shadow-subtle);
-
   --ui-toolbar-control-height: 2.25rem;
   --ui-toolbar-control-font-size: 0.875rem;
   --ui-toolbar-control-font-weight: 400;
@@ -286,6 +282,25 @@
   --dt-label-text-transform: none;
   --dt-kbd-shadow: none;
 
+  --ui-sheet-radius: 0.875rem;
+  --ui-sheet-border-width: 1px;
+
+  --sidebar: #f3f1ed;
+  --sidebar-border: rgba(28, 25, 23, 0.075);
+  --sidebar-foreground: #141413;
+  --sidebar-primary: #141413;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #ece9e3;
+  --sidebar-accent-foreground: #141413;
+  --sidebar-ring: #141413;
+  --ui-sidebar-radius: 0.625rem;
+  --ui-sidebar-border-width: 1px;
+  --ui-sidebar-trigger-radius: 0.625rem;
+  --ui-sidebar-trigger-border-width: 1px;
+  --ui-sidebar-menu-item-border-width: 0px;
+  --ui-sidebar-group-label-font-family: var(--font-sans);
+  --ui-sidebar-group-label-letter-spacing: 0.01em;
+  --ui-sidebar-group-label-text-transform: none;
 }
 
 .dark {
@@ -387,8 +402,6 @@
   --ui-menu-item-bg-hover: var(--fill-weak);
   --ui-menu-item-bg-active: var(--fill-weak);
   --ui-tooltip-shadow: var(--shadow-popover);
-  --ui-tabs-trigger-bg-active: var(--elevated-medium);
-  --ui-tabs-trigger-shadow-active: var(--shadow-subtle);
   --dt-shell-shadow: none;
   --dt-sticky-bg: var(--background);
   --dt-panel-bg: var(--elevated-medium);
@@ -398,6 +411,15 @@
   --dt-row-bg-selected-hover: var(--fill-medium);
   --dt-empty-icon-bg: var(--fill-weak);
   --dt-unit-bg: var(--fill-weak);
+
+  --sidebar: #161619;
+  --sidebar-border: rgba(255, 252, 248, 0.08);
+  --sidebar-foreground: #f5f4f2;
+  --sidebar-primary: #f5f4f2;
+  --sidebar-primary-foreground: #111113;
+  --sidebar-accent: #222227;
+  --sidebar-accent-foreground: #f5f4f2;
+  --sidebar-ring: #f5f4f2;
 }
 
 @theme inline {
@@ -444,6 +466,34 @@
   --color-success-foreground: var(--success-foreground);
   --color-warning: var(--warning);
   --color-warning-foreground: var(--warning-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --animate-sheet-in-left: sheet-in-left 0.28s cubic-bezier(0.2, 0, 0, 1);
+  --animate-sheet-out-left: sheet-out-left 0.2s cubic-bezier(0.2, 0, 0, 1);
+
+  @keyframes sheet-in-left {
+    from {
+      transform: translate3d(-100%, 0, 0);
+    }
+    to {
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes sheet-out-left {
+    from {
+      transform: translate3d(0, 0, 0);
+    }
+    to {
+      transform: translate3d(-100%, 0, 0);
+    }
+  }
 }
 
 @layer base {
