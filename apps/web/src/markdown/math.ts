@@ -68,7 +68,23 @@ class Extractor {
       if (at < 0) return -1;
       return !blankLines && /\n[ \t>]*\n/.test(src.slice(from, at)) ? -1 : at;
     };
-    const linePrefix = () => /[^\n]*$/.exec(src.slice(0, i))![0];
+    const linePrefix = () => src.slice(src.lastIndexOf("\n", i - 1) + 1, i);
+    /** Per length, the run of backticks that was found last. It stays the next one until the text is past it. */
+    const runs = new Map<number, number>();
+    const nextRun = (length: number, from: number): number => {
+      const known = runs.get(length);
+      if (known !== undefined && (known < 0 || known >= from)) return known;
+      const mark = "`".repeat(length);
+      let at = src.indexOf(mark, from);
+      while (at >= 0) {
+        let end = at + length;
+        while (src[end] === "`") end++;
+        if (end - at === length) break;
+        at = src.indexOf(mark, end);
+      }
+      runs.set(length, at);
+      return at;
+    };
     const take = (tex: string, display: boolean, end: number, open?: boolean) => {
       out += this.mark({ tex: unquote(tex, linePrefix()).trim(), display, raw: src.slice(i, end), ...(open ? { open } : {}) });
       i = end;
@@ -80,15 +96,7 @@ class Extractor {
       const ch = src[i]!;
       if (ch === "`") {
         const run = /^`+/.exec(src.slice(i))![0].length;
-        let close = i + run;
-        for (;;) {
-          close = src.indexOf("`".repeat(run), close);
-          if (close < 0) break;
-          let end = close + run;
-          while (src[end] === "`") end++;
-          if (end - close === run) break;
-          close = end;
-        }
+        const close = nextRun(run, i + run);
         const end = close < 0 ? i + run : close + run;
         out += src.slice(i, end);
         i = end;

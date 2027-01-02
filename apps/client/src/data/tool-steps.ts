@@ -52,8 +52,49 @@ const clip = (value: string, max: number) => value.length > max ? `${value.slice
 
 const SECRET_NAMES = "pass(?:word|wd|code)?|pwd|token|secret|api[-_]?key|key|auth\\w*|bearer|session\\w*|sid|cookie|jwt|otp|pin|credential\\w*|private\\w*";
 const PAIR = new RegExp(`\\b(${SECRET_NAMES})\\b(["']?\\s*[:=]\\s*)(?:(?:basic|bearer|token)\\s+)?(?:"[^"]*"|'[^']*'|[^\\s,;&]+)`, "gi");
-const ATTRIBUTE = /\[\s*(value|[\w-]*(?:pass|token|secret|key|auth|session|cookie|otp|pin)[\w-]*)\s*[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[^\]\s]*)\s*\]/gi;
+const ATTRIBUTE = /\[\s*(value|(?=[\w-]*(?:pass|token|secret|key|auth|session|cookie|otp|pin))[\w-]+)\s*[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[^\]\s]*)\s*\]/gi;
 const HIDDEN = "已隐藏";
+
+// The texts here can be whole pages or encoded files. Each of these looks at a run of characters once: a pattern that starts
+// again at every word inside a run takes time that grows with the square of its length.
+
+/** Whether the characters right before `end` are the scheme of a URL. */
+function endsWithScheme(text: string, end: number): boolean {
+  for (let i = end - 1; i >= 0 && /[a-z0-9+.-]/i.test(text[i]!); i--) {
+    if (/[a-z]/i.test(text[i]!) && (i === 0 || !/\w/.test(text[i - 1]!))) return true;
+  }
+  return false;
+}
+
+/** Masks each JWT: three parts with dots between them, the first of which starts with `eyJ`. */
+function maskJwts(text: string): string {
+  if (!text.includes("eyJ")) return text;
+  const runs = [...text.matchAll(/[\w-]+/g)].map(({ 0: run, index }) => ({ run, from: index, to: index + run.length }));
+  let out = "";
+  let done = 0;
+  for (let i = 0; i + 1 < runs.length; i++) {
+    const head = runs[i]!;
+    const body = runs[i + 1]!;
+    if (body.from !== head.to + 1 || body.run.length < 5 || text[head.to] !== "." || text[body.to] !== ".") continue;
+    const at = head.run.search(/\beyJ[\w-]{5,}/);
+    if (at < 0) continue;
+    const signature = runs[i + 2];
+    const signed = signature?.from === body.to + 1;
+    out += `${text.slice(done, head.from + at)}…`;
+    done = signed ? signature.to : body.to + 1;
+    i += signed ? 2 : 1;
+  }
+  return out + text.slice(done);
+}
+
+/** A run of letters, digits and dashes, masked when it is a token: 20 characters or more with a letter and a digit. */
+function maskToken(run: string): string {
+  let from = 0;
+  let to = run.length;
+  while (run[from] === "-") from++;
+  while (to > from && run[to - 1] === "-") to--;
+  return to - from >= 20 && /\d/.test(run) && /[A-Za-z]/.test(run) ? `${run.slice(0, from)}…${run.slice(to)}` : run;
+}
 
 /**
  * A string from the model or a page, safe to show: URL user, password, query and fragment are cut (anywhere in the text, with
@@ -63,14 +104,20 @@ const HIDDEN = "已隐藏";
  */
 export function redact(value: string, max = 120): string {
   let out = oneLine(value);
-  out = out.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, "$1");
+  out = out.replace(/:\/\/[^\s/?#@]*@/g, (found, at: number, all: string) => (endsWithScheme(all, at) ? "://" : found));
   out = out.replace(/(^|[\s(<"'[])[^\s/@:()<>"'[\]]+(?::[^\s/@()<>"'[\]]*)?@(?=[\w.-]+)/g, "$1");
-  out = out.replace(/(\S*[/.][^\s?#]*)[?#]\S*/g, "$1");
+  // Scan each word once. Retrying a greedy URL match at every offset stalls on encoded images.
+  out = out.replace(/\S+/g, word => {
+    const path = word.search(/[/.]/);
+    if (path < 0) return word;
+    const suffix = word.slice(path).search(/[?#]/);
+    return suffix < 0 ? word : word.slice(0, path + suffix);
+  });
   out = out.replace(/\b(bearer|basic)\s+[\w.~+/=-]{4,}/gi, `$1 ${HIDDEN}`);
   out = out.replace(PAIR, `$1$2${HIDDEN}`);
   out = out.replace(ATTRIBUTE, `[$1=${HIDDEN}]`);
-  out = out.replace(/\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*/g, "…");
-  out = out.replace(/\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{20,}\b/g, "…");
+  out = maskJwts(out);
+  out = out.replace(/[\w-]{20,}/g, maskToken);
   out = out.replace(/\b[0-9a-f]{20,}\b/gi, "…");
   return clip(out, max);
 }
@@ -114,6 +161,13 @@ export const RESULT_SHOWN: ReadonlySet<string> = new Set([
 /** A shown result longer than this is hidden too: a long result is page content, not a status. */
 const RESULT_SHOWN_MAX = 160;
 
+// Count Unicode code points without allocating an array for the entire hidden payload.
+function characterCount(value: string): number {
+  let size = 0;
+  for (const _ of value) size++;
+  return size;
+}
+
 /**
  * A step's result as the detail's text. It is hidden by default ("结果已隐藏（N 个字符）"); only a tool in `RESULT_SHOWN`
  * shows its text, redacted, and only when it is short. The result of any other MCP tool is not read here at all.
@@ -121,15 +175,19 @@ const RESULT_SHOWN_MAX = 160;
 export function stepResult(name: string, output: unknown): string | undefined {
   const shown = typeof output === "string" ? (output.trim() ? output : undefined) : mcpText(output);
   if (shown === undefined) return undefined;
-  const line = redact(shown, RESULT_SHOWN_MAX + 1);
-  return RESULT_SHOWN.has(base(name)) && line.length <= RESULT_SHOWN_MAX ? line : `结果已隐藏（${[...shown].length} 个字符）`;
+  // Screenshot tools can return a whole encoded image as text. Only process short, displayable statuses.
+  if (RESULT_SHOWN.has(base(name)) && shown.length <= RESULT_SHOWN_MAX) {
+    const line = redact(shown, RESULT_SHOWN_MAX + 1);
+    if (line.length <= RESULT_SHOWN_MAX) return line;
+  }
+  return `结果已隐藏（${characterCount(shown)} 个字符）`;
 }
 
 /** A failed step's line for the detail: only that it failed and how long its error was. An error's words can be page content or
  * a typed value, and no heuristic can tell, so they are not shown. */
 export function stepFailure(error: unknown): string {
   const message = typeof error === "string" ? error : text(object(error).message) || mcpText(error) || "";
-  return message.trim() ? `步骤失败（错误信息已隐藏，${[...message].length} 个字符）` : "步骤失败";
+  return message.trim() ? `步骤失败（错误信息已隐藏，${characterCount(message)} 个字符）` : "步骤失败";
 }
 
 /** An own property of a table, never one inherited from `Object.prototype` (`constructor`, `toString`, `__proto__`). */
@@ -251,7 +309,7 @@ export function stepArgs(input: unknown): [string, string][] {
   for (const [key, value] of Object.entries(object(input))) {
     if (rows.length === 8) break;
     if (CONTENT.test(key)) {
-      const size = typeof value === "string" ? (value.trim() ? [...value].length : 0) : Array.isArray(value) ? value.length : 0;
+      const size = typeof value === "string" ? (value.trim() ? characterCount(value) : 0) : Array.isArray(value) ? value.length : 0;
       if (size) rows.push([key, key === "code" || key === "script" ? `（脚本，${size} 个字符）` : `已隐藏（${size} 个字符）`]);
     } else if (key === "url" && typeof value === "string") {
       if (value.trim()) rows.push([key, safeUrl(value)]);

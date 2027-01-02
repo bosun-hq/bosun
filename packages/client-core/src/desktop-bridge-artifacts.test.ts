@@ -80,6 +80,49 @@ const makeBridge = (initial: BridgeSnapshotPayload, reply: (action: Record<strin
 };
 
 describe("desktop bridge artifacts", () => {
+  test("unchanged tool rows are reused but new results with the same id replace the old view", () => {
+    const row = (status: string, output: string) => ({
+      id: "itm_status", kind: "tool_call", ts_ms: 5,
+      record: { kind: "tool_call", status, data: { server: "chrome-devtools", name: "click", output } },
+    });
+    const { bridge } = makeBridge(snapshot([row("running", "")]), () => ({}));
+    const first = bridge.thread(THREAD)?.items[0];
+    expect(first).toMatchObject({ kind: "tool_run", steps: [{ status: "running" }] });
+    expect(bridge.thread(THREAD)?.items[0]).toBe(first);
+    const updated = snapshot([row("completed", "done")]);
+    (bridge as unknown as { applySnapshot(value: BridgeSnapshotPayload): void }).applySnapshot(updated);
+    const last = bridge.thread(THREAD)?.items[0];
+    expect(last).not.toBe(first);
+    expect(last).toMatchObject({ kind: "tool_run", steps: [{ status: "ok", output: "done" }] });
+    bridge.close();
+  });
+
+  test("the diff of an unchanged edit is read once, and again when the edit or its project changes", () => {
+    const edit = (line: string) => ({ kind: "file_edit", id: "itm_edit", path: "/work/app/a.txt", diff: `@@ -1 +1 @@\n-old\n+${line}\n`, ts_ms: 5 });
+    const at = (row: Record<string, unknown>, projectPath: string) => {
+      const next = snapshot([row]);
+      Object.assign(next.threadDetails![THREAD]!.summary, { projectId: "prj_1" });
+      Object.assign(next.state, { projects: [{ id: "prj_1", machineId: "dev_m1", name: "app", path: projectPath }] });
+      return next;
+    };
+    const row = edit("new");
+    const { bridge } = makeBridge(at(row, "/work/app"), () => ({}));
+    const apply = (value: BridgeSnapshotPayload) => (bridge as unknown as { applySnapshot(value: BridgeSnapshotPayload): void }).applySnapshot(value);
+    const diff = () => {
+      const item = bridge.thread(THREAD)?.items[0];
+      return item?.kind === "tool_run" ? item.steps[0]?.diff : undefined;
+    };
+    const first = diff();
+    expect(first).toBeDefined();
+    expect(JSON.stringify(first)).toContain("new");
+    expect(diff()).toBe(first!);
+    apply(at(edit("newer"), "/work/app"));
+    expect(JSON.stringify(diff())).toContain("newer");
+    apply(at(row, "/work"));
+    expect(diff()).not.toBe(first!);
+    bridge.close();
+  });
+
   test("a page's message and a deletion go to the thread's machine, and count only when it says so", async () => {
     const start = snapshot([card("art_html", { replies: true }), { kind: "user_message", id: "itm_1", text: "ok", ts_ms: 1, via: { artifact: "art_html", version: 2 } }]);
     Object.assign(start.state, { machines: [{ id: "dev_m1", name: "Mac Studio", platform: "macos", online: true, runtimes: [] }] });

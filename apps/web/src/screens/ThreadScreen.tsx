@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   ArrowDown,
   ArrowLeft,
@@ -57,6 +58,8 @@ import { ForkedCard, ForkLines, ForkUncertainCard } from "../components/Fork.tsx
 import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
 import { ThreadChangeRow } from "../components/ThreadChangeRow.tsx";
+import { firstRow, newestWindow, ROWS_AT_MOST, ROWS_MORE, windowFrom, type RowWindow } from "../timeline/row-window.ts";
+import { RenderCache, sourceVersion } from "../state/render-cache.ts";
 import { drawingState, drawnUnder, filterToolSteps, settleStops, stopTaken, timelineRows, waitsForImage, wentOn, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
 import { type SubtaskReplyTarget, usePreferences } from "../state/preferences.tsx";
@@ -126,6 +129,9 @@ function rowSpacing(row: TimelineRow): "message" | "work" | "card" {
 
 /** From then on an open request keeps its place. */
 const CARD_SETTLES_MS = 600;
+
+/** A jump is over by then, also a long one. */
+const JUMP_MS = 1200;
 
 /** An answer that says nothing new for this long gets a line that the work goes on. */
 const SILENT_MS = 8_000;
@@ -227,6 +233,10 @@ export function ThreadScreen({
   tabs?: React.ReactNode;
 }) {
   const { chat } = usePreferences();
+  // Each key that is pressed in the message field renders this screen. The rows are kept until the source says
+  // that something changed.
+  const [kept] = useState(() => new RenderCache());
+  const version = sourceVersion(source);
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
   const highlightEnds = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -240,13 +250,15 @@ export function ThreadScreen({
   const openers = usePanelOpeners();
   const latestOpeners = useRef(openers);
   latestOpeners.current = openers;
+  const openLinkedThread = kept.steady("openLinkedThread", onOpenThread);
   const opensFiles = Boolean(openers.openFile && snapshot && canOpenLinkedFiles(source, snapshot.summary));
   const opensDiff = Boolean(openers.openDiff);
   const opensGitHub = Boolean(openers.openGitHub);
   const machineInReach = source.machines().some(m => m.id === snapshot?.summary.location.machineId && m.online);
   const reach = `${source.connection()} ${machineInReach} ${snapshot?.attachmentsReady ?? 0}`;
+  // A link shows what the thread knows of its target, so it is drawn again when the source says that something changed.
   const messageLinks = useMemo(() => ({
-    ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
+    ...(openLinkedThread ? { openThread: (id: string) => openLinkedThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch" && !opensFiles, machine: machineName, reach },
     drawn: (name: string, messageId?: string) => drawnUnder(source.thread(threadId)?.items ?? [], name, messageId),
     ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
@@ -270,7 +282,7 @@ export function ThreadScreen({
       };
     },
     phone: !desktop,
-  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop, reach]);
+  }), [openLinkedThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff, opensGitHub, desktop, reach, version]);
   const writing = snapshot?.items.findLast(item => item.kind === "assistant" && item.streaming)?.id;
   const followText = useMemo<FollowText | undefined>(() => writing === undefined ? undefined : onText => source.subscribe(event => {
     if (event.type !== "text" || event.threadId !== threadId || event.itemId !== writing) return;
@@ -284,7 +296,7 @@ export function ThreadScreen({
   // Not memoized: the machine can arrive later than the session, and go offline without the session changing.
   const machine = source.machines().find(m => m.id === snapshot?.summary.location.machineId) ?? null;
 
-  // A live source changes the snapshot and its items in place, so nothing derived from them can be memoized on them.
+  // A live source changes the snapshot and its items in place, so what is derived from them is kept by the version of the source.
   const pendingApprovals = (snapshot?.items ?? []).filter(
     (i): i is ApprovalItem => i.kind === "approval" && i.state === "pending",
   );
@@ -400,9 +412,62 @@ export function ThreadScreen({
     return deliver(...message);
   };
 
+  /** The rows of the last render, and which of them is the first on the page. */
+  const onPage = useRef<{ rows: readonly TimelineRow[]; first: number }>({ rows: [], first: 0 });
+  /** Starts over with another thread, and with each search. */
+  const rowWindow = useRef<{ of: string; from: RowWindow | undefined } | null>(null);
+  const [, redraw] = useState(0);
+  /** The row that stays where it is while others come in above it. */
+  const keptPlace = useRef<{ row: HTMLElement; top: number } | null>(null);
+  const waitingJump = useRef<{ id: string; followed: boolean } | null>(null);
+  const jumping = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(jumping.current), []);
+  const startAt = (index: number) => {
+    const el = scrollRef.current;
+    const row = el?.querySelector<HTMLElement>(".timeline > [data-row]");
+    keptPlace.current = el && row ? { row, top: row.getBoundingClientRect().top - el.getBoundingClientRect().top } : null;
+    rowWindow.current = { of: rowWindow.current!.of, from: windowFrom(onPage.current.rows, index) };
+    redraw(n => n + 1);
+  };
+  const showEarlier = () => startAt(onPage.current.first - ROWS_MORE);
+  /**
+   * Older rows come in before the reader gets to them, and at once: a later render would take back what was scrolled until
+   * then. A jump scrolls by itself, and a change on its way would stop it.
+   */
+  const showEarlierNearTop = () => {
+    const el = scrollRef.current;
+    const { rows, first } = onPage.current;
+    // At the newest message, rows over the most would go again at once.
+    if (following.current && rows.length - first + ROWS_MORE > ROWS_AT_MOST) return;
+    if (el && first > 0 && jumping.current === undefined && el.scrollTop < el.clientHeight * 1.5) flushSync(showEarlier);
+  };
+  const endJump = () => {
+    clearTimeout(jumping.current);
+    jumping.current = undefined;
+  };
+
+  // The user takes over from a movement of the view.
+  const takeOver = () => {
+    endJump();
+    interruptGlide();
+  };
+
   const jumpToItem = (itemId: string) => {
     stopGlide();
     if (pendingApprovals.some(item => item.id === itemId)) setAskedApproval(itemId);
+    const { rows, first } = onPage.current;
+    if (first > 0 && waitingJump.current === null && !document.getElementById(`timeline-item-${itemId}`)) {
+      const answer = snapshot?.items.find(item => item.id === itemId);
+      const shownAs = (answer?.kind === "question" && answer.answeredBy) || itemId;
+      const index = rows.findIndex(row => row.id === shownAs || row.id === itemId);
+      if (index >= 0 && index < first) {
+        // It is not on the page yet. The jump goes on when it is.
+        waitingJump.current = { id: itemId, followed: following.current };
+        follow(false);
+        startAt(index - ROWS_MORE / 2);
+        return;
+      }
+    }
     let el = document.getElementById(`timeline-item-${itemId}`);
     if (!el) {
       // A question right before its answer has no line of its own.
@@ -413,6 +478,8 @@ export function ThreadScreen({
         el = document.getElementById(`timeline-item-${itemId}`);
       }
     }
+    // Some rows have no place to jump to. The view stays as it was.
+    if (!el && waitingJump.current?.followed) follow(true);
     setHighlightedId(itemId);
     if (el && typeof el.scrollIntoView === "function") {
       // An item near the end does not take the view away from the newest message.
@@ -421,6 +488,11 @@ export function ThreadScreen({
       const to = el.getBoundingClientRect();
       const top = view && from ? view.scrollTop + to.top + to.height / 2 - from.top - view.clientHeight / 2 : 0;
       follow(!view || top >= view.scrollHeight - view.clientHeight - 2);
+      clearTimeout(jumping.current);
+      jumping.current = setTimeout(() => {
+        endJump();
+        showEarlierNearTop();
+      }, JUMP_MS);
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
     clearTimeout(highlightEnds.current);
@@ -460,7 +532,32 @@ export function ThreadScreen({
     goToNewest();
     return stopGlide;
   }, [threadId]);
+  // Nothing holds the view when rows come in above it, so it moves along with the first row that was there before.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const place = keptPlace.current;
+    keptPlace.current = null;
+    if (el && place?.row.isConnected) {
+      const moved = place.row.getBoundingClientRect().top - el.getBoundingClientRect().top - place.top;
+      if (Math.abs(moved) >= 1) {
+        el.scrollTop += moved;
+        lastTop.current = el.scrollTop;
+      }
+    }
+    const jump = waitingJump.current;
+    if (jump !== null) {
+      jumpToItem(jump.id);
+      waitingJump.current = null;
+    }
+  });
   useLayoutEffect(showNewest);
+  // Short rows can leave room on a large screen, and then nothing could be scrolled to. It stops before so many rows that the
+  // oldest would go again.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const { rows, first } = onPage.current;
+    if (el && first > 0 && rows.length - first + ROWS_MORE <= ROWS_AT_MOST && el.clientHeight > 0 && el.scrollHeight < el.clientHeight * 2.5) showEarlier();
+  });
   // Text that is still being written, pictures and the composer change the height without a render of this screen.
   const shown = Boolean(snapshot);
   useEffect(() => {
@@ -582,55 +679,77 @@ export function ThreadScreen({
     await handleBatchApprove(targets, "decline");
   };
 
-  const replies = repliesOf(items);
   const findNeedle = findQuery.trim().toLowerCase();
-  const placed = placeChanges(settleStops(withoutRepeatedQuestions(items), summary.running), summary.running);
-  const visibleItems = (() => {
-    // An answer says itself what was asked, so a question right before it needs no line.
-    const shownItems = placed.items.filter((item, index) => !(item.kind === "question" && item.answeredBy && item.answeredBy === placed.items[index + 1]?.id));
-    if (!findNeedle) return shownItems;
-    return shownItems.filter(item => {
-      if (item.kind === "user" || item.kind === "assistant") {
-        const asked = replies.get(item.id);
-        return (asked ? askedOf(asked, item.md).text : item.md).toLowerCase().includes(findNeedle);
-      }
-      if (item.kind === "question") {
-        return askedOf({ questions: item.questions, answer: item.answer ?? {} }).text.toLowerCase().includes(findNeedle);
-      }
-      if (item.kind === "reasoning") {
-        return item.summary.toLowerCase().includes(findNeedle) || item.text.toLowerCase().includes(findNeedle);
-      }
-      if (item.kind === "tool_run") {
-        return item.summary.toLowerCase().includes(findNeedle) ||
-          item.steps.some(s => s.title.toLowerCase().includes(findNeedle) || (s.code ?? "").toLowerCase().includes(findNeedle));
-      }
-      if (item.kind === "approval") {
-        return item.command.toLowerCase().includes(findNeedle) || item.reason.toLowerCase().includes(findNeedle);
-      }
-      if (item.kind === "plan_review") {
-        return item.title.toLowerCase().includes(findNeedle) || item.steps.some(s => s.toLowerCase().includes(findNeedle));
-      }
-      if (item.kind === "step_list") {
-        return [item.md, ...item.steps.map(step => step.text)].some(text => text.toLowerCase().includes(findNeedle));
-      }
-      if (item.kind === "subtask") {
-        return item.title.toLowerCase().includes(findNeedle) || item.summary.toLowerCase().includes(findNeedle);
-      }
-      return true;
-    });
-  })();
-
-  // A search looks through everything, so it also shows what the settings hide.
-  const shownItems = findNeedle ? visibleItems : filterToolSteps(visibleItems, chat.toolDisplay);
-  const catalogs = runtimeCatalogs(machine);
   const offline = isMachineOffline(machine ?? undefined, source.connection() === "connected");
-  // An answer without a word yet is not a row: the line of the run stands there until it has one.
-  const rows = timelineRows(
-    offline ? shownItems : shownItems.filter(item => !(item.kind === "assistant" && item.streaming && summary.running && !item.md.trim())),
-    summary.running,
-  );
-  const answers = turnAnswers(items);
-  const lastMessage = items.findLast(item => (item.kind === "user" && !item.subtaskResult) || (item.kind === "assistant" && answers.owners.has(item.id)))?.id;
+  const catalogs = kept.value("catalogs", [source, version, machine], () => runtimeCatalogs(machine));
+  const derived = kept.value("rows", [source, threadId, version, findNeedle, chat.toolDisplay, offline], () => {
+    const replies = repliesOf(items);
+    const placed = placeChanges(settleStops(withoutRepeatedQuestions(items), summary.running), summary.running);
+    const visibleItems = (() => {
+      // An answer says itself what was asked, so a question right before it needs no line.
+      const shownItems = placed.items.filter((item, index) => !(item.kind === "question" && item.answeredBy && item.answeredBy === placed.items[index + 1]?.id));
+      if (!findNeedle) return shownItems;
+      return shownItems.filter(item => {
+        if (item.kind === "user" || item.kind === "assistant") {
+          const asked = replies.get(item.id);
+          return (asked ? askedOf(asked, item.md).text : item.md).toLowerCase().includes(findNeedle);
+        }
+        if (item.kind === "question") {
+          return askedOf({ questions: item.questions, answer: item.answer ?? {} }).text.toLowerCase().includes(findNeedle);
+        }
+        if (item.kind === "reasoning") {
+          return item.summary.toLowerCase().includes(findNeedle) || item.text.toLowerCase().includes(findNeedle);
+        }
+        if (item.kind === "tool_run") {
+          return item.summary.toLowerCase().includes(findNeedle) ||
+            item.steps.some(s => s.title.toLowerCase().includes(findNeedle) || (s.code ?? "").toLowerCase().includes(findNeedle));
+        }
+        if (item.kind === "approval") {
+          return item.command.toLowerCase().includes(findNeedle) || item.reason.toLowerCase().includes(findNeedle);
+        }
+        if (item.kind === "plan_review") {
+          return item.title.toLowerCase().includes(findNeedle) || item.steps.some(s => s.toLowerCase().includes(findNeedle));
+        }
+        if (item.kind === "step_list") {
+          return [item.md, ...item.steps.map(step => step.text)].some(text => text.toLowerCase().includes(findNeedle));
+        }
+        if (item.kind === "subtask") {
+          return item.title.toLowerCase().includes(findNeedle) || item.summary.toLowerCase().includes(findNeedle);
+        }
+        return true;
+      });
+    })();
+
+    // A search looks through everything, so it also shows what the settings hide.
+    const shownItems = findNeedle ? visibleItems : filterToolSteps(visibleItems, chat.toolDisplay);
+    // An answer without a word yet is not a row: the line of the run stands there until it has one.
+    const rows = timelineRows(
+      offline ? shownItems : shownItems.filter(item => !(item.kind === "assistant" && item.streaming && summary.running && !item.md.trim())),
+      summary.running,
+    );
+    const answers = turnAnswers(items);
+    const lastMessage = items.findLast(item => (item.kind === "user" && !item.subtaskResult) || (item.kind === "assistant" && answers.owners.has(item.id)))?.id;
+    return { replies, placed, visibleItems, rows, answers, lastMessage, dispatchedGroups: groupDispatched(visibleItems) };
+  });
+  const { replies, placed, visibleItems, rows, answers, lastMessage, dispatchedGroups } = derived;
+
+  const windowOf = `${threadId} ${findNeedle}`;
+  if (rowWindow.current?.of !== windowOf || !rowWindow.current.from) rowWindow.current = { of: windowOf, from: newestWindow(rows) };
+  let first = firstRow(rows, rowWindow.current.from);
+  if (following.current && waitingJump.current === null && rows.length - first > ROWS_AT_MOST) {
+    rowWindow.current.from = newestWindow(rows);
+    first = firstRow(rows, rowWindow.current.from);
+  }
+  // A request that waits is always there to be answered.
+  for (const row of pendingApprovals.length > 0 ? rows.slice(0, first) : []) {
+    if (row.kind !== "approval" || row.state !== "pending") continue;
+    first = rows.indexOf(row);
+    // The reader may be among the rows after it, and they stay when it is answered.
+    if (!following.current) rowWindow.current.from = windowFrom(rows, first);
+    break;
+  }
+  onPage.current = { rows, first };
+
   const lastRow = rows.at(-1);
   // The machine ends the run a moment after it took the stop.
   const stopping = summary.running && stopTaken(items);
@@ -666,8 +785,6 @@ export function ThreadScreen({
       {rows.every(row => row.kind === "user") && items.filter(item => item.kind === "user").length + sending.length === 1 && <AnswerSkeleton />}
     </div>
   );
-
-  const dispatchedGroups = groupDispatched(visibleItems);
 
   const workspaceLabel =
     summary.location.workspaceMode === "worktree" ? "隔离工作树" :
@@ -773,12 +890,12 @@ export function ThreadScreen({
     </>
   );
 
-  const quote = canSend
+  const quote = kept.steady("quote", canSend
     ? (piece: DraftQuote) => {
         setQuotes(prev => addQuote(prev, piece));
         setFocusOnQuote(n => n + 1);
       }
-    : undefined;
+    : undefined);
   const noteParent = source.threads().find(t => t.id === summary.parentThreadId)?.id;
   const notesTo = noteParent ? (pickedNotesTo?.threadId === threadId ? pickedNotesTo.to : chat.subtaskReplies) : "child";
   /** Sends with the notes on the diff, and shows the message until the thread has it. */
@@ -801,16 +918,23 @@ export function ThreadScreen({
   });
 
   const canFork = canSend && threadActions !== null && source.forkThread !== undefined && forkMachine(summary, source.machines()) !== undefined;
-  const points = canFork ? forkPoints(items, summary.running) : undefined;
-  const forkFrom = (itemId: string) => (points?.has(itemId)
-    ? (item: string, restart: boolean) => threadActions!.fork({ thread: summary, item, restart })
-    : undefined);
+  const points = kept.value("forkPoints", [derived, canFork], () => (canFork ? forkPoints(items, summary.running) : undefined));
+  const fork = kept.steady("fork", (item: string, restart: boolean) => threadActions!.fork({ thread: summary, item, restart }));
+  const forkFrom = (itemId: string) => (points?.has(itemId) ? fork : undefined);
   const origin = summary.forkedFrom && forkOrigin(summary, source.threads());
   const forkHeader = origin && {
     title: origin.title,
     chip: origin.chip,
-    open: origin.source && onOpenThread ? () => onOpenThread(origin.source!.id, origin.anchor) : undefined,
+    open: origin.source && openLinkedThread ? () => openLinkedThread(origin.source!.id, origin.anchor) : undefined,
   };
+
+  // The rows are kept too, so what they call has to be the latest.
+  const jumpTo = kept.steady("jumpTo", jumpToItem);
+  const toTaskThread = kept.steady("toTaskThread", openTaskThread);
+  const toTaskTarget = kept.steady("toTaskTarget", openTaskTarget);
+  const toArtifact = kept.steady("toArtifact", onOpenArtifact);
+  const toSubtask = kept.steady("toSubtask", onOpenSubtask);
+  const matterPlace = kept.steady("matterPlace", openers.openPlan && canSend ? openMatter : undefined);
 
   /**
    * Where a question stands in the conversation. One that waits is answered in the panel. The answer to one that held up the
@@ -827,7 +951,7 @@ export function ThreadScreen({
         </div>
       );
     }
-    return <QuestionLine item={item} highlighted={highlighted} onJump={jumpToItem} />;
+    return <QuestionLine item={item} highlighted={highlighted} onJump={jumpTo} />;
   };
 
   const rowContent = (item: TimelineRow): React.ReactNode => {
@@ -843,7 +967,7 @@ export function ThreadScreen({
               md={said.text}
               {...(said.original ? { original: said.original } : {})}
               {...(task ? { task } : {})}
-              {...(onOpenThread ? { onOpenThread: openTaskThread } : {})}
+              {...(onOpenThread ? { onOpenThread: toTaskThread } : {})}
             />
           );
         }
@@ -861,7 +985,7 @@ export function ThreadScreen({
             onFork={forkFrom(item.id)}
             artifact={via && {
               label: ["来自产物", from?.title, `v${via.version}`],
-              onOpen: from?.state === "active" && onOpenArtifact ? () => onOpenArtifact(threadId, from.id) : undefined,
+              onOpen: from?.state === "active" && toArtifact ? () => toArtifact(threadId, from.id) : undefined,
             }}
           />
         );
@@ -931,11 +1055,11 @@ export function ThreadScreen({
             subtasks={group}
             items={items}
             pause={summary.usagePause}
-            onOpenArtifact={onOpenArtifact}
+            onOpenArtifact={toArtifact}
             source={source}
-            onOpenTarget={openTaskTarget}
-            onOpenThread={openTaskThread}
-            {...(onOpenSubtask ? { onOpenSubtask } : {})}
+            onOpenTarget={toTaskTarget}
+            onOpenThread={toTaskThread}
+            {...(toSubtask ? { onOpenSubtask: toSubtask } : {})}
             besideId={activeRightChildId}
             onReply={canSend ? task => { setReplyTo(task.id); setFocusOnQuote(n => n + 1); } : undefined}
           />
@@ -947,8 +1071,8 @@ export function ThreadScreen({
           <ArtifactCard
             item={item}
             isOpen={Boolean(activeRightArtifactId && activeRightArtifactId === item.id)}
-            {...(onOpenArtifact
-              ? { onOpenPreview: (artifactId: string) => onOpenArtifact(threadId, artifactId) }
+            {...(toArtifact
+              ? { onOpenPreview: (artifactId: string) => toArtifact(threadId, artifactId) }
               : {})}
             {...(source.openArtifactExternal
               ? { onOpenExternal: (artifactId: string) => source.openArtifactExternal!(threadId, artifactId) }
@@ -989,6 +1113,26 @@ export function ThreadScreen({
         return null;
     }
   };
+
+  const drawnRows = kept.value("drawn", [
+    derived, first, highlightedId, openApproval?.id, chat, desktop, offline, writing, followText, thinksIn, thinkingWords,
+    canSend, points, forkHeader?.open === undefined, threadActions === null, Boolean(openers.openPlan), quote, toArtifact, toSubtask,
+    onOpenThread === undefined, activeRightArtifactId, activeRightChildId,
+  ], () => rows.slice(first).map(item => {
+    const content = rowContent(item);
+    if (!content) return null;
+    const jump = item.kind === "user" || item.kind === "assistant" || item.kind === "thread_result";
+    return (
+      <div
+        key={item.id}
+        {...(jump ? jumpTarget(item.id) : {})}
+        data-row={rowSpacing(item)}
+      >
+        {content}
+      </div>
+    );
+  }));
+  const placeOfMatters = kept.value("placeOfMatters", [matterPlace], () => ({ open: matterPlace }));
 
   return (
     <div
@@ -1048,7 +1192,9 @@ export function ThreadScreen({
 
       <div className="bosun-thread-view">
       {desktop && !secondary && (
-        <PromptNav key={threadId} scroller={scrollRef} items={items} active={paneFocused} onJump={jumpToItem} />
+        kept.value("prompts", [derived, first, paneFocused], () => (
+          <PromptNav key={threadId} scroller={scrollRef} items={items} above={rows.slice(0, first)} active={paneFocused} onJump={jumpTo} />
+        ))
       )}
       <div
         ref={scrollRef}
@@ -1063,11 +1209,12 @@ export function ThreadScreen({
           if (card) held.current = { ...card, since: held.current!.since };
           if (below < 2 || (!up && below < 80)) follow(true);
           else if (up) follow(false);
+          showEarlierNearTop();
         }}
-        onWheel={interruptGlide}
-        onTouchStart={interruptGlide}
-        onPointerDown={interruptGlide}
-        onKeyDown={interruptGlide}
+        onWheel={takeOver}
+        onTouchStart={takeOver}
+        onPointerDown={takeOver}
+        onKeyDown={takeOver}
         onClickCapture={e => {
           // What the user opens stays where it is instead of making room for the end of the page.
           const toggle = (e.target as Element).closest("[aria-expanded]");
@@ -1081,23 +1228,15 @@ export function ThreadScreen({
       >
         {!desktop && <div className="bosun-float-top">{top}</div>}
         <MessageLinksContext.Provider value={messageLinks}>
-        <MatterPlace.Provider value={{ open: openers.openPlan && canSend ? openMatter : undefined }}>
+        <MatterPlace.Provider value={placeOfMatters}>
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline timeline--phone"}>
-          <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
-          {rows.map(item => {
-            const content = rowContent(item);
-            if (!content) return null;
-            const jump = item.kind === "user" || item.kind === "assistant" || item.kind === "thread_result";
-            return (
-              <div
-                key={item.id}
-                {...(jump ? jumpTarget(item.id) : {})}
-                data-row={rowSpacing(item)}
-              >
-                {content}
-              </div>
-            );
-          })}
+          {first > 0 && (
+            <div className="bosun-earlier-rows">
+              <button type="button" className="btn btn--ghost btn--sm" data-testid="earlier-rows" onClick={() => { follow(false); showEarlier(); }}>显示更早的内容</button>
+            </div>
+          )}
+          {first === 0 && <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />}
+          {drawnRows}
 
           {!startsBelow && runLine}
 
